@@ -44,6 +44,7 @@ PDF·OCR 의존성은 기본으로 설치됩니다(줄이려면 `--omit=optional
   npx -y kordoc@latest setup
   ```
 - **PowerShell `npx.ps1 … PSSecurityException`** — PowerShell 기본 정책 문제입니다. 명령 프롬프트(cmd)에서 `npx -y kordoc setup` 을 실행하거나, `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` 후 PowerShell 을 다시 여세요.
+- **백신이 `dist\chunk-*.js` 를 격리해 `EPERM`·`ERR_MODULE_NOT_FOUND` 로 MCP 서버가 안 뜸** (#223): Kaspersky 가 수식 변환표가 든 청크를 `HEUR:Exploit.MSOffice.CVE-2017-11882` 로 잘못 잡은 보고가 있습니다. 그 파일에는 한글 수식 명령어를 LaTeX 로 바꾸는 표와 함수만 있습니다. 백신 예외 목록에 kordoc 설치 폴더를 넣고 다시 설치하세요. Claude 데스크톱 앱(MSIX)에서 설치했다면 `%APPDATA%\npm\node_modules` 가 실제로는 `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\npm\node_modules` 에 있어 이 경로로 넣어야 적용됩니다.
 - **제한 네트워크 linux/x64 에서 PNG 렌더·이미지 OCR 만 `MISSING_DEPENDENCY`(sharp)** (#99) — onnxruntime 의 CUDA 다운로드가 실패하면서 sharp 까지 빠진 경우입니다.
   ```bash
   ONNXRUNTIME_NODE_INSTALL=skip npx -y kordoc@^4 <command> ...
@@ -82,6 +83,8 @@ if (result.success) {
 | `pages` | `-p, --pages` | `"1-3"`·`"1,3,5-7"`·`[1, 5, 10]` — PDF·한컴 저장본은 실제 쪽, 조판 캐시 없으면 섹션 근사. DOCX 는 Word 조판 쪽(쪽을 매기지 않은 문서는 거르지 않음) |
 | `ocr` | `--ocr` · `--ocr-force` | 기본: 스캔 쪽 + 큰 그림 속 글(모델 캐시 있을 때) · `true`: + 작은 그림·로고까지(모델 ~18MB 자동 다운로드) · `"force"`: 전 쪽 · `false`: 끔 · 함수: 외부 OCR · HWP·HWPX 삽입 그림은 `true`·`"force"`·함수일 때만 읽음(기본은 원문 글만, DOCX 등 다른 형식 그림은 대상 아님) |
 | `ocrLines` | `--ocr-lines` · `--ocr-lines-all` | 내장 OCR 이 읽은 줄(상자·신뢰도)을 결과 `ocrLines` 로(PDF·이미지). `"all"` 은 저신뢰로 버린 줄도 `dropped: true` 로 — 아래 [OCR 줄·모델 선택](#ocr-줄모델-선택) |
+| `ocrLineCandidates` | `--ocr-line-candidates <n>` | `ocrLines` 의 연장 — 줄마다 인식 모델의 상위 읽기 후보 n 개(1~5)를 `candidates: [{ text, probability }]` 로. `ocrLines` 와 함께 — 아래 [OCR 줄·모델 선택](#ocr-줄모델-선택) |
+| `pageImages` | `--page-images png\|webp` | 기존 OCR 경로가 읽은 페이지를 그대로 결과 `pageImages` 로(PDF·이미지). `true`·`"png"` 는 PNG, `"webp"` 는 무손실 WebP. `ocr: false` 여도 냄 — 아래 [OCR 줄·모델 선택](#ocr-줄모델-선택) |
 | `ocrDet` · `ocrDetLongSide` | `--ocr-det` · `--ocr-det-long-side` | 글줄 검출 모델 `"mobile"`(기본)·`"server"`(~88MB, 첫 사용 시 다운로드)·`"medium"`(PP-OCRv6, ~62MB, 첫 사용 시 다운로드 — 기울임·흐림·스캔 입력용)·로컬 파일 `{path, sha256}`, 검출 입력 긴 변(32~4096, 기본 960) |
 | `ocrRec` · `ocrRecDict` | `--ocr-rec` · `--ocr-rec-dict` (+ `--ocr-*-sha256`) | 글자 인식 모델 — 기본은 기본 rec 로 읽고 뚜렷한 손글씨 쪽만 손글씨 rec 로 다시 읽음. `"printed"`(기본 rec 만)·`"handwriting"`(수기 서류용 한국어 손글씨 rec, ~15MB, 첫 사용 시 다운로드)·`"auto"`(기본보다 너그러운 문턱으로 손글씨 쪽을 다시 읽음)·로컬 파일 `{path, sha256}`(미세조정 rec 등), 사전은 로컬 파일. SHA-256 이 다르면 로드하지 않음 |
 | `formulaOcr` | `--formula-ocr` | PDF·이미지 수식 OCR(MFD+MFR, 모델 ~155MB) — 감지한 수식을 `$…$`·`$$…$$` 로(이미지는 그 자리 OCR 글을 수식으로 바꾼다) |
@@ -257,6 +260,7 @@ await parse(buffer, {                   // 외부 OCR (Claude Vision, Tesseract 
 })
 ```
 
+- 외부 OCR 함수는 OCR 할 쪽이면 쪽 전체를 받고, 텍스트층이 멀쩡한 쪽의 글 없는 그림(차트 등)이면 그 그림 영역만 잘라 받습니다. 결과는 그 그림 자리에 들어가고, 표 칸 안 그림이면 그 칸 안에 들어갑니다(#225).
 - 외부 OCR 완전 예제: [`examples/minicpm-ocr`](../examples/minicpm-ocr) — 자체 호스팅 MiniCPM-OCR(vLLM·SGLang·llama.cpp·Ollama)을 `OcrProvider` 로 연결합니다. 네트워크 호출은 예제 코드가 맡고 kordoc 본체는 통신하지 않습니다. 처리 시간·쪽 단위 CER 실측 스크립트도 들어 있습니다.
 - API 키 없이 로컬 CPU 로 읽습니다(PP-OCRv5 korean ONNX — 완성형 한글 11,172자 전량).
 - 텍스트층이 없거나 깨진 쪽만 OCR 하고, 스캔본의 표 구조도 복원합니다.
@@ -285,11 +289,19 @@ await parse("인쇄 스캔.pdf", { ocr: true, ocrRec: "printed" })              
   이미지 입력은 EXIF 방향을 적용한 이미지 기준입니다(24MP 를 넘어 줄였으면 줄인 크기).
 - 줄은 블록을 만드는 데 쓴 것입니다. 텍스트층이 있는 쪽의 그림 영역만 읽은 쪽은 `regionsOnly: true` 이고 영역 안 줄만 담깁니다(그림 글 병합 판정 전). 이 경로는 원본 PDF 영역과 좌표를 맞추기 위해 쪽 전체를 회전하지 않으며 `deskewAngle`은 0입니다.
   사용자 OcrProvider·HWP 삽입 그림 OCR 은 줄 좌표가 없어 해당하지 않습니다. 옵션을 끄면 결과는 이전과 같습니다.
+- `ocrLineCandidates: N`(1~5)은 줄마다 `candidates` 를 `probability` 높은 순으로 붙입니다. `probability` 는 그 읽기의 확률(같은 글이 되는 CTC 정렬을 모두 더한 값, 빔 32·시점마다 상위 8 클래스의 근사)이라
+  같은 줄의 후보끼리 견줄 수 있고, 줄의 `confidence`(가장 유력한 정렬에서 글자별 최고 확률의 평균)와는 다른 척도입니다. 줄의 `text`·`confidence` 는 그대로입니다. 후보 글은 표기 후처리 전의 인식 결과라 기호·글머리에서 줄 `text` 와 다를 수 있으며,
+  줄 상자 하나를 읽어 그대로 낸 줄에만 붙습니다(이어 붙였거나 다시 읽어 고친 줄에는 없음). 손글씨 모델로 다시 읽은 쪽은 그 모델의 후보입니다.
+- `pageImages` 는 `ocrLines` 좌표가 가리키는 래스터를 페이지마다 `{ pageNumber, filename, width, height, mimeType, data }` 로 냅니다. 이미지 입력은 실제 포맷과 무관하게
+  EXIF 방향대로 세운 이미지(OCR 이 기울기를 보정했으면 보정한 것), PDF 는 OCR 배율로 렌더링한 페이지이고 OCR 하지 않은 페이지와 `ocr: false` 에서도 나옵니다.
+  `"webp"` 는 무손실이며 `sharp` 가 없거나 한 변이 16,383px 를 넘는 페이지는 PNG 로 냅니다(`mimeType` 으로 구분). 누적 128MB·래스터 픽셀 합계 10억(1,000페이지)에
+  닿은 뒤의 페이지는 빼고 `SKIPPED_IMAGE` 로 경고합니다 — PDF 는 OCR 한 페이지를 먼저 담습니다. 이미지 입력은 같은 페이지가 `images` 에도 실리므로 응답이 크면 `images: false` 를 함께 줍니다.
 - 로컬 모델 파일은 절대 경로 + SHA-256 이 필수이며, 엔진이 바이트를 읽어 대조한 뒤 그 바이트로 엽니다. rec 출력 클래스 수가 사전 + 2 가 아니면 거부합니다.
   내장 모델(`"server"`·`"handwriting"` 포함)은 `~/.cache/kordoc/models/ppocr/` 에 받고, `KORDOC_OFFLINE` 이면 받지 않습니다. 자동 OCR(`ocr` 미지정)은 고른 모델 파일이 있을 때만 돕니다.
 - `ocrRec: "handwriting"` 은 PP-OCRv5 korean rec 를 손글씨·공문서 데이터로 추가 학습한 공개 모델([korean-handwriting-rec](https://github.com/VerifiedIdiot/korean-handwriting-rec), Apache-2.0)입니다.
-  사전은 내장 한국어 사전을 그대로 씁니다. 수기 신청서·조사표처럼 손글씨가 많은 문서용이며, 장평이 좁은 숫자·빗금(쪽 표기 `1/2` 등)은 기본 모델보다 잘못 읽는 경우가 있어 기본값은 바꾸지 않았습니다.
-  기본 설정(4.24.42~)은 쪽마다 기본 모델로 읽고, 글자 확신도 평균이 0.9 미만인 쪽만 손글씨 모델로 다시 읽어 평균이 0.10 넘게 오르거나, 0.08 넘게 오르면서 손글씨 모델 평균이 0.95 이상이고 두 결과 글이 8% 넘게 다르며 글자가 80자 이상일 때 그 쪽을 바꿉니다(4.24.55~, 종전 0.85·0.10). 손글씨 모델은 그런 쪽을 처음 만났을 때 받고(OCR 을 지정하지 않은 PDF 자동 OCR 은 캐시에 있을 때만 씀), 받지 못하면 기본 모델 결과를 그대로 둡니다. `ocrRec: "printed"` 는 기본 모델만 씁니다.
+  수기 신청서·조사표처럼 손글씨가 많은 문서용입니다. v1.2 는 손으로 쓴 금액·날짜의 쉼표·점과 기호(₩ 〃 % + = # ² ~)를 읽고, 사전은 내장 한국어 사전 끝에 ₩·〃 를 더한 전용 사전을 씁니다(`ocrRecDict` 를 지정하면 그 사전을 씁니다).
+  기본·`"auto"` 의 다시 읽기는 v1.0(내장 사전)을 그대로 씁니다. 다시 읽기 문턱이 v1.0 기준이고, v1.2 는 인쇄 서식도 학습해 인쇄 쪽에서도 확신도가 올라가므로 확신도만으로는 손글씨 쪽과 인쇄 쪽을 구분하기 어렵습니다.
+  기본 설정(4.24.42~)은 쪽마다 기본 모델로 읽고, 글자 확신도 평균이 0.9 미만인 쪽만 손글씨 모델로 다시 읽어 평균이 0.10 넘게 오르거나, 0.08 넘게 오르면서 손글씨 모델 평균이 0.95 이상이고 두 결과 글이 8% 넘게 다르며 글자가 80자 이상일 때 그 쪽을 바꿉니다(4.24.55~, 종전 0.85·0.10). 손글씨 모델(v1.0)은 그런 쪽을 처음 만났을 때 받고(OCR 을 지정하지 않은 PDF 자동 OCR 은 캐시에 있을 때만 씀), 받지 못하면 기본 모델 결과를 그대로 둡니다. `ocrRec: "printed"` 는 기본 모델만 씁니다.
   `ocrRec: "auto"` 는 문턱이 너그럽습니다 — 확신도 평균 0.9 미만인 쪽을 다시 읽어 0.06 이상 오르면 바꾸고, 손글씨 모델을 미리 받습니다(손글씨 쪽은 인식을 두 번 하므로 그만큼 느립니다).
   고른 모델을 받지 못하거나 열지 못하면 기본 모델로 바꾸지 않고 실패(PDF 는 `OCR_FAILED` 경고)로 알립니다.
 - MCP `parse_document` 는 프리셋 이름만 받습니다 — `ocr_rec: "handwriting" | "auto"`·`ocr_det: "mobile" | "server" | "medium"`·`ocr_det_long_side`(32~4096). 로컬 모델 파일은 CLI·라이브러리에서 지정합니다.
@@ -386,7 +398,7 @@ npx kordoc profile 기관서식.hwpx                                   # 표 서
 npx kordoc levels 기관견본.hwpx                                     # 항목부호 단계별 글꼴·크기·굵기 → generate --levels
 npx kordoc generate 보고서.md -o 보고서.hwpx --levels-from 기관견본.hwpx  # 견본 단계별 서식 바로 적용
 npx kordoc measure 공개보고서.pdf --preset 보고서                     # 보고서 PDF 모양 재기: 여백·줄간격·단계별(□ㅇ-※) 글꼴·크기·장 번호칸 색
-npx kordoc generate 보고서.md -o 보고서.hwpx --preset 보고서 --layout 공개보고서.pdf  # 잰 모양을 프리셋 위에 적용(직접 준 옵션 우선)
+npx kordoc generate 보고서.md -o 보고서.hwpx --preset 보고서 --layout 공개보고서.pdf  # 잰 모양을 프리셋 위에 적용(직접 준 옵션 우선, --plain 과 함께 쓸 수 없음)
 npx kordoc generate 본문.md -o 새문서.hwpx --template 부서서식.hwpx     # 부서 견본의 제목표·담당 줄·요약 상자·□○-·※·표·참고 띠 서식으로 새 내용
 npx kordoc generate 보고서.md -o 보고서.hwpx --preset 보고서 --agency 국세청  # 중앙부처 기관 서식 (보도자료 2,670건 실측, 52곳·공통)
 npx kordoc pack build 보고서1.hwpx 보고서2.hwpx 보고서3.hwpx --name 광양시 -o 광양시.kpack  # 기관팩 — 우리 기관 문서로 서식 묶음 (docs/agency-pack.md)
@@ -398,6 +410,7 @@ npx kordoc redact 민원서류.hwpx -o 마스킹.hwpx                      # 서
 npx kordoc redact 민원서류.hwpx --mask-char '*' -o 마스킹.hwpx      # 마스크 문자 (기본 ●)
 npx kordoc redact 계약서.hwp --rules rrn,phone,crn --json --dry-run # 룰 선택 + 위치별 리포트만 (crn·IP 는 opt-in)
 npx kordoc redact 민원서류.hwpx --rules rrn,phone,email,name,address -o 마스킹.hwpx  # 이름·주소까지 (opt-in)
+npx kordoc redact 민원서류.hwpx --model -o 마스킹.hwpx              # 이름·주소를 학습 모델로도 (맨 이름·가린 이름까지, 아래 참고)
 npx kordoc redact 공문.pdf                                         # PDF·DOCX 등은 마스킹된 .redacted.md 만
 
 # 렌더
@@ -414,6 +427,12 @@ npx kordoc watch ./문서 --webhook https://api/hook  # 웹훅 알림
 ```
 
 - 개인정보 마스킹 결과는 공개 전에 사람이 최종 확인해야 합니다. 이미지 속 글자는 자동 탐지 범위에 포함되지 않습니다.
+- `redact --model` 은 인명·주소를 사전·문맥 룰과 함께 학습 모델 [schift-io/schift-ko-pii-ax-v1](https://huggingface.co/schift-io/schift-ko-pii-ax-v1)
+  로도 찾습니다(name·address 룰을 함께 켬). 룰이 일부러 놓치는 문맥 없는 맨 이름("이수아는 …"), 가린 이름(`홍○동`·`김영*`), 띄어 쓴
+  이름(`정 하 늘`), 동·지번만 있는 주소까지 잡고, 가리는 서식은 룰과 같습니다(성·시·군·구는 남김). 처음 한 번 int8 모델(151MB, `--model q4` 는
+  81MB)을 `~/.cache/kordoc/models/schift-pii/` 에 받고 SHA-256 을 대조하며, `onnxruntime-node`(optional dependency)가 필요합니다. 512토큰
+  조각마다 CPU 로 수십~200ms 가 더 듭니다. 폐쇄망은 온라인 PC 의 같은 캐시 폴더 파일을 반입하세요. 모델은 Schift License v2.0(Apache 2.0 +
+  직전 회계연도 매출 1천만 달러 초과 법인의 영리 사용 제한, 연구·평가·비영리는 항상 허용)이라 npm 패키지에 들어 있지 않고 켤 때만 받습니다.
 - `watch -d` 는 하위 폴더 구조를 그대로 둡니다.
 - `check-ocr-models`·`check-formula-models` 는 없는 모델을 내려받습니다 — 상태만 보려면 `--status-only`.
 - `lint` 에 HWPX·HWP·PDF 등 문서를 주면 본문을 파싱해 검사합니다. 파싱한 글은 연속 공백이 접히고 원문 굵게가 `**` 로
@@ -490,7 +509,7 @@ Windows 에서 Claude Desktop 이 `.cmd` 를 못 찾으면 `"command": "cmd", "a
 | `patch_document` | 편집한 Markdown 을 원본 HWPX/HWP 에 서식 보존 반영 |
 | `convert_to_hwpx` | HWP → HWPX 변환 — HWP 5.x 는 서식 그대로(글꼴·문단 모양·표·그림·도형·수식·머리말·각주·차트), HWP 3.x 는 글·표만. 같은 이름 .hwpx 가 이미 있으면 `output_path` 필요 |
 | `extract_profile` | 참조 HWPX 의 표 서식 프로필 JSON — `generate_document` 의 `profile_path` 로 재현 |
-| `generate_document` | Markdown(표·수식·차트) → HWPX, 공문서 프리셋 (표 합계 행은 기본 머리행 바로 아래 — `total_row`), 부서 견본 `template_path`·기관팩 `pack_path`, 보고서 PDF 모양 `layout_path` |
+| `generate_document` | Markdown(표·수식·차트) → HWPX, 공문서 프리셋 (표 합계 행은 기본 머리행 바로 아래 — `total_row`), 부서 견본 `template_path`·기관팩 `pack_path`, 보고서 PDF 모양 `layout_path`(`preset` 과 함께) |
 | `build_agency_pack` | 기관 문서(HWPX) 몇 건 → 기관팩(.kpack) — 대표 견본 고르기·원문 비우기·작성 요령 ([기관팩](agency-pack.md)) |
 | `agency_pack_info` | 기관팩 요약·작성 요령 — 팩으로 원고를 쓰기 전에 읽는다 |
 | `lint_document` | 공문서 검수 — 표기법 + 문체·윤문·구성·수치 대조·예산(산출근거 검산·표 합계·외화·증감 기준) 옵트인. 지적마다 줄·글자 위치 |
@@ -557,7 +576,8 @@ ZIP 종류를 가르려면 `detectFormat()` 이 `hwpx` 일 때 `await detectZipF
 | 함수 | 설명 |
 |------|------|
 | `lintGongmunText(text, { document?, parsed? })` | 공문서 표기법 27룰 + AI 슬롭 2룰 (`document: true` 면 붙임·"끝." 문서 단위 검사 포함, `parsed: true` 는 문서를 파싱한 글 — 원고 전용 규칙 제외) |
-| `redactMarkdown(text, options?)` / `redactText(...)` | 개인정보 탐지 + 마스킹 — 텍스트 단위 (파일 단위는 CLI `redact`·MCP `redact_document`) |
+| `redactMarkdown(text, options?)` / `redactText(...)` | 개인정보 탐지 + 마스킹 — 텍스트 단위 (파일 단위는 CLI `redact`·MCP `redact_document`). `modelSpans` 에 학습 모델 스팬을 주면 인명·주소에 섞는다 |
+| `loadPiiModel({ variant? })` | 인명·주소 학습 모델(schift-ko-pii-ax-v1, int8·q4) — `await m.detect(text)` 의 스팬을 같은 `text` 의 `redactMarkdown(text, { rules, modelSpans })` 로 |
 | `blocksToChunks(blocks, options?)` | RAG 구조 청크 — 헤딩·개조식 위계 breadcrumb + 표 독립 청크 |
 | `blocksToMarkdown(blocks)` | IRBlock[] → Markdown |
 | `blocksToPages(blocks)` | IRBlock[] → `[{ pageNumber, markdown }]` |

@@ -64,7 +64,7 @@ export function registerGenerateCommands(program: Command): void {
     .option("--sizes <spec>", "개조식 요소별 크기(pt): dae=16,cham=13,table=12,coverTitle=30 …")
     .option("--levels <spec>", "항목부호 단계별 위계 타이포: 0=HY견고딕/17/bold,1=한컴돋움/15/bold,2=휴먼명조/14 (depth 0~7, 숫자=pt·bold·plain·글꼴명)")
     .option("--levels-from <hwpx>", "견본 HWPX 에서 항목부호 단계별 글꼴·크기·굵기를 배워 적용 (kordoc levels 와 같은 추출, --levels 로 준 단계가 우선)")
-    .option("--layout <pdf>", "보고서 PDF 의 모양을 재서 적용: 여백·줄간격·단계별(□ㅇ-※) 글꼴·크기·장 번호칸 색 (kordoc measure 와 같은 측정, 직접 준 옵션이 우선)")
+    .option("--layout <pdf>", "보고서 PDF 의 모양을 재서 적용: 여백·줄간격·단계별(□ㅇ-※) 글꼴·크기·장 번호칸 색 (kordoc measure 와 같은 측정, 직접 준 옵션이 우선, --plain 과 함께 쓸 수 없음)")
     .option("--bullet2 <char>", "2단계 항목부호: ㅇ(이응 — 기안문·공고문 실측 지배)·○(원 — 보고서 양식)·◦·❍")
     .option("--agency <name>", "기관 서식 — 중앙행정기관 이름(국세청·교육부 …) 또는 공통. 보도자료 2,670건 실측 단계 글꼴·크기·2단계 부호·표 머리·기관 색 (보고서·계획서·업무보고·개조식·보도자료)")
     .option("--suppress-single", "단일 형제 항목 부호 생략 (편람 규정 — 기본은 하나여도 부호 부여)")
@@ -167,6 +167,11 @@ export function registerGenerateCommands(program: Command): void {
           if (!silent) process.stderr.write(`[kordoc] ${asHwp ? "HWP" : "HWPX"} 생성 (${opts.pack ? "기관팩" : "견본"}:${basename(tplPath)}) → ${outPath}\n`)
           if (opts.json) process.stdout.write(JSON.stringify({ output: outPath, preset: null, ...(opts.pack ? { pack: tplPath, packKind: opts.packKind ?? null } : { template: tplPath }), bytes: bytes.byteLength, warnings }) + "\n")
           return
+        }
+
+        if (plain && opts.layout !== undefined) {
+          process.stderr.write("[kordoc] --layout 은 --plain 과 함께 쓸 수 없습니다\n")
+          process.exit(1)
         }
 
         // 공문서 옵션 구성 — 값 검증(열거)과 조립은 gongmun-surface SSOT, 여기는
@@ -584,6 +589,7 @@ export function registerGenerateCommands(program: Command): void {
     .command("redact <files...>")
     .description("개인정보 서식 보존 마스킹 — 주민·외국인등록번호·전화·이메일·카드·계좌·사업자등록번호·여권·운전면허(--rules 로 인명·주소 opt-in)를 탐지해 HWPX/HWP는 원본 서식 그대로 같은 길이로 가린 파일(본문·표·머리말/꼬리말·각주·글상자·미리보기·메타데이터 포함), 그 외 포맷(PDF 등)은 원본을 건드리지 않고 마스킹된 마크다운만 출력. 자동 검출 보조 도구이므로 결과는 반드시 사람이 최종 확인하세요 (이미지 속 글자는 탐지 불가)")
     .option("--rules <csv>", "적용 룰 (기본: rrn,phone,email,card,account,brn,passport,driver — crn(법인등록번호),ip,name(인명),address(주소)는 opt-in)")
+    .option("--model [variant]", "인명·주소를 학습 모델(schift-ko-pii-ax-v1)로도 탐지 — name·address 룰을 함께 켬. variant: int8(기본, 처음 151MB 받음)·q4(81MB). onnxruntime-node 필요, 모델은 Schift License v2.0")
     .option("--mask-char <ch>", "마스크 문자 1글자 (기본: ●)")
     .option("-o, --output <path>", "출력 경로 (단일 파일 시)")
     .option("-d, --out-dir <dir>", "출력 디렉토리 (다중 파일 시)")
@@ -602,6 +608,12 @@ export function registerGenerateCommands(program: Command): void {
       const rules = opts.rules
         ? String(opts.rules).split(",").map((r: string) => r.trim()).filter(Boolean)
         : [...DEFAULT_REDACT_RULES]
+      const modelVariant = opts.model === undefined ? undefined : opts.model === true ? "int8" : String(opts.model)
+      if (modelVariant && modelVariant !== "int8" && modelVariant !== "q4") {
+        process.stderr.write(`[kordoc] 알 수 없는 모델: ${modelVariant} (허용: int8, q4)\n`)
+        process.exit(1)
+      }
+      if (modelVariant) for (const r of ["name", "address"]) if (!rules.includes(r)) rules.push(r)
       const badRule = rules.find((r: string) => !KNOWN_RULES.has(r))
       if (badRule) {
         process.stderr.write(`[kordoc] 알 수 없는 룰: ${badRule} (허용: ${[...KNOWN_RULES].join(", ")})\n`)
@@ -659,6 +671,7 @@ export function registerGenerateCommands(program: Command): void {
           const buffer = readFileSync(absPath)
           const r = await redactDocument(toArrayBuffer(buffer), {
             rules: rules as never, maskChar, filePath: absPath, dryRun: opts.dryRun,
+            model: modelVariant ? { variant: modelVariant as "int8" | "q4" } : undefined,
           })
           // 리포트 기준: HWPX/HWP 는 파일 안 위치(본문·머리말·미리보기 …), 그 외 포맷은 본문 마크다운
           const listed = r.fileHits.length > 0

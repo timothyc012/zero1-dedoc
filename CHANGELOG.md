@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Zero1 fork
 
+- Merged upstream Kordoc v4.25.0 → v4.25.5 (25 commits: `ocrLineCandidates`, `pageImages`, OcrProvider figure-region OCR and table-cell figures, handwriting rec v1.2.0, `fill -o x.hwp` writing HWP 5, parse-worker async reads, `--layout` guard, opt-in redact person/address model). `ocrLanguage` validation and the German v6 handwriting-fallback rule are kept on top of upstream's new OCR options.
 - Merged upstream Kordoc v4.24.63 → v4.25.0 (128 commits: hayro wasm PDF text-layer engine replacing pdf.js, HWP 5.0 save, PDF layout measuring for report generation, image normalisation for LLM APIs, Hancom automation hardening). The fork's PDF caption-gap table split, German v6 OCR path and `ocrLinesInPdfSpace()` page frames are carried onto the hayro parser.
 - Merged upstream Kordoc v4.24.38 → v4.24.63 (165 commits: OCR `pageRotation`, Rust xml-flat reader, gVisor sandbox, QR codes, HTML cell links). Restored OCR block geometry to the original page orientation after quarter-turn recognition on PDF and image inputs, and fixed the PDF-space line mapping to use box edges.
 - Carried upstream's page-orientation detection to the German v6 engine: pages whose detected boxes are mostly tall are probed at 0°/90°/270° and uprighted when rotation reads clearly better, the same contract as `OcrEngine` (`pageRotation`, caller re-runs the rotated raster).
@@ -22,6 +23,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Adopted the upstream v4.16.3 image-path confinement fix with Unicode image-name support.
 - Adopted upstream script-tag support for superscript/subscript and PDF two-column author affiliations.
 - Fixed DOCX inline OMML equations so they stay in their original position relative to surrounding runs.
+
+## [4.25.5] - 2026-11-23
+
+### Added
+
+- redact: 인명·주소 학습 모델 opt-in — CLI `redact --model [int8|q4]`, MCP `redact_document` 의 `use_model`, `redactDocument({ model })`, 라이브러리 `loadPiiModel()` + `redactText`·`redactMarkdown` 의 `modelSpans`. Hugging Face `schift-io/schift-ko-pii-ax-v1`(A.X-Encoder-base 미세조정 BIOES 태거)을 onnxruntime-node 로 돌려(리비전 고정·SHA-256 대조, 캐시 `schift-pii/`) 룰이 일부러 놓치는 문맥 없는 맨 이름·가린 이름(홍○동·김영*)·띄어 쓴 이름·동/지번만 있는 주소를 잡는다. 모델 스팬은 RULE_PRIORITY 의 name·address 자리에서 사전 룰보다 먼저 차지하고(번호형 룰과 겹치면 버림, 사전 룰은 남은 곳에서 그대로 — 합집합), 같은 서식 보존 마스킹을 입힌다(성·시·군·구 남김, 공백 뺀 두 글자 이하 인명은 다 가림). 자리표시자 번지("자양로 000")와 가릴 글자가 없는 스팬(이미 가린 이름 "이○○")은 버린다. `--model` 을 켜면 name·address 룰도 켜진다. 기본은 꺼져 있고 끄면 출력은 그대로. `bench/redact-bench.mjs --model[=int8|q4]` 로 synthetic·external 트랙을 잰다 — synthetic all micro F1 0.995 → 0.998(인명 재현율 0.962 → 1.000, 음성 절 오탐 1: "세면장 조도임"), external 인명 재현율 0.878 → 1.000·정밀도 1.000 유지(473문장 중 모델 학습에 들어간 253문장을 뺀 220문장도 0.879 → 1.000)
+
+## [4.25.4] - 2026-11-23
+
+### Added
+
+- `ocrLineCandidates` 옵션(CLI `--ocr-line-candidates <n>`, 1~5) — `ocrLines` 의 연장으로, 줄마다 인식 모델의 상위 읽기 후보를 `candidates: [{ text, probability }]` 로 낸다. `probability` 는 그 읽기의 확률(같은 글이 되는 CTC 정렬을 모두 더한 값 — prefix beam search, 빔 32·시점마다 상위 8 클래스의 근사)이라 같은 줄의 후보끼리 견줄 수 있고, 줄의 `confidence`(가장 유력한 정렬에서 글자별 최고 확률의 평균)와는 다른 척도다. 줄의 `text`·`confidence` 는 그대로다. 후보 글은 표기 후처리 전의 인식 결과이며 줄 상자 하나를 읽어 그대로 낸 줄에만 붙는다. `ocrLines` 와 함께 쓰고 범위 밖 값은 거부한다. parse-worker protocol 2·Python SDK(`ocr_line_candidates`, `result.ocr_line_candidates`)·Java SDK(`ocrLineCandidates(n)`, `result.ocrLineCandidates()`)도 받는다. 기본은 꺼져 있고 끄면 출력은 그대로
+- `pageImages` 옵션(CLI `--page-images png|webp`) — 기존 OCR 경로가 읽은 페이지를 그대로 결과 `pageImages`(페이지마다 `pageNumber`·`filename`·`width`·`height`·`mimeType`·`data`)로 낸다. `ocrLines` 좌표가 가리키는 래스터다 — 이미지 입력은 실제 포맷·EXIF 방향과 무관하게 세운 이미지(OCR 이 기울기를 보정했으면 보정한 것), PDF 는 OCR 배율로 렌더링한 페이지이며 OCR 하지 않은 페이지와 `ocr: false` 에서도 낸다. `true`·`"png"` 는 PNG, `"webp"` 는 무손실 WebP. 누적 128MB·래스터 픽셀 합계 10억에 닿은 뒤의 페이지는 빼고 `SKIPPED_IMAGE` 로 알린다. parse-worker protocol 2(`files` 전송 포함)·Python SDK(`page_images`, `result.page_images`)·Java SDK(`pageImages(…)`, `result.pageImages()`)도 받는다. 기본은 꺼져 있고 끄면 출력은 그대로
+
+### Fixed
+
+- CLI: `fill 서식.hwp -o 결과.hwp` 가 채운 HWPX(zip)를 `.hwp` 이름으로 써서 한글이 열지 못하던 것(#229). `-o` 확장자가 `.hwp` 이면 `generate` 처럼 HWP 5.x 로 바꿔 쓰고 변환 경고를 stderr 로 낸다. `hwpx-preserve`(기본)·`hwpx` 두 경로 모두
+
+## [4.25.3] - 2026-11-21
+
+### Fixed
+
+- PDF: `ocr` 에 함수(OcrProvider)를 주면 텍스트층이 멀쩡한 쪽의 글 없는 그림(차트 등)을 OCR 대상으로 고르지 않아 함수가 한 번도 불리지 않던 것(#225). 판정을 `ocr: true` 와 같게 하고, 그런 쪽은 쪽 전체가 아니라 그림 영역마다 잘라 함수를 부르며 결과를 그 그림 자리에 넣는다. 기본·`true`·`false`·`"force"` 출력은 그대로
+- PDF: 표 칸 안 그림(레이아웃 표 칸에 든 차트 등)의 그림 영역 OCR 결과가 표와 겹친다는 이유로 버려지던 것(#225). 표를 만들 때 그림이 놓인 칸의 사각형을 남겨 두고(`IMAGE_CELL_BOXES`), 결과 상자 가운데가 든 그림 칸의 `blocks`·`text` 에 넣는다 — HWP·HWPX 칸 안 그림 글(#143)과 같은 자리. OcrProvider·`ocr: true`·자동 OCR(모델 캐시 있을 때 기본값) 모두 해당해, 표 칸에 그림이 든 PDF 는 기본 출력도 그 칸에 그림 속 글이 들어간다. `ocr: false` 출력은 그대로
+
+### Changed
+
+- OCR: `ocrRec: "handwriting"` 의 손글씨 rec 를 korean-handwriting-rec v1.2.0 으로 올린다. 서류에 손으로 쓰는 기호(₩ 〃 % + = # ² ~)가 든 줄 39.7% → 97.3%, 손글씨 금액·날짜의 쉼표·점 56.8% → 96.9%(기본 rec 대비, 모델 저장소 공개 값). 이 버전은 내장 사전 끝에 ₩·〃 를 더한 전용 사전(`rec_korean_hw_v1.2.yml`)과 함께 쓴다 — `ocrRecDict` 를 주면 종전처럼 그것이 우선. 기본·`"auto"` 의 손글씨 다시 읽기는 v1.0(`rec_korean_hw.onnx`)·내장 사전 그대로라 출력이 바뀌지 않는다. 캐시 파일명에 버전을 붙여(`rec_korean_hw_v1.2.onnx`) 두 버전을 한 캐시에 함께 둔다. 폐쇄망에서 `ocrRec: "handwriting"` 을 쓰려면 두 파일을 반입한다(`docs/offline-deployment.md`)
+
+## [4.25.2] - 2026-11-19
+
+### Fixed
+
+- `parse-worker`(protocol 1·2)가 입력 파일을 비동기로 읽는다(#224). 종전엔 동기로 읽어 큰 파일을 읽는 동안 워커의 이벤트 루프(신호 처리·stdout 비우기)가 멈췄다. 150MB 입력에서 함수가 돌아오기까지 동기 구간 14ms → 0ms
+
+## [4.25.1] - 2026-11-19
+
+### Changed
+
+- `generate --layout` 을 `--plain` 과 함께 주거나 MCP `generate_document` 에 `preset` 없이 `layout_path` 를 주면 HWPX 를 만들기 전에 오류로 멈춘다(#217). 종전엔 PDF 를 읽지 않고 범용 HWPX 를 만들어 PDF 모양 옵션이 말없이 빠졌다
 
 ## [4.25.0] - 2026-11-18
 

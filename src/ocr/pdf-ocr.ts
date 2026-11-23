@@ -22,6 +22,7 @@ import { UNRULED_REGION_TABLES } from "../pdf/ocr-region-merge.js"
 import { detectRulingLines, rulingToPdfLines, type RulingLines } from "./ruling-lines.js"
 import { DEFAULT_OCR_TUNING, getOcrEngine, type OcrItem, type OcrPageStats, type OcrTuning } from "./engine.js"
 import { deskewPage, rotateQuarter } from "./deskew.js"
+import type { PageImageSink, PageRaster } from "./page-images.js"
 import { copyOcrTextGaps } from "./text-gaps.js"
 import { similarity } from "../diff/text-diff.js"
 import { DEFAULT_OCR_MODELS, ensureOcrModelsFor, handwritingFallbackModels, ocrModelsCached, resolveOcrModels, type OcrModelSelection } from "./models.js"
@@ -98,7 +99,8 @@ export function builtinOcrConfig(o: ParseOptions | undefined): Readonly<BuiltinO
     models,
     ...(o.ocrRec === "auto" ? { handwriting: handwritingFallbackModels(models), autoRec: AUTO_REC }
       : o.ocrRec === undefined && (!o.ocrLanguage || ocrLanguageOf(o.ocrLanguage) === "korean") ? { handwriting: handwritingFallbackModels(models), autoRec: o.ocr ? { ...DEFAULT_AUTO_REC, fetch: true as const } : DEFAULT_AUTO_REC } : {}),
-    tuning: o.ocrDetLongSide === undefined ? DEFAULT_OCR_TUNING : { ...DEFAULT_OCR_TUNING, detLongSide: o.ocrDetLongSide },
+    tuning: o.ocrDetLongSide === undefined && !o.ocrLineCandidates ? DEFAULT_OCR_TUNING
+      : { ...DEFAULT_OCR_TUNING, ...(o.ocrDetLongSide !== undefined ? { detLongSide: o.ocrDetLongSide } : {}), ...(o.ocrLineCandidates ? { lineCandidates: o.ocrLineCandidates } : {}) },
     lines: o.ocrLines === "all" ? "all" : o.ocrLines ? "kept" : undefined,
   }
 }
@@ -171,7 +173,7 @@ export function reportModelDownload(p: { phase: string; downloaded: number; spec
 
 /** OcrItem(래스터 px) → 결과 줄 */
 export function toOcrLine(it: OcrItem, dropped = false): OcrLine {
-  return { text: it.text, box: { x: it.x, y: it.y, w: it.w, h: it.h }, confidence: it.confidence, ...(dropped ? { dropped: true as const } : {}) }
+  return { text: it.text, box: { x: it.x, y: it.y, w: it.w, h: it.h }, confidence: it.confidence, ...(dropped ? { dropped: true as const } : {}), ...(it.candidates && { candidates: it.candidates }) }
 }
 
 /** 쪽 줄 묶음 — 블록에 쓴 줄 + (all) 버린 줄을 위→아래, 왼→오른 순으로 */
@@ -216,6 +218,8 @@ export async function runPdfOcr(
   config: Readonly<BuiltinOcrConfig> = DEFAULT_BUILTIN_OCR,
   /** config.lines 일 때 쪽별 OCR 줄을 여기에 모은다 */
   linesOut?: Map<number, OcrPageLines>,
+  /** pageImages 옵션일 때 OCR 이 읽은 페이지 래스터를 여기에 모은다 */
+  rastersOut?: PageImageSink,
 ): Promise<Map<number, IRBlock[]>> {
   const result = new Map<number, IRBlock[]>()
   if (targets.size === 0) return result
@@ -240,8 +244,8 @@ export async function runPdfOcr(
       const page = doc.getPage(pageNo - 1)
       onProgress?.(++done, targets.size)
       try {
-        const { blocks, lines } = await withTimeout(
-          ocrOnePage(page, pageNo, mode, engine, warnings, detectTables, vectorOps?.get(pageNo), imageRegions?.get(pageNo), config),
+        const { blocks, lines, raster } = await withTimeout(
+          ocrOnePage(page, pageNo, mode, engine, warnings, detectTables, vectorOps?.get(pageNo), imageRegions?.get(pageNo), config, !!rastersOut),
           PAGE_TIMEOUT_MS,
           `OCR 페이지 ${pageNo} 타임아웃 (${PAGE_TIMEOUT_MS / 1000}초)`,
         )
@@ -251,6 +255,7 @@ export async function runPdfOcr(
         result.set(pageNo, blocks)
         // 줄은 블록과 함께 받은 쪽만 — 타임아웃으로 버린 쪽이 뒤늦게 끝나도 섞이지 않는다
         if (lines) linesOut?.set(pageNo, lines)
+        if (raster) await rastersOut?.add(pageNo, raster)
       } catch (e) {
         warnings.push({
           page: pageNo,
@@ -276,7 +281,9 @@ export async function ocrOnePage(
   vectorOps?: PageOps,
   regions?: Array<{ x1: number; y1: number; x2: number; y2: number }>,
   config: Readonly<BuiltinOcrConfig> = DEFAULT_BUILTIN_OCR,
-): Promise<{ blocks: IRBlock[]; lines?: OcrPageLines }> {
+  /** 읽은 래스터도 돌려준다 (pageImages) */
+  wantRaster = false,
+): Promise<{ blocks: IRBlock[]; lines?: OcrPageLines; raster?: PageRaster }> {
   let { originalWidth: pdfW, originalHeight: pdfH } = page.getOriginalSize()
   const renderScale = Math.min(OCR_RENDER_SCALE, Math.sqrt(MAX_OCR_PIXELS / Math.max(1, pdfW * pdfH)))
   if (renderScale < OCR_RENDER_SCALE) {
@@ -336,8 +343,10 @@ export async function ocrOnePage(
     }
     const scale = rh / pdfH
     /** 블록과 함께 돌려줄 쪽 줄 (config.lines 일 때만) */
+    // 줄 좌표의 기준 래스터 — 기울기·눕힌 페이지를 바로잡은 것
+    const raster = wantRaster ? { raster: { data: upright, width: rw, height: rh } } : undefined
     const withLines = (blocks: IRBlock[], kept: OcrItem[], regionsOnly = false) =>
-      config.lines ? { blocks, lines: { ...pageLines(pageNo, rw, rh, scale, angle, kept, stats.dropped, regionsOnly), ...(pageRotation ? { pageRotation } : {}) } } : { blocks }
+      config.lines ? { blocks, lines: { ...pageLines(pageNo, rw, rh, scale, angle, kept, stats.dropped, regionsOnly), ...(pageRotation ? { pageRotation } : {}) }, ...raster } : { blocks, ...raster }
     // 텍스트층이 있는 쪽의 그림 영역만 읽을 때는 영역마다 그 안 글줄로 따로 블록을 만든다 — 쪽 전체로 묶으면 본문 줄과 그림 글이
     // 한 문단으로 합쳐져 영역 판정(mergeOcrImageRegions)에서 빠진다
     if (regions) {
@@ -378,6 +387,7 @@ export async function ocrOnePage(
   }
 
   // 사용자 프로바이더 — PNG 인코딩 후 호출, 페이지당 paragraph (종전 계약)
+  const raster = wantRaster ? { raster: { data: rgba, width: rw, height: rh } } : undefined
   type SharpPngFactory = (
     input: Uint8Array,
     opts: { raw: { width: number; height: number; channels: number } },
@@ -389,14 +399,61 @@ export async function ocrOnePage(
   const sharpAny = sharpModRaw as { default?: SharpPngFactory } | SharpPngFactory
   const sharp: SharpPngFactory =
     typeof sharpAny === "function" ? sharpAny : (sharpAny.default ?? (sharpAny as unknown as SharpPngFactory))
-  const png = await sharp(rgba, { raw: { width: rw, height: rh, channels: 4 } })
-    .png()
-    .toBuffer()
+  const encode = (data: Uint8Array, width: number, height: number) => sharp(data, { raw: { width, height, channels: 4 } }).png().toBuffer()
 
+  // 텍스트층이 멀쩡한 쪽은 그림 영역마다 잘라 넘기고 그 영역 상자를 단다 — 그림 영역 병합은 영역 안 상자가 있는 블록만 받는다(#225)
+  if (regions) {
+    const blocks: IRBlock[] = []
+    for (const r of regions) {
+      const crop = cropRegion(rgba, rw, rh, pdfH, rh / pdfH, r)
+      if (!crop) continue
+      const text = (await mode(new Uint8Array(await encode(crop.rgba, crop.width, crop.height)), pageNo, "image/png")).trim()
+      if (text) blocks.push({ type: "paragraph", text, pageNumber: pageNo, bbox: { page: pageNo, x: r.x1, y: r.y1, width: r.x2 - r.x1, height: r.y2 - r.y1 } })
+    }
+    if (!blocks.length) warnings.push({ page: pageNo, message: `페이지 ${pageNo} 그림 영역 OCR 결과 없음`, code: "OCR_FAILED" })
+    return { blocks, ...raster }
+  }
+
+  const png = await encode(rgba, rw, rh)
   const text = await mode(new Uint8Array(png), pageNo, "image/png")
   // 빈 결과는 위 runPdfOcr 가 OCR_FAILED 로 남긴다
-  if (!text.trim()) return { blocks: [] }
-  return { blocks: [{ type: "paragraph", text: text.trim(), pageNumber: pageNo }] }
+  if (!text.trim()) return { blocks: [], ...raster }
+  return { blocks: [{ type: "paragraph", text: text.trim(), pageNumber: pageNo }], ...raster }
+}
+
+/**
+ * OCR 하지 않은 페이지의 래스터(pageImages) — OCR 과 같은 배율로 렌더링만 한다. 렌더링하기 전에 페이지 크기로 픽셀 예산을 잡아
+ * (PageImageSink.reserve) 상한을 넘긴 뒤로는 렌더링하지 않고, 페이지마다 OCR 과 같은 제한 시간을 건다(pdfium 렌더링·PNG 인코딩은
+ * 동기라 도중에 끊지는 못한다). 렌더링하지 못한 페이지는 경고하고 넘어간다
+ */
+export async function renderPdfPageImages(buffer: ArrayBuffer, pages: number[], out: PageImageSink, warnings: ParseWarning[]): Promise<void> {
+  if (!pages.length) return
+  const pdfiumMod = await tryImport<typeof import("@hyzyla/pdfium")>("@hyzyla/pdfium", () => import("@hyzyla/pdfium"))
+  const pdfium = await pdfiumMod.PDFiumLibrary.init()
+  const doc = await pdfium.loadDocument(new Uint8Array(buffer))
+  try {
+    const count = doc.getPageCount()
+    for (const pageNo of pages) {
+      if (pageNo < 1 || pageNo > count) continue
+      try {
+        const page = doc.getPage(pageNo - 1)
+        const { originalWidth: pdfW, originalHeight: pdfH } = page.getOriginalSize()
+        // ocrOnePage 와 같은 배율
+        const scale = Math.min(OCR_RENDER_SCALE, Math.sqrt(MAX_OCR_PIXELS / Math.max(1, pdfW * pdfH)))
+        if (!out.reserve(Math.ceil(pdfW * scale) * Math.ceil(pdfH * scale))) continue
+        // 받은 뒤에 담는다 — 제한 시간을 넘겨 버린 페이지가 뒤늦게 끝나도 섞이지 않는다 (runPdfOcr 의 줄과 같은 규칙)
+        out.push(await withTimeout((async () => {
+          const r = await page.render({ scale, render: async ({ data }) => data })
+          return out.encode(pageNo, { data: bgraToRgba(r.data), width: r.width, height: r.height })
+        })(), PAGE_TIMEOUT_MS, `pageImages 페이지 ${pageNo} 타임아웃 (${PAGE_TIMEOUT_MS / 1000}초)`))
+      } catch (e) {
+        warnings.push({ page: pageNo, message: `페이지 ${pageNo} pageImages 생략: ${e instanceof Error ? e.message : String(e)}`, code: "SKIPPED_IMAGE" })
+      }
+    }
+  } finally {
+    doc.destroy()
+    pdfium.destroy()
+  }
 }
 
 /** Restore boxes to the original PDF raster orientation after layout, without reordering text. */
@@ -474,6 +531,19 @@ export function stretchFaintCrop(rgba: Uint8Array): void {
 }
 
 /** 그림 영역마다 두 배 래스터에서 잘라 다시 인식한 글줄 — 좌표는 쪽 배율 래스터 기준으로 되돌린다 */
+/** 쪽 래스터(배율 scale, 위가 0)에서 PDF 좌표(pt, 아래가 0) 영역을 잘라 낸다. 16px 미만이면 null */
+function cropRegion(
+  rgba: Uint8Array, rw: number, rh: number, pdfH: number, scale: number,
+  r: { x1: number; y1: number; x2: number; y2: number },
+): { rgba: Uint8Array; width: number; height: number; x0: number; y0: number } | null {
+  const x0 = Math.max(0, Math.floor(r.x1 * scale)), y0 = Math.max(0, Math.floor((pdfH - r.y2) * scale))
+  const cw = Math.min(rw, Math.ceil(r.x2 * scale)) - x0, ch = Math.min(rh, Math.ceil((pdfH - r.y1) * scale)) - y0
+  if (cw < 16 || ch < 16) return null
+  const crop = new Uint8Array(cw * ch * 4)
+  for (let y = 0; y < ch; y++) crop.set(rgba.subarray(((y0 + y) * rw + x0) * 4, ((y0 + y) * rw + x0 + cw) * 4), y * cw * 4)
+  return { rgba: crop, width: cw, height: ch, x0, y0 }
+}
+
 async function closerReads(
   rgba: Uint8Array, rw: number, rh: number, pdfH: number, hi: number,
   regions: Array<{ x1: number; y1: number; x2: number; y2: number }>,
@@ -482,11 +552,9 @@ async function closerReads(
 ): Promise<Array<OcrItem[] | null>> {
   const out: Array<OcrItem[] | null> = []
   for (const r of regions) {
-    const x0 = Math.max(0, Math.floor(r.x1 * hi)), y0 = Math.max(0, Math.floor((pdfH - r.y2) * hi))
-    const cw = Math.min(rw, Math.ceil(r.x2 * hi)) - x0, ch = Math.min(rh, Math.ceil((pdfH - r.y1) * hi)) - y0
-    if (cw < 16 || ch < 16) { out.push(null); continue }
-    const crop = new Uint8Array(cw * ch * 4)
-    for (let y = 0; y < ch; y++) crop.set(rgba.subarray(((y0 + y) * rw + x0) * 4, ((y0 + y) * rw + x0 + cw) * 4), y * cw * 4)
+    const cut = cropRegion(rgba, rw, rh, pdfH, hi, r)
+    if (!cut) { out.push(null); continue }
+    const { rgba: crop, width: cw, height: ch, x0, y0 } = cut
     // 글 한 줄 띠(가로가 높이 6배 이상)만 — 큰 그림(손글씨 판서 사진, ODL 106)까지 늘리면 잡음 글이 달라졌다
     if (cw >= ch * 6) stretchFaintCrop(crop)
     const items = await engine.recognizePage(crop, cw, ch, undefined, tuning)

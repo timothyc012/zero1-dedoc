@@ -20,6 +20,7 @@ import { applyImageFormulas } from "./image-formula.js"
 import { detectRulingLines, rulingToPdfLines, type RulingLines } from "./ruling-lines.js"
 import { MAX_OCR_PIXELS, builtinOcrConfig, cellEdgeHorizontals, cellEdgeVerticals, ocrItemsToBlocks, pageLines, recognizeOcrPage, reportModelDownload, restoreOcrPageOrientation } from "./pdf-ocr.js"
 import { deskewPage, rotateQuarter } from "./deskew.js"
+import type { PageRaster } from "./page-images.js"
 import { imageFormat, type ImageKind } from "../detect.js"
 import { MAX_PIXELS, bmpToRgba, encodePng } from "../image/transcode.js"
 import { heicToRgba } from "../image/heic.js"
@@ -52,6 +53,8 @@ export interface ImageOcrResult {
   warnings: ParseWarning[]
   /** ocrLines 옵션일 때 해당 페이지의 OCR 줄 */
   lines?: OcrPageLines
+  /** pageImages 옵션일 때 내장 OCR 이 읽은 래스터(기울기·눕힌 페이지를 바로잡은 것) — `lines` 좌표의 기준 */
+  raster?: PageRaster
 }
 
 /** 이미지 버퍼 → OCR → IRBlock[] (표 괘선 감지 포함). page 는 1부터 — 멀티페이지 TIFF 만 2 이상 */
@@ -113,6 +116,7 @@ export async function parseImageDocument(
   // 수식 OCR(선택) — 수식 자리 글상자를 $LaTeX$ 로 (image-formula)
   if (options?.formulaOcr) items = await applyImageFormulas(items, data, width, height, warnings)
   const lines = config.lines ? { ...pageLines(page, width, height, scale, angle, items, stats.dropped), ...(pageRotation ? { pageRotation } : {}) } : undefined
+  const raster = options?.pageImages ? { raster: { data, width, height } } : undefined
   if (stats.droppedLowConf > 0) {
     warnings.push({
       page,
@@ -125,10 +129,10 @@ export async function parseImageDocument(
   }
   if (items.length === 0) {
     warnings.push({ page, message: "이미지에서 텍스트를 인식하지 못했습니다", code: "OCR_FAILED" })
-    return { blocks: [], warnings, lines }
+    return { blocks: [], warnings, lines, ...raster }
   }
 
-  return { blocks: imageOcrItemsToBlocks(items, width, height, scale, ruling, options?.tables !== false, pageRotation, page), warnings, lines }
+  return { blocks: imageOcrItemsToBlocks(items, width, height, scale, ruling, options?.tables !== false, pageRotation, page), warnings, lines, ...raster }
 }
 
 /** Lay out in the recognition raster, then return geometry in the source image frame. */

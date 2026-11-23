@@ -102,7 +102,7 @@ await writeFile("report.hwpx", Buffer.from(hwpx))
 - **[Agency packs](docs/agency-pack-en.md)**: Build a house-style pack (`.kpack`) from a few of your own agency documents and write new documents in that style
 - **Fill forms**: Fields, click-here controls, two draft templates and seal placement
 - **Review**: Notation and public-language rules, structure and AI-writing gate, budget calculation checks, block-level lint for open documents (`lint-blocks`)
-- **View and protect**: HWPX/HWP previews and region crops, PII masking
+- **View and protect**: HWPX/HWP previews and region crops, PII masking (opt-in learned model for names and addresses, `--model`)
 
 Extract Markdown for format-preserving patches with `--keep-layout-tables`. Unsupported edits are skipped with a reason. [Format-preserving editing](docs/usage-en.md#format-preserving-editing) · [Full CLI reference](docs/usage-en.md#-cli)
 
@@ -130,16 +130,15 @@ Table structure, cell content and visual fidelity are separate metrics. The nest
 
 ## Recent updates
 
-Latest release: **[4.25.0](https://github.com/chrisryugj/kordoc/releases/tag/v4.25.0)** · 2026-11-18
+Latest release: **[4.25.5](https://github.com/chrisryugj/kordoc/releases/tag/v4.25.5)** · 2026-11-23
 
 | Version | What changed | Measured change |
 | --- | --- | --- |
-| 4.25.0 | Measure a PDF with `measure` and apply its layout using `generate --layout`. Report and plan tables of contents include page numbers. Windows Hancom automation can be disabled. | Page numbers for all four chapters and the appendix matched in a nine-page sample opened in Hancom. |
-| 4.24.83 | Borderless tables whose first column holds only ordinals ("1)", "2)") were judged footnote lists and flattened into text; fixed (#214). Numbered lines at the page foot count as a footnote list only when small body-text references point to those numbers | **No** per-document change on the score benchmark (5,465 documents), PDF text (744), PDF tables (730), annex (544), ODL 200, OCR 56 and robustness 54 · KoOCR 877 pages output unchanged (0.90657) · scoring code unchanged |
-| 4.24.82 | Reads the PDF text layer with a WebAssembly engine (hayro) shipped in the package. Nothing extra to install for PDFs (`pdfjs-dist` is gone), and large documents read faster with less memory. Three OCR judgement fixes too: table candidates spanning ruled tables, two-column body text, fraction bars (#213, @VerifiedIdiot) | **No** per-document drops on in-house benchmarks (score 5,465, PDF text 744, PDF tables 730, annex 544, ODL 200, OCR 56) · one ODL document nid 0.99441 → **0.99684** · KoOCR 0.90653 → **0.90657** · 13 large documents 144–157 s → **95–98 s**, peak memory 1.95–2.20 GB → **1.15–1.24 GB** |
-| 4.24.81 | Plain paragraphs starting with `>` ("> 50% or more") or made of `---` no longer turn into blockquotes or rules (losing text) when the Markdown is rendered or round-tripped through HWPX (#212). `patchHwpx` edits those paragraphs too | **No** per-document change on the score benchmark (5,465 documents), PDF text (744), PDF tables (730), annex (544), formats (146), roundtrip (75) and ODL 200 · scoring code unchanged |
-| 4.24.80 | Saves HWP (5.0): `generate -o doc.hwp`, MCP `output_path` `.hwp`, `hwpxToHwp`. Uses the optional dependency `@rhwp/core`; the default install size is unchanged | 11 generated samples (9 government-document presets, two columns with equations, tables and images) keep their page counts · **0** content-loss reports · parser unchanged |
-| 4.24.79 | PDF text: spaced page numbers ("- 10 -"), particles after Hanja at line starts and weekday parentheses after dates now read correctly. Table rows split at unruled page breaks and OCR value rows are fixed too | PDF text word-boundary F1 99.149% → **99.159%** (19 documents up, an approval document 0.981 → **1**) · ODL table TEDS 98.015% → **98.053%** · annex PDF recall 99.982% → **99.983%** · KoOCR 0.90644 → **0.90653** · 2 per-document drops are scoring artifacts (see CHANGELOG) |
+| 4.25.5 | `redact` can also find person names and addresses with a trained model, opt-in (`--model`, MCP `use_model`, @ubermensch1218). It catches bare names without context, masked names such as 「홍○동」, spaced-out names and addresses with only a dong or lot number. The model is downloaded only when enabled (151 MB) and uses the Schift License v2.0 | Synthetic benchmark name recall 0.962 → **1.000** (1 false positive), overall micro F1 0.995 → 0.998 · gate passes with the model off and on · output unchanged with the model off · 5,262 tests, 0 failures |
+| 4.25.4 | New `ocrLineCandidates` option returns the top readings with probabilities for each OCR line, and `pageImages` returns the page the OCR path read as an image (@VerifiedIdiot). `fill form.hwp -o out.hwp` wrote HWPX bytes under a `.hwp` name; it now saves HWP 5.x (#229, @seojaehong) | With both options off, output on two scanned PNGs and one scanned PDF is byte-identical to 4.25.3 · on a skewed scan, 150 of 151 lines carry candidates and the page image matches the line-coordinate size · 5,233 tests, 0 failures |
+| 4.25.3 | A PDF `ocr` function (OcrProvider) was never called for text-free charts and images on pages with an intact text layer; fixed (#225). Each image region is cropped and passed to the function, and the result goes where the image sits, inside the table cell when the image is in one (#226, @circlebig) | **No** per-document change on score 5,465, PDF text 744, ODL 200 (OCR on and off), OCR 56, robustness 54 and annex 544 · the reported PDF gets the chart text in its cell · `ocrRec: "handwriting"` uses handwriting rec v1.2.0 (handwritten symbol lines 39.7% → 97.3%, @VerifiedIdiot); default OCR output unchanged |
+| 4.25.2 | `parse-worker` reads input files asynchronously, so the worker keeps handling signals and output while a large file is read (#224). Troubleshooting now covers antivirus exclusions when the equation-conversion file is wrongly flagged (#223) | Synchronous time before the call returns on a 150 MB input 14 ms → **0 ms** · parser output unchanged |
+| 4.25.1 | `generate --layout` together with `--plain`, or MCP `layout_path` without a `preset`, used to drop the PDF layout and write a plain HWPX; both now fail before any file is written (#217, @LimePencil) | Both invalid combinations stop before the PDF is read or a file is written (CLI and MCP entry-point tests) · parser and generator unchanged |
 
 See the [changelog](CHANGELOG.md) for earlier releases and details.
 
@@ -158,7 +157,7 @@ Yes. `KORDOC_OFFLINE=1` blocks all outbound traffic, and OCR runs on the local C
 `--format chunks` emits structure chunks with heading breadcrumbs plus standalone table chunks. Use `--table-format gfm` (API: `tableFormat: "gfm"`) for tables without HTML. From Python or Java, use the [Python SDK](sdk/python/README.md) or [Java SDK](sdk/java/README.md).
 
 **Can I get OCR line boxes or use another model?**
-`--ocr --ocr-lines --format json` exports line boxes and confidence; `--ocr-det` and `--ocr-det-long-side` select the detector and resolution, and `--ocr-rec handwriting|auto` selects the handwriting recognizer. [OCR lines and models](docs/usage-en.md#ocr-lines-and-models)
+`--ocr --ocr-lines --format json` exports line boxes and confidence (plus ranked readings with probabilities per line with `--ocr-line-candidates 3`); `--ocr-det` and `--ocr-det-long-side` select the detector and resolution, and `--ocr-rec handwriting|auto` selects the handwriting recognizer. `--page-images png` also returns the page the OCR path read as an image. [OCR lines and models](docs/usage-en.md#ocr-lines-and-models)
 
 ## Documentation and security
 

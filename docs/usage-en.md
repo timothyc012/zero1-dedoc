@@ -44,6 +44,7 @@ Embedding kordoc as a library in an app (Electron etc.): the only required packa
   npx -y kordoc@latest setup
   ```
 - **PowerShell `npx.ps1 … PSSecurityException`** — PowerShell's default policy. Run `npx -y kordoc setup` in cmd, or `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` and reopen PowerShell.
+- **Antivirus quarantines `dist\chunk-*.js` and the MCP server fails with `EPERM` / `ERR_MODULE_NOT_FOUND`** (#223): Kaspersky has been reported to flag the chunk holding the equation conversion table as `HEUR:Exploit.MSOffice.CVE-2017-11882`. That file only holds the table and functions that turn Hangul equation commands into LaTeX. Add the kordoc install folder to the antivirus exclusions and reinstall. When installed from the Claude desktop app (MSIX), `%APPDATA%\npm\node_modules` actually lives under `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\npm\node_modules`; the exclusion only takes effect on that path.
 - **PNG rendering / image OCR fail with `MISSING_DEPENDENCY` (sharp) on network-restricted linux/x64** (#99) — onnxruntime's CUDA download failed and took sharp with it.
   ```bash
   ONNXRUNTIME_NODE_INSTALL=skip npx -y kordoc@^4 <command> ...
@@ -82,6 +83,8 @@ if (result.success) {
 | `pages` | `-p, --pages` | `"1-3"` · `"1,3,5-7"` · `[1, 5, 10]` — real pages for PDF and Hancom-saved files, section approximation without a typesetting cache. DOCX: the pages Word laid out (no filtering when the document has no page numbers) |
 | `ocr` | `--ocr` · `--ocr-force` | default: scanned pages + text in large images (when the model is cached) · `true`: + small images and logos (~18MB model auto-download) · `"force"`: every page · `false`: off · function: external OCR · images embedded in HWP/HWPX are read only with `true`, `"force"` or a function (default: source text only; images in DOCX and other formats are not covered) |
 | `ocrLines` | `--ocr-lines` · `--ocr-lines-all` | built-in OCR lines (box, confidence) as `result.ocrLines` (PDF, images). `"all"` also lists lines dropped for low confidence with `dropped: true` — see [OCR lines and models](#ocr-lines-and-models) |
+| `ocrLineCandidates` | `--ocr-line-candidates <n>` | extends `ocrLines` — up to n (1–5) ranked readings from the recognizer per line as `candidates: [{ text, probability }]`. Used with `ocrLines` — see [OCR lines and models](#ocr-lines-and-models) |
+| `pageImages` | `--page-images png\|webp` | returns the page the existing OCR path read, as `result.pageImages` (PDF, images). `true` / `"png"`: PNG, `"webp"`: lossless WebP. Works with `ocr: false` — see [OCR lines and models](#ocr-lines-and-models) |
 | `ocrDet` · `ocrDetLongSide` | `--ocr-det` · `--ocr-det-long-side` | text detection model `"mobile"` (default), `"server"` (~88MB, downloaded on first use), `"medium"` (PP-OCRv6, ~62MB, downloaded on first use; for skewed, blurred or scanned input) or a local file `{path, sha256}`; detector input long side (32–4096, default 960) |
 | `ocrRec` · `ocrRecDict` | `--ocr-rec` · `--ocr-rec-dict` (+ `--ocr-*-sha256`) | recognition model — by default the default rec reads every page and clearly handwritten pages are re-read with the handwriting rec. `"printed"` (default rec only), `"handwriting"` (Korean handwriting rec for handwritten forms, ~15MB, downloaded on first use), `"auto"` (re-reads handwritten pages with a looser threshold) or a local file `{path, sha256}` (e.g. a fine-tuned rec); dictionary from a local file. Not loaded if the SHA-256 differs |
 | `formulaOcr` | `--formula-ocr` | PDF and image formula OCR (MFD+MFR, ~155MB models) — detected formulas as `$…$` / `$$…$$` (for images the OCR text at the formula is replaced) |
@@ -257,6 +260,7 @@ await parse(buffer, {                   // external OCR (Claude Vision, Tesserac
 })
 ```
 
+- An external OCR function gets the whole page for pages that need OCR, and only the cropped image region for text-free images (charts and the like) on pages whose text layer is intact. The result goes where that image sits, or inside the table cell when the image sits in one (#225).
 - Full external OCR example: [`examples/minicpm-ocr`](../examples/minicpm-ocr) — wires a self-hosted MiniCPM-OCR server (vLLM, SGLang, llama.cpp, Ollama) into `OcrProvider`. The example code owns the network call; kordoc itself never talks to the endpoint. It also ships a timing / page-level CER script.
 - Runs on local CPU with no API key (PP-OCRv5 korean ONNX — all 11,172 precomposed Hangul syllables).
 - Only pages without a text layer or with a broken one are OCR'd, and table structure is recovered from scans.
@@ -285,11 +289,19 @@ await parse("printed-scan.pdf", { ocr: true, ocrRec: "printed" })               
   For image input the raster follows EXIF orientation and is shrunk if over 24MP.
 - Lines are the ones used to build blocks. Pages where only figure regions were read (the page has a text layer) are marked `regionsOnly: true` and list only lines inside those regions (before the figure-text merge). This path keeps the original PDF region coordinates without rotating the whole page, so `deskewAngle` is 0.
   A user OcrProvider and OCR of images embedded in HWP have no line geometry and are not covered. With the option off, results are unchanged.
+- `ocrLineCandidates: N` (1–5) adds `candidates` to each line in descending `probability`. `probability` is the reading's probability summed over all CTC alignments (an approximation with a beam of 32 and the top 8 classes per frame),
+  so it is comparable between candidates of the same line; the line's `confidence` is a different measure (the mean of per-character top probabilities on the best path). The line's `text` and `confidence` are unchanged. Candidate text is the raw recognizer reading, so it can differ from the line `text` in symbols and bullets,
+  and only lines read once from a single line box carry candidates (joined or re-read lines have none). On a page re-read by the handwriting model, candidates come from that model.
+- `pageImages` returns the raster that `ocrLines` coordinates refer to, one `{ pageNumber, filename, width, height, mimeType, data }` per page. Image input comes back upright per EXIF whatever its actual format
+  (deskewed when OCR deskewed it); PDF pages are rendered at the OCR scale, including pages that were not OCR'd and with `ocr: false`.
+  `"webp"` is lossless; without `sharp`, or for a page with a side over 16,383px, that page is PNG (check `mimeType`). Pages handled after 128MB in total or 1 billion raster pixels (1,000 pages)
+  are left out with a `SKIPPED_IMAGE` warning — a PDF collects OCR'd pages first. Image input also carries the page in `images`, so pass `images: false` when the response gets large.
 - Local model files need an absolute path and a SHA-256; the engine reads the bytes, checks them and loads those bytes. A rec whose output classes are not dictionary + 2 is rejected.
   Built-in models (including `"server"` and `"handwriting"`) are cached under `~/.cache/kordoc/models/ppocr/` and never downloaded under `KORDOC_OFFLINE`. Automatic OCR (no `ocr` option) runs only when the selected model files are present.
 - `ocrRec: "handwriting"` is a public model fine-tuned from PP-OCRv5 korean rec on handwriting and government-form data ([korean-handwriting-rec](https://github.com/VerifiedIdiot/korean-handwriting-rec), Apache-2.0).
-  It uses the built-in Korean dictionary. It is meant for documents with a lot of handwriting such as handwritten applications and survey forms; it can misread narrow digits and slashes (e.g. the page mark `1/2`) that the default model reads correctly, so the default is unchanged.
-  By default (4.24.42+) each page is read with the default model and only pages whose mean character confidence is below 0.9 are re-read with the handwriting model, switching when the mean rises by more than 0.10, or by more than 0.08 when the handwriting-model mean is at least 0.95, the two readings differ by more than 8% and the page has at least 80 characters (4.24.55+; previously 0.85 and 0.10). The handwriting model is downloaded the first time such a page is met (PDF auto-OCR without an `ocr` option uses it only when already cached); if it cannot be fetched the default result is kept. `ocrRec: "printed"` uses the default model only.
+  It is meant for documents with a lot of handwriting such as handwritten applications and survey forms. v1.2 reads the commas and dots in handwritten amounts and dates and handwritten symbols (₩ 〃 % + = # ² ~); its dictionary is the built-in Korean dictionary with ₩ and 〃 appended (`ocrRecDict` overrides it).
+  The default and `"auto"` re-reads keep v1.0 (built-in dictionary), which their thresholds were tuned for. v1.2 was also trained on printed forms, so its confidence rises on printed pages too and confidence alone no longer separates handwritten pages from printed ones.
+  By default (4.24.42+) each page is read with the default model and only pages whose mean character confidence is below 0.9 are re-read with the handwriting model, switching when the mean rises by more than 0.10, or by more than 0.08 when the handwriting-model mean is at least 0.95, the two readings differ by more than 8% and the page has at least 80 characters (4.24.55+; previously 0.85 and 0.10). The handwriting model (v1.0) is downloaded the first time such a page is met (PDF auto-OCR without an `ocr` option uses it only when already cached); if it cannot be fetched the default result is kept. `ocrRec: "printed"` uses the default model only.
   `ocrRec: "auto"` uses a looser threshold — pages below 0.9 are re-read and switched when the mean rises by 0.06 or more — and downloads the handwriting model up front (handwritten pages are recognized twice, so they take longer).
   If the selected model cannot be downloaded or opened, kordoc does not fall back to the default model and reports a failure (an `OCR_FAILED` warning for PDFs).
 - MCP `parse_document` accepts preset names only: `ocr_rec: "handwriting" | "auto"`, `ocr_det: "mobile" | "server" | "medium"` and `ocr_det_long_side` (32 to 4096). Local model files are set through the CLI or the library.
@@ -380,7 +392,7 @@ npx kordoc profile agency-form.hwpx                                 # table form
 npx kordoc levels agency-sample.hwpx                                # per-marker-level font/size/bold → generate --levels
 npx kordoc generate report.md -o report.hwpx --levels-from agency-sample.hwpx  # apply a sample's level styles
 npx kordoc measure public-report.pdf --preset 보고서                 # measure a report PDF: margins, line spacing, per-level (□ㅇ-※) font/size, chapter cell colour
-npx kordoc generate report.md -o report.hwpx --preset 보고서 --layout public-report.pdf  # apply the measured look on top of the preset (explicit options win)
+npx kordoc generate report.md -o report.hwpx --preset 보고서 --layout public-report.pdf  # apply the measured look on top of the preset (explicit options win; not with --plain)
 npx kordoc generate report.md -o report.hwpx --preset report --agency 국세청  # central-ministry house style (measured on 2,670 press releases, 52 agencies + 공통)
 npx kordoc pack build report1.hwpx report2.hwpx report3.hwpx --name Gwangyang -o gwangyang.kpack  # agency pack from your own documents (docs/agency-pack-en.md)
 npx kordoc pack info gwangyang.kpack --guide                        # pack summary and writing guide
@@ -391,6 +403,7 @@ npx kordoc redact complaint.hwpx -o redacted.hwpx                   # format-pre
 npx kordoc redact complaint.hwpx --mask-char '*' -o redacted.hwpx   # mask character (default ●)
 npx kordoc redact contract.hwp --rules rrn,phone,crn --json --dry-run  # pick rules + per-location report only (crn, IP are opt-in)
 npx kordoc redact complaint.hwpx --rules rrn,phone,email,name,address -o redacted.hwpx  # names and addresses too (opt-in)
+npx kordoc redact complaint.hwpx --model -o redacted.hwpx            # names and addresses with a learned model too (see below)
 npx kordoc redact notice.pdf                                        # PDF/DOCX/etc.: masked .redacted.md only
 
 # render
@@ -407,6 +420,16 @@ npx kordoc watch ./docs --webhook https://api/hook  # webhook notification
 ```
 
 - A human must check PII-masking results before publication. Text inside images is outside automatic detection.
+- `redact --model` also finds names and addresses with the learned model
+  [schift-io/schift-ko-pii-ax-v1](https://huggingface.co/schift-io/schift-ko-pii-ax-v1), next to the dictionary and context rules
+  (it turns the name and address rules on). It catches the shapes the rules skip on purpose — bare names without context
+  ("이수아는 …"), masked names (`홍○동`, `김영*`), spaced names (`정 하 늘`) and addresses with only a 동 or lot number — and masks
+  them the same way (surname and 시·군·구 kept). The int8 model (151MB; `--model q4` is 81MB) is downloaded once into
+  `~/.cache/kordoc/models/schift-pii/` with SHA-256 verification and needs `onnxruntime-node` (optional dependency). It adds
+  tens to ~200ms of CPU time per 512-token chunk. On a closed network, copy the same cache files from an online PC. The model is
+  under the Schift License v2.0 (Apache 2.0 plus a revenue threshold: entities above USD 10M annual revenue need a commercial
+  license for revenue-generating use; research, evaluation and non-profit use are always allowed), so it is not in the npm
+  package and is downloaded only when turned on.
 - `watch -d` keeps the subfolder structure.
 - `check-ocr-models` and `check-formula-models` download missing models — pass `--status-only` to inspect only.
 - `lint` parses documents (HWPX, HWP, PDF, …) and checks the body. Parsed text collapses repeated spaces and turns bold into `**`,
@@ -483,7 +506,7 @@ On Windows, if Claude Desktop can't find `.cmd`, use `"command": "cmd", "args": 
 | `patch_document` | apply edited Markdown back into the original HWPX/HWP, format preserved |
 | `convert_to_hwpx` | HWP → HWPX — HWP 5.x keeps its formatting (fonts, paragraph shapes, tables, pictures, shapes, equations, headers, footnotes, charts), HWP 3.x carries text and tables only. Needs `output_path` when a same-name .hwpx already exists |
 | `extract_profile` | table format profile JSON from a reference HWPX — reuse via `generate_document`'s `profile_path` |
-| `generate_document` | Markdown (tables/equations/charts) → HWPX, official-document presets (table total row goes right under the header by default — `total_row`), department template `template_path`, agency pack `pack_path`, report PDF look `layout_path` |
+| `generate_document` | Markdown (tables/equations/charts) → HWPX, official-document presets (table total row goes right under the header by default — `total_row`), department template `template_path`, agency pack `pack_path`, report PDF look `layout_path` (needs `preset`) |
 | `build_agency_pack` | a few agency documents (HWPX) → agency pack (.kpack): picks a representative template, strips original text, writes a writing guide ([agency packs](agency-pack-en.md)) |
 | `agency_pack_info` | agency pack summary and writing guide — read it before writing a manuscript for the pack |
 | `lint_document` | official-document review — notation always, plus opt-in style/slop/logic/number/budget checks (calculation basis, table totals, foreign currency, increase basis); each finding has line and column |
@@ -550,7 +573,8 @@ To tell ZIP formats apart, call `await detectZipFormat(buffer)` when `detectForm
 | Function | Description |
 |----------|-------------|
 | `lintGongmunText(text, { document?, parsed? })` | 27 official-notation rules + 2 AI-slop rules (`document: true` adds document-level attachment / "끝." checks; `parsed: true` for text parsed from a document skips manuscript-only rules) |
-| `redactMarkdown(text, options?)` / `redactText(...)` | PII detection + masking — text level (file level: CLI `redact`, MCP `redact_document`) |
+| `redactMarkdown(text, options?)` / `redactText(...)` | PII detection + masking — text level (file level: CLI `redact`, MCP `redact_document`). Pass learned-model spans as `modelSpans` to merge them into names and addresses |
+| `loadPiiModel({ variant? })` | Person-name and address model (schift-ko-pii-ax-v1, int8 or q4) — feed `await m.detect(text)` to `redactMarkdown(text, { rules, modelSpans })` on the same `text` |
 | `blocksToChunks(blocks, options?)` | RAG structure chunks — heading/outline breadcrumbs + standalone table chunks |
 | `blocksToMarkdown(blocks)` | IRBlock[] → Markdown |
 | `blocksToPages(blocks)` | IRBlock[] → `[{ pageNumber, markdown }]` |
