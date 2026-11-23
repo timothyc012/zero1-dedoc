@@ -80,3 +80,26 @@ Measured on the merge (Node 26.12.0, macOS arm64):
 Not run: the public ODL 200-document benchmark and `bench:german-smoke` (inputs are not on this machine), and the private Korean corpus gate (`bench/corpus` absent).
 
 Known consequence: Zero1 PDF's `scripts/build-pdf-table-parser.sh` requires `node_modules/pdfjs-dist` assets and imports `PDFJS_DOCUMENT_OPTIONS`, neither of which exists after this merge. The already-built, hash-pinned table parser bundled in the app keeps working; rebuilding it needs a separate update of that script.
+
+## Full merge: upstream v4.25.5 (2026-11-23)
+
+Branch `claude/upstream-sync-v4.25.5` merges `upstream/main` `35573ec1` (v4.25.5) into the fork as a normal merge commit; the merge base moves from `6fa11788` (v4.25.0). 25 upstream commits landed: `ocrLineCandidates` (top reading candidates per OCR line), `pageImages` (the rasters OCR read, PNG or lossless WebP), OcrProvider figure-region OCR and figure text in table cells, the handwriting rec v1.2.0 with its own dictionary, `fill -o x.hwp` writing HWP 5, async input reads in `parse-worker`, the `--layout` guard, and an opt-in person/address model for `redact` (`schift-ko-pii-ax-v1`). The redact model downloads through `ensureModelsIn` in `src/pdf/formula/models.ts`, so outbound traffic still has only the two guarded call sites.
+
+11 files conflicted (`CHANGELOG.md`, `README.md`, `package*.json`, `sdk/python/tests/test_contract.py`, `src/cli/convert.ts`, `src/ocr/{image-ocr,models,options,pdf-ocr}.ts`, `src/pdf/parser.ts`). The policy was unchanged.
+
+Kept from the fork:
+
+- `ocrLanguage` validation and CLI option alongside upstream's `ocrLineCandidates` and `pageImages`.
+- Language-profile model selection; `ocrRec: "handwriting"` now takes upstream's v1.2.0 dictionary. The handwriting fallback takes upstream's v1.0 rec and keeps the fork rule that a German (generation 6) selection falls back to the default det and dictionary.
+- A full-page OCR that reads nothing stays `OCR_FAILED` from `runPdfOcr` (no duplicate warning). Such a page also gets no `pageImages` entry; pages that read text do.
+- PDF page frames (`view`, `rotate`) for `ocrLinesInPdfSpace()`, now passed together with upstream's page-raster sink.
+- `pageRotation` on image OCR lines and `imageOcrItemsToBlocks()`, now also returning the raster.
+- The fork README; the inherited `plugins/kordoc` snapshot reads v4.25.5 (`tests/release-metadata.test.ts` follows it).
+
+Measured on the merge (Node 26.12.0, macOS arm64):
+
+- `npm run typecheck` passes. `npm test`: 5,446 tests, 5,418 pass, 26 skipped, 1 failure (the plugin snapshot version expectation above), which passes after the test update.
+- `sync-meta --check` and `check-notices` pass.
+- Zero1 Office's OCR bridge (`zero1-dedoc-ocr.mjs`, German) on three local scans: `ocrLines` JSON and Markdown identical before and after. 12 local text-layer PDFs (invoices, tax notices, CORDIS reports, a lease draft, a Korean guide, the CID-font fixture): Markdown identical before and after.
+
+Not run: the public ODL 200-document benchmark and `bench:german-smoke` (the hash-pinned inputs are not on this machine), and the corpus gates (`bench/corpus` absent; `verify-pages --gate` reports the corpus empty). `redact-bench --gate` passes on its synthetic track. `@rhwp/core` stays at 0.9.0 in the lockfile, as upstream's lockfile has it; 0.9.1 is the latest release.
