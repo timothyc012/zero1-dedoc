@@ -187,6 +187,12 @@ export interface IRCell {
   blocks?: IRBlock[]
   /** 제목 셀 여부 (HWP5 width_ref bit2 / HWPX header 속성) — v3.0 */
   isHeader?: boolean
+  /**
+   * 칸 좌표 — PDF·OCR 표에서 괘선이나 칸 클립으로 찾은 칸에만 있다 (블록 `bbox` 와 같은 PDF pt, 아래 원점).
+   * kordoc 이 한 칸을 여러 칸으로 나누면(이름·값, 글줄마다 행 등) 나뉜 칸이 모두 원래 칸의 좌표를 갖는다.
+   * 행이 덜 나뉜 표를 글줄로 다시 짠 행에는 없고, 페이지를 넘어 이은 칸은 첫 페이지 칸의 좌표다
+   */
+  bbox?: BoundingBox
 }
 
 /** Source cell facts kept separately from formatted Markdown text. */
@@ -269,6 +275,9 @@ export interface ParseOptions {
   /** `ocrLines` 의 연장 — 줄마다 인식 모델의 상위 읽기 후보를 이 개수까지 `candidates` 로 낸다 (1~5 정수, 기본 0 = 끔 — 끄면 출력 불변).
    *  `ocrLines` 와 함께 쓴다 */
   ocrLineCandidates?: number
+  /** `ocrLines` 의 연장 — 줄마다 글자별 신뢰도·상자를 `chars` 로 낸다 (기본 끔 — 끄면 출력 불변). `true`: 글자만.
+   *  1~5 정수: 글자마다 인식 모델이 다음으로 본 글자(대안)를 이 개수까지 함께. `ocrLines` 와 함께 쓴다 */
+  ocrChars?: boolean | number
   /** 기존 OCR 경로가 읽은 페이지를 그대로 결과 `pageImages` 로 낸다 (PDF·이미지 입력, 기본 false — 끄면 출력 불변, `ocr: false` 여도 낸다).
    *  `true`·`"png"`: PNG. `"webp"`: 무손실 WebP(optional dependency `sharp`, 없으면 PNG 로 내고 경고).
    *  누적 128MB·래스터 픽셀 합계 10억(1,000페이지)에 닿은 뒤의 페이지는 빼고 경고(`SKIPPED_IMAGE`)한다 */
@@ -595,6 +604,10 @@ export interface OcrPageLines {
   /** 기울기 보정 뒤 OCR 을 위해 래스터에 적용한 반시계 회전. 270은 시계 90도; 없으면 회전하지 않음.
    *  width·height와 줄 상자는 회전 후 래스터 기준이며, PDF /Rotate와는 별개다. */
   pageRotation?: 90 | 270
+  /** 글줄 기울기가 위아래로 달라(휴대폰으로 비스듬히 찍은 쪽) 회전 대신 행마다 세로로 밀어 편 쪽만 — 좌표는 편 래스터 기준이고 deskewAngle 은 0.
+   *  knots 는 [행 y(px), 그 행의 기울기 θ(°, deskewAngle 과 같은 뜻)] 이고 θ(y) 는 기준점 사이를 잇는 구간 직선(바깥은 끝 기준점 각)이다.
+   *  입력 좌표로는 x₀ = x, y₀ = y + (x − cx)·tan θ(y) */
+  dewarp?: { cx: number; knots: Array<[number, number]> }
   /** 텍스트층이 있는 쪽이라 그림 영역만 읽었다 — 원본 PDF 좌표를 유지하고 deskewAngle은 0, 그 영역 안 줄만 담긴다 */
   regionsOnly?: true
   /** (Zero1 포크, PDF 만) 쪽 상자 `[x0, y0, x1, y1]`(pt, pdfjs `page.view` = CropBox)와 `/Rotate`(0·90·180·270).
@@ -616,6 +629,27 @@ export interface OcrLine {
   /** 인식 모델의 읽기 후보, 확률 내림차순 (`ocrLineCandidates` 를 켰을 때만). 줄 상자 하나를 읽어 그대로 낸 줄에만 있다 —
    *  이어 붙였거나 다시 읽어 고친 줄에는 없다 */
   candidates?: OcrLineCandidate[]
+  /** 글자마다 신뢰도·상자 (`ocrChars` 를 켰을 때만). 이으면 `text` 와 같다 — 표기 후처리로 글이 바뀌었거나, 이어 붙였거나 다시 읽어
+   *  고쳤거나, 세로로 돌려 읽은 줄에는 없다 */
+  chars?: OcrChar[]
+}
+
+/** OCR 줄의 글자 하나 */
+export interface OcrChar {
+  /** 글자 하나 (코드 포인트 하나, 공백 포함) */
+  text: string
+  /** 글자 상자 (래스터 px). 세로는 줄 상자 그대로, 가로는 인식 시점으로 나눈 근사다 — 글자 모양을 잰 것이 아니다 */
+  box: { x: number; y: number; w: number; h: number }
+  /** 이 글자를 고른 CTC 시점의 확률 0~1 — 줄의 `confidence` 는 이 값을 글자마다 평균한 것이다 */
+  confidence: number
+  /** 같은 시점에서 다음으로 확률이 높은 글자, 확률 내림차순 (`ocrChars` 가 1~5 일 때, 0.001 이상만) */
+  alternatives?: OcrCharAlternative[]
+}
+
+/** 글자 대안 — `confidence` 는 고른 글자의 `confidence` 와 같은 시점·같은 척도다 */
+export interface OcrCharAlternative {
+  text: string
+  confidence: number
 }
 
 /** OCR 줄의 읽기 후보. `text` 는 표기 후처리 전의 인식 결과(앞뒤 공백만 뗌)라 줄의 `text` 와 기호·글머리에서 다를 수 있다.

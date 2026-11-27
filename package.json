@@ -1,6 +1,6 @@
 {
   "name": "zero1-dedoc",
-  "version": "4.25.5-zero1.1",
+  "version": "4.25.24-zero1.1",
   "description": "Zero1 Dedoc — multilingual text-layer PDF parsing and Korean HWP/HWPX, Office, CLI and MCP tools; a Kordoc fork",
   "type": "module",
   "exports": {

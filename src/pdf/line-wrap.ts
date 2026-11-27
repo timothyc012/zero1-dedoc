@@ -19,6 +19,7 @@
 
 import type { BoundingBox, IRBlock } from "../types.js"
 import { stripControlChars } from "./quality.js"
+import { WRAP_DICT_PACKED } from "./wrap-dict-data.js"
 
 /** 줄 글에서 판정에 방해되는 마크업 — 밑줄·취소선 표시 (page-blocks 가 아이템 글에 감싼 것) */
 const MARKUP = /<\/?u>|~~/g
@@ -50,6 +51,10 @@ export class WrapLexicon {
   private readonly words = new Map<string, number>()
   /** 줄 안에서 이웃한 두 어절("개인정보 처리") — 이어 붙인 꼴 증거(joinedWord)의 거부권 */
   private readonly pairs = new Set<string>()
+  /** 줄 안 어절 줄기(stemOf) — 괄호·조사를 붙여 쓴 꼴("국제에너지기구(IEA)는")도 이어 붙인 꼴 증거가 되게(joinedStem) */
+  private readonly stems = new Set<string>()
+  /** 줄 안 이웃 어절 줄기 짝 — joinedStem 의 거부권 */
+  private readonly spacedStems = new Set<string>()
   /** 줄 안 어절 첫머리 한글(두~여섯 음절) — 꺾인 두 조각이 어절 머리로 이어지나(startsWord) */
   private readonly heads = new Set<string>()
   /** 줄 안 이웃 어절의 앞 어절 한글 꼬리 + 뒤 어절 첫 음절("지식재산 보") — 어절 머리 증거의 거부권 */
@@ -88,11 +93,14 @@ export class WrapLexicon {
         const t = toks[i], n = t.length
         if (i > 0 && i < toks.length - 1) {
           bump(this.words, t)
+          const st = stemOf(t)
+          if (st) this.stems.add(st)
           const run = t.match(/^[가-힣]+/)?.[0] ?? ""
           for (let j = 2; j <= Math.min(run.length, 6); j++) this.heads.add(run.slice(0, j))
         }
         if (i + 1 < toks.length) {
           this.pairs.add(t + " " + toks[i + 1])
+          this.spacedStems.add(stemOf(t) + " " + stemOf(toks[i + 1]))
           const tail = t.match(/[가-힣]+$/)?.[0]
           if (tail) this.spacedHeads.add(tail + " " + toks[i + 1].charAt(0))
         }
@@ -132,6 +140,25 @@ export class WrapLexicon {
   /** 꺾인 두 조각을 이어 붙인 꼴이 줄 안 한 어절로 나왔고, 두 조각이 줄 안에서 띄어 쓴 이웃 어절로는 나온 적 없나 */
   joinedWord(left: string, right: string): boolean {
     return this.isWord(left + right) && !this.pairs.has(left + " " + right)
+  }
+
+  /** 꺾인 두 조각을 이은 줄기가 줄 안 어절 줄기로 나왔고, 두 조각 줄기를 띄어 쓴 이웃으로는 쓴 적 없나 — 뒤 조각은 한글 뒤 괄호·문장 부호만 붙어야 한다 */
+  joinedStem(left: string, right: string): boolean {
+    const run = right.match(/^[가-힣]+(?=$|[(.,)」』’”;:])/)?.[0]
+    if (!run || !/^[가-힣]+$/.test(left)) return false
+    return this.stems.has(stemOf(left + run)) && !this.spacedStems.has(left + " " + stemOf(run))
+  }
+
+  /** 줄 끝 어절 꼬리(두 음절 이상, 어절 전체는 빼고)와 뒤 조각 한글 덩이(두 음절 이상)를 이은 꼴이 줄 안 어절 줄기로 나왔고 띄어 쓴 이웃으로는
+   *  쓴 적 없나. "서울지방중대범죄⏎수사청" 은 문서의 "중대범죄수사청은" 이 증거다 */
+  joinedTail(left: string, right: string): boolean {
+    const run = right.match(/^[가-힣]{2,}(?=$|[^가-힣])/)?.[0] ?? right.match(/^[가-힣]{2,}/)?.[0]
+    if (!run || !/^[가-힣]{3,}$/.test(left)) return false
+    for (let k = 2; k < left.length; k++) {
+      const tail = left.slice(-k)
+      if (this.stems.has(stemOf(tail + run)) && !this.spacedStems.has(tail + " " + stemOf(run))) return true
+    }
+    return false
   }
 
   /** 두 어절을 줄 안에서 띄어 쓴 이웃으로 쓴 적 있나 */
@@ -200,6 +227,10 @@ const SUFFIX_JEOK = new RegExp(`^적(?:인|으로|이다|이며|이고|임|인�
 const SUFFIX_NOUN = new RegExp(`^(?:화(?:하|한|할|함|했|해|된|되|됨|돼|됐)[가-힣]*|[량률율](?:을|이|은|의|에|도|과|으로|이다)|성(?:을|이|은|의|에|도|으로|이다))${TAIL}$`)
 /** 줄 끝 한 음절 + 다음 줄 머리로 갈린 조사 (에|서, 이|나) */
 const SPLIT_PARTICLE: [string, RegExp][] = [["에", new RegExp(`^서(?:는|도|의|부터|만)?${TAIL}$`)], ["이", new RegExp(`^나${TAIL}$`)]]
+/** 줄 끝 하다·되다 어간 뒤로 넘어온 어미 — "통과되⏎도록", "제시하⏎고", "걱정하⏎시지". 홀로 선 어절로 쓰이지 않는 꼴만 든다 */
+const STEM_ENDING = new RegExp(`^(?:(?:시|겠)(?:고|는|며|면|지|게|기|다|던|도록|다고|다는|다가|지만)|도록|다고|다는|다가|다며|다면|고|고자|는|며|면|면서|여|여서|여야|여도|였다|였고|였으며|였던|라고|라는|기로|기에|지만|던)${TAIL}$`)
+/** 줄 끝 -아/-어 뒤로 넘어온 보조 용언 지다 — "높아⏎지고", "많아⏎졌다" */
+const AUX_JIDA = new RegExp(`^(?:지(?:고|는|며|면|게|기|도록|던)|져(?:서|야|도)?|졌(?:다|고|으며|던|는데))${TAIL}$`)
 /** 하다·되다 활용 — 명사 뒤면 접미사(달성⏎하였으며). -야·-도록·-으로·-게 따위 뒤는 보조 용언이라 띄어 쓴다
  *  (다음 줄 "하고" 101곳 중 23·"하며" 28곳 중 20 이 원문 띄움 — "해야⏎하며", "원칙으로⏎하고"). "하나·한국·해외"처럼
  *  하/한/해로 시작하는 낱말이 있어 활용 꼴을 낱낱이 든다 */
@@ -249,6 +280,9 @@ function particleContinues(left: string, rightWord: string): boolean {
   if (SUFFIX_JEOK.test(right) || (h.length >= 2 && SUFFIX_NOUN.test(right))) return true
   // 어절 머리에 못 오는 어미 — "갖추⏎어야", "가지⏎므로"
   if (ENDING.test(right)) return true
+  // 하다·되다 어간("통과되")은 홀로 어절이 못 된다. -아/-어 뒤 지다는 붙여 쓴다(높아지다)
+  if (/[가-힣][하되]$/.test(h) && STEM_ENDING.test(right)) return true
+  if (/[가-힣][아어여]$/.test(h) && AUX_JIDA.test(right)) return true
   // 줄을 넘어온 문장 끝 — "…만족해야 한⏎다;<개정 2008. 9. 8>" (문장 부호 뒤에 붙은 개정 표기까지 한 어절)
   if (/^다[.;:!?]/.test(right)) return true
   // 두 음절 조사가 줄에서 갈린 것 — "국외에⏎서 처리", "서면이⏎나 전자수단"
@@ -260,6 +294,8 @@ function particleContinues(left: string, rightWord: string): boolean {
   return VERB_FORM.test(right) && !auxBefore(h) && !((last === "이" || (last === "가" && h.length >= 3)) && BECOME.test(right))
 }
 
+/** 연결 어미·부사격 조사로 끝난 어절. "-하는"·"-되어" 는 뺐다("대응하는⏎데", "접지되어⏎야" 는 한 어절) */
+const CLAUSE_END = /[가-힣](?:하고|하며|하여|되고|되며|으로|에서|에게|에는|에도|한다|된다|했다|이며)$/
 /** 줄 머리가 새 항목(글머리표·번호·조항)인가 — 번호 뒤 숫자(9.8%)·"-" 뒤 글자(생산-가공)는 이어진 글.
  *  앞 줄이 한글로 끝나면 "다." 는 줄을 넘어온 문장 끝이다(…하였⏎다. 본문 꺾임 136곳 전부) */
 const ITEM_HEAD = /^(?:[□■◆◇○●◎◦▪▫•※▶▷►❍❏❑✓✔➢➤☞]|[①-⑳]|[-–·∙ㆍ*#](?=\s)|\(?\d{1,2}[.)](?!\d)|\(?[가-하][.)]|\([가-하\d]{1,2}\)|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]|제\d+[조항호장절])/
@@ -298,6 +334,8 @@ export function wrapJoiner(prevText: string, nextText: string, lex?: WrapLexicon
   const yearHead = left.match(/(?:^|[^\d])((?:19|20)\d{0,1})$/), yearTail = right.match(/^(\d{1,2})년/)
   if (yearHead && yearTail && yearHead[1].length + yearTail[1].length === 4) return ""
   if (particleContinues(left, right)) return ""
+  // 연결 어미·조사로 끝난 줄 끝 어절("…마련하고", "…기관으로")은 온전한 어절이다. 다음 줄이 두 음절 넘는 한글 덩이로 열 때만("으로⏎서" 처럼 갈린 조사는 뺀다). -여 뒤 보조 용언 지다("취하여⏎진다면")도 뺀다
+  if (CLAUSE_END.test(left) && /^[가-힣]{2}/.test(right) && !(/여$/.test(left) && /^[지진져졌질]/.test(right))) return " "
   // 다음 줄이 문서 줄 안에 홀로 선 적 없는 한 음절 조각인가 (아래 한 음절 조각 판정)
   const r1 = right.replace(/[.,)」』’”]+$/, "")
   const lone = !!lex && /[가-힣]$/.test(left) && /^[가-힣]$/.test(r1) && !STANDALONE_SYLLABLE.test(r1) && !lex.isWord(r1) && !lex.isWord(right)
@@ -338,12 +376,14 @@ export function wrapJoiner(prevText: string, nextText: string, lex?: WrapLexicon
     if (joins != null) return joins ? "" : " "
   }
   const ev = lex?.evidence(left, right)
+  // 글자 쌍 띄움 증거보다 법령 사전이 낫다. 한 문서 안에서 같은 복합어를 섞어 쓰는 일이 많다(PDF 글 744쌍 15문서 오름·3문서 내림)
+  if (ev === " " && heads && dictJoins(left, right)) return ""
   if (ev != null) return ev
   // 이어 붙인 꼴이 문서 줄 안에 한 어절로 나왔고 두 조각을 띄어 쓴 이웃 어절로는 나온 적 없으면 붙인다 — 글자 쌍 증거가 갈리는(한 문서에
   // "개인정보 처리"·"개인정보처리자" 가 섞인) 명사+명사 꺾임을 어절 통째로 가른다("개인정보⏎처리자가" → 문서 안 "개인정보처리자가").
   // hwpx↔pdf 752쌍 꺾임 자리(문서 전체 어휘로 모의, 판정 없던 자리만): 맞게 붙임 +208·잘못 붙임 +21. 띄어 쓴 이웃 어절 거부권이 없으면
   // +246·+78 이다(한 문서 안에서 "배달 종사자"·"배달종사자" 를 섞어 쓴 곳)
-  if (lex && /[가-힣A-Za-z0-9]$/.test(left) && /^[가-힣A-Za-z0-9]/.test(right) && lex.joinedWord(left, right.replace(/[.,)」』’”;:]+$/, ""))) return ""
+  if (lex && /[가-힣A-Za-z0-9]$/.test(left) && /^[가-힣A-Za-z0-9]/.test(right) && (lex.joinedWord(left, right.replace(/[.,)」』’”;:]+$/, "")) || (heads && (lex.joinedStem(left, right) || lex.joinedTail(left, right))))) return ""
   if (/\d$/.test(left) && COUNTER.test(right)) return ""
   // 한 음절 조각 — 문서 줄 안에서 홀로 선 어절로 나온 적 없으면 꺾인 조각이다 ("살⏎펴보고", "공상공무⏎원";
   // 앞 조각 한 음절 붙음 0.53 → 이 검사로 "등·및·한·그" 를 거른다). 둘 다 한 음절이면 붙인다(79/91)
@@ -362,7 +402,41 @@ export function wrapJoiner(prevText: string, nextText: string, lex?: WrapLexicon
     if (/[가-힣]{2}$/.test(left) && /^\([^()\s]*\)/.test(right) && !endsAsWord(left) && !/(?:함|음|됨|임|다)$/.test(left) &&
       !BARE_UNIT_PAREN.test(right) && !/^\(\d/.test(right)) return ""
   }
+  // 문서 안 증거가 없는 명사+명사 꺾임("행정⏎처분을", "방송⏎사업자"). 법령 본문에서 붙여 쓴 낱말 사전(wrap-dict-data.ts)에 두 조각을 이은
+  // 어절이 있으면 붙인다. 앞 조각은 줄 끝 어절 전체, 뒤 조각은 다음 줄 첫 어절 전체(끝 조사는 떼고도 본다)여야 한다. 앞부분만 맞추면
+  // 사전의 조사 붙은 꼴("증가가")이 다음 낱말 머리("가계대출")를 먹었다. PDF 글 744쌍 띄어쓰기 F1 0.99163 → 0.99198(법률 1,720개, 137문서 오름·8문서 내림)
+  // → 0.99211(시행령·부령 3,518개 더함, 54문서 오름·8문서 내림) → 0.99240(행정규칙 22,744개 더함, 68문서 오름·8문서 내림). 내린 곳은 "인명구조"·"선박안전"처럼 붙여도 띄어도 맞는 복합 명사를 원문이 띄운 곳.
+  // 칸 글(heads=false)은 세로 이름표가 있어 뺀다
+  if (heads && dictJoins(left, right)) return ""
   return " "
+}
+/** 어절 줄기 — 머리 따옴표·괄호 뒤 한글 덩이에서 끝 조사를 뗀 꼴(두 음절 넘게 남을 때만). "국제에너지기구(IEA)는" → 국제에너지기구, "휴머노이드를" → 휴머노이드 */
+function stemOf(token: string): string {
+  const run = token.match(/^[「『‘“"'(]*([가-힣]+)/)?.[1] ?? ""
+  const st = run.replace(DICT_PARTICLE, "")
+  return st.length >= 2 ? st : run
+}
+/** wrap-dict-data 의 끝 조사 목록과 같다 (scripts/build-wrap-dict.mjs) */
+const DICT_PARTICLE = /(?:에서는|에서도|에서의|으로서|으로써|으로는|으로도|에게는|에게|에서|에는|에도|으로|까지|부터|이다|이며|이고|이나|과의|와의|의|을|를|이|가|은|는|에|로|과|와|도|만)$/
+let DICT: Set<string> | undefined
+function dictJoins(left: string, right: string): boolean {
+  const tail = left.match(/[가-힣]+$/)?.[0], run = right.match(/^[가-힣]+/)?.[0]
+  if (!tail || !run) return false
+  // 앞 조각은 한글뿐이거나, 끝 한글 덩이 앞이 가운뎃점·닫는 괄호·영숫자("산업·에너지⏎정책", "AI기본⏎법을")
+  const lead = left.replace(/^[(\[「『‘“"']+/, ""), head = lead.slice(0, lead.length - tail.length)
+  if (head && !/[·ㆍ‧･)」』’”A-Za-z0-9]$/.test(head)) return false
+  // 뒤 조각은 한글 덩이 + 끝 문장부호, 또는 한글 덩이 바로 뒤 괄호 덧말("에너지기구(IEA)는")·가운뎃점·빗금("정책·제도")
+  if (run.length !== right.replace(/[.,)」』’”;:]+$/, "").length && !/^[(·ㆍ‧･/]$/.test(right[run.length])) return false
+  DICT ??= unpackDict(WRAP_DICT_PACKED)
+  const stem = run.replace(DICT_PARTICLE, "")
+  return DICT.has(tail + run) || (stem.length > 0 && stem !== run && DICT.has(tail + stem))
+}
+/** 앞머리 압축 풀기: 낱말마다 앞 낱말과 같은 앞머리 길이(숫자 한 자리) + 나머지 (scripts/build-wrap-dict.mjs) */
+function unpackDict(packed: string): Set<string> {
+  const words = new Set<string>()
+  let prev = ""
+  for (const m of packed.matchAll(/(\d)(\D*)/g)) words.add(prev = prev.slice(0, +m[1]) + m[2])
+  return words
 }
 /** 단위·약어만 든 괄호 ("(%)", "(천원)", "(GMP)") */
 const BARE_UNIT_PAREN = /^\((?:%|‰|[가-힣]{1,3}|[A-Za-z]{1,5}|[A-Za-z]+\/[A-Za-z]+)\)[.,]?$/
@@ -426,7 +500,7 @@ export function joinPageBreakWraps(blocks: IRBlock[], lex?: WrapLexicon): void {
   for (let i = blocks.length - 1; i > 0; i--) {
     // 앞 쪽 끝 문단과 다음 쪽 첫 문단 사이에 그 쪽 바닥 각주(번호로 여는 작은 글자 문단)가 끼면 건너뛰어 잇는다 — 각주는 이은 문단 뒤에 남는다
     // (일문 계약서 "…別途規定するものと" ⏎ [각주 1 この契約書のモデルは…] ⏎ "する。")
-    const note = i >= 2 && footnoteBetween(blocks[i - 2], blocks[i - 1], blocks[i]) ? blocks[i - 1] : null
+    const note = i >= 2 && footnoteBetween(blocks[i - 2], blocks[i - 1], blocks[i], lex) ? blocks[i - 1] : null
     const a = note ? blocks[i - 2] : blocks[i - 1], b = blocks[i]
     if (!a.pageNumber || b.pageNumber !== a.pageNumber + 1 || !a.text || !b.text) continue
     if ((a.type !== "paragraph" && a.type !== "list") || b.type !== "paragraph") continue
@@ -477,15 +551,18 @@ export function joinPageBreakWraps(blocks: IRBlock[], lex?: WrapLexicon): void {
 }
 
 /** a(앞 쪽 끝 문단)와 b(다음 쪽 첫 문단) 사이의 f 가 a 쪽 바닥 각주인가 — 같은 쪽·a 보다 아래·더 작은 글자·각주 번호("1 "·"*"·"※")로 연다 */
-function footnoteBetween(a: IRBlock, f: IRBlock, b: IRBlock): boolean {
+function footnoteBetween(a: IRBlock, f: IRBlock, b: IRBlock, lex?: WrapLexicon): boolean {
   if (f.type !== "paragraph" || !f.text || !a.pageNumber || f.pageNumber !== a.pageNumber || b.pageNumber !== a.pageNumber + 1) return false
   const afs = a.style?.fontSize ?? 0, ffs = f.style?.fontSize ?? 0
   if (!afs || !ffs || ffs > afs * 0.95 || !a.bbox || !f.bbox || f.bbox.y + f.bbox.height > a.bbox.y + 1) return false
-  // 한글 없는 중·일문 문단이 문장 중간에서 끊겼을 때만 — 한국 보도자료는 문단 끝에 "(9.17. 기준)" 같은 덧말을 달아 문장 끝 판정을 빠져나가고,
-  // 그 뒤 각주("* WHO 공식 홈페이지…")를 건너뛰면 다음 쪽 새 문단까지 이어 붙였다
+  // 한글 없는 중·일문 문단이 문장 중간에서 끊겼을 때 — 한국 보도자료는 문단 끝에 "(9.17. 기준)" 같은 덧말을 달아 문장 끝 판정을 빠져나가고,
+  // 그 뒤 각주("* WHO 공식 홈페이지…")를 건너뛰면 다음 쪽 새 문단까지 이어 붙였다. 한글 문단은 한글 어절 가운데서 끊겼을 때만
+  // (선박 안전 코드 "…다음의 사항에 대하여 고속" ⏎ [각주 58) …] ⏎ "선 운항지침서에 …")
   const at = a.text?.replace(MARKUP, "").trimEnd() ?? ""
-  if (/[가-힣]/.test(at) || SENTENCE_END.test(at)) return false
-  return /^(?:\d{1,2}\)?\s|\*|※)/.test(f.text.replace(MARKUP, "").trimStart())
+  if (SENTENCE_END.test(at) || !/^(?:\d{1,2}\)?\s|\*|※)/.test(f.text.replace(MARKUP, "").trimStart())) return false
+  if (!/[가-힣]/.test(at)) return true
+  const bt = b.text?.replace(MARKUP, "").trimStart() ?? ""
+  return /[가-힣]$/.test(at) && /^[가-힣]/.test(bt) && wrapJoiner(at, bt, lex) === ""
 }
 
 /**

@@ -39,7 +39,7 @@ import {
 } from "./models.js"
 import { readOnnxCharacterDict } from "./onnx-character-dict.js"
 import type { GermanOcrEngine } from "./engine-v6.js"
-import { arrowGlyph, edgeTrim, leadingBullet, tallInkCount, grayCrop, inkBounds, inkStats, leaderRuns, leadingTriangle, leadingRing, splitRowBands, stackedGlyphBands } from "./line-split.js"
+import { arrowGlyph, edgeTrim, leadingBullet, tallInkCount, grayCrop, inkBounds, inkStats, leaderRuns, leadingTriangle, leadingRing, splitRowBands, stackedGlyphBands, valleyBands } from "./line-split.js"
 import type { InkStats } from "./line-split.js"
 import { restoreGlyphs, ringAsks, ringGlyph, trimInklessEnds } from "./glyph-restore.js"
 import type { RingRead } from "./glyph-restore.js"
@@ -48,7 +48,7 @@ import { bandBoxes, splitBoxAtCellRules, splitBoxAtRowRules, lineCrop, type Box,
 import { disableOrtTelemetry } from "./runtime-env.js"
 import { findOcrTextGaps, rememberOcrTextGaps } from "./text-gaps.js"
 import { ctcCandidates } from "./ctc-beam.js"
-import type { OcrLineCandidate } from "../types.js"
+import type { OcrChar, OcrCharAlternative, OcrLineCandidate } from "../types.js"
 
 /** OCR 인식 결과 한 줄 — 좌표는 입력 이미지 픽셀 (top-left origin, y down) */
 export interface OcrItem {
@@ -61,6 +61,8 @@ export interface OcrItem {
   confidence: number
   /** 이 줄 상자를 읽은 인식 모델의 읽기 후보 (tuning.lineCandidates 일 때, 상자 하나를 읽어 그대로 낸 줄만) */
   candidates?: OcrLineCandidate[]
+  /** 글자마다 신뢰도·상자 (tuning.chars 일 때, 상자 하나를 바로 세워 읽어 그대로 낸 줄만) */
+  chars?: OcrChar[]
 }
 
 export interface OcrPageStats {
@@ -108,6 +110,8 @@ export interface OcrTuning {
   redetect: boolean
   /** 줄마다 읽기 후보를 이 개수까지 낸다 (ParseOptions.ocrLineCandidates, ctc-beam.ts) — 없으면 후보를 구하지 않는다 */
   lineCandidates?: number
+  /** 글자마다 신뢰도·상자를 내고, 대안을 이 개수까지 함께 낸다 (ParseOptions.ocrChars) — 0 이면 대안 없이, 없으면 글자를 내지 않는다 */
+  chars?: number
 }
 
 export const DEFAULT_OCR_TUNING: Readonly<OcrTuning> = Object.freeze({
@@ -195,6 +199,10 @@ const ORIENT_GAIN = 0.1
 const KEEP_MARGIN = 0.06
 /** 두 줄로 갈라 다시 읽은 줄(recognizePage 재시도)을 받을 신뢰도 하한 */
 const RETRY_SCORE = 0.9
+/** 쪽 한 줄 높이의 이 배수 넘는 가로 상자는 여러 줄을 문 것으로 보고 골짜기 행에서 가른다(valleyBands) */
+const MULTI_LINE_RATIO = 1.8
+/** 이 신뢰도 아래로 읽힌 여러 줄 상자는 갈라 다시 읽어 본다 */
+const WEAK_LINE_SCORE = 0.75
 /** 문턱은 넘었지만 두 줄을 덮은 상자 — 쪽 상자 높이 중앙값 대비 높이 배율·이보다 확신이 낮을 때만 갈라 다시 읽는다 */
 const TALL_LINE_RATIO = 1.1
 const TALL_LINE_SCORE = 0.9
@@ -799,12 +807,14 @@ export class OcrEngine {
     }
 
     if (footer) jobs.push({ box: footer, rot: 0, group: group++, footer: true })
-    const results = await this.recognizeJobs(rgba, width, jobs, tuning.recBatch, tuning.lineCandidates)
+    const results = await this.recognizeJobs(rgba, width, jobs, tuning.recBatch, tuning.lineCandidates, tuning.chars)
     /** 읽기 후보를 받은 줄과 그때의 글 — 끝에서 글이 그대로인 줄에만 후보를 단다(이어 붙이거나 다시 읽어 고친 줄은 그 상자의 후보가 아니다) */
     const candidatesOf = tuning.lineCandidates ? new Map<OcrItem, { text: string; list: OcrLineCandidate[] }>() : undefined
+    /** 글자를 받은 줄 — 후보와 같이 끝에서 글이 글자를 이은 것과 같은 줄에만 단다 */
+    const charsOf = tuning.chars !== undefined ? new Map<OcrItem, OcrChar[]>() : undefined
 
     // 회전 후보 그룹은 최고 신뢰도 하나만
-    const best = new Map<number, { job: LineJob; text: string; confidence: number; steps: number[]; stepPx: number; candidates?: OcrLineCandidate[] }>()
+    const best = new Map<number, { job: LineJob; text: string; confidence: number; steps: number[]; stepPx: number; candidates?: OcrLineCandidate[]; charScores?: CharScore[] }>()
     // 끝자락을 지운 crop 은 원본보다 신뢰도가 KEEP_MARGIN 넘게 높을 때만 — 받침 조각 오독은 원본 0.46~0.89 → 지운 쪽 0.99 로
     // 차이가 크고, 차이가 작은 쪽은 띄어쓰기·대시 길이 같은 잡음이었다(과학영재 안내문 "gifted" → "gifed" +0.015)
     const score = (job: LineJob, confidence: number) => confidence - (job.keep ? KEEP_MARGIN : 0)
@@ -906,6 +916,11 @@ export class OcrEngine {
           stats.droppedLowConf++
           stats.dropped?.push({ text, ...this.itemBox(rgba, width, job.box, tuning), confidence })
           if (r.candidates && job.join === undefined && stats.dropped) stats.dropped[stats.dropped.length - 1].candidates = r.candidates
+          if (r.charScores && job.rot === 0 && job.join === undefined && stats.dropped) {
+            const it = stats.dropped[stats.dropped.length - 1], list = lineChars(r.text, r.steps, r.charScores, job.box.x, r.stepPx, it)
+            const fit = list && joinChars(list, it.text)
+            if (fit) it.chars = fit
+          }
         }
         continue
       }
@@ -916,6 +931,8 @@ export class OcrEngine {
       }
       const item = { text, ...this.itemBox(rgba, width, job.box, tuning), confidence }
       if (r.candidates) candidatesOf?.set(item, { text, list: r.candidates })
+      const list = r.charScores && job.rot === 0 ? lineChars(r.text, r.steps, r.charScores, job.box.x, r.stepPx, item) : undefined
+      if (list) charsOf?.set(item, list)
       if (job.rot === 0) rememberOcrTextGaps(item, findOcrTextGaps(rgba, width, job.box, read, text, steps, stepPx))
       if (job.rot === 0 && job.keep === undefined) boxOf.set(item, job.box)
       items.push(item)
@@ -989,8 +1006,49 @@ export class OcrEngine {
     // 관 리 과" 가 "살다까" 로 읽혀 버려짐). 버려질 상자만 가운데 빈 행에서 두 줄로 갈라 다시 읽어 신뢰도를 넘는 줄을 받는다
     // 빈 글로 읽힌 상자 — 세로로 쌓인 글자 상자는 한 줄로 읽으면 아무것도 안 나오기도 한다(아래 세로 글자 다시 읽기만)
     const blank = tuning.postprocess ? jobs.filter(j => j.rot === 0 && j.join === undefined && !j.footer && !j.keep && !best.has(j.group)).map(j => j.box) : []
+    // 쪽 한 줄 높이: 확신해 읽은 가로 줄 상자 높이의 중앙값(여덟 줄 이상일 때)
+    const sure = [...boxOf.entries()].filter(([it, b]) => it.confidence >= RETRY_SCORE && b.w >= b.h * 1.5).map(([, b]) => b.h).sort((a, b) => a - b)
+    const lineH = sure.length >= 8 ? sure[sure.length >> 1] : 0
+    /** 쪽 한 줄 높이의 MULTI_LINE_RATIO 배 넘는 상자(세로 상자 가르기에 안 걸리는 꼴)를 골짜기 행에서 줄 수만큼 가른 상자들. 줄 수는
+     *  높이÷한 줄 높이를 반올림한 값부터 하나 적은 값까지(상자가 이웃 줄 끝자락을 물어 높이가 부풀기도 한다). 못 가르면 null */
+    const valleySplit = (b: Box): Box[] | null => {
+      // 한 줄 높이 두 배보다 좁은 상자는 글자를 세로로 쌓은 칸이다(통계표 머리 "대/구". 갈라 읽으면 한 글자 띠라 버려졌다)
+      if (!lineH || b.h >= b.w * TALL_RATIO || b.h < lineH * MULTI_LINE_RATIO || b.w < lineH * 2) return null
+      // 표 칸 안(양옆 칸 세로 괘선 조각이 상자 높이 80% 이상을 덮음)만. 수식 줄(수능 수학)·손글씨 줄은 위아래로 큰 글자가 골짜기를 만들어
+      // 줄을 잘못 갈랐다. 여러 줄 상자는 칸 행 경계를 넘어 잡히기도 해 한 칸 괘선이 상자 전체를 덮기를 요구하지 않는다
+      const ruled = (left: boolean) => cellRules.filter(r => left ? r.x1 <= b.x + 2 : r.x1 >= b.x + b.w - 2)
+        .reduce((s, r) => s + Math.max(0, Math.min(r.y2, b.y + b.h) - Math.max(r.y1, b.y)), 0) >= b.h * 0.8
+      if (!ruled(true) || !ruled(false)) return null
+      const gray = grayCrop(rgba, width, b), ink = inkStats(gray)
+      const n = Math.min(4, Math.round(b.h / lineH))
+      for (const k of [n, n - 1]) {
+        const bands = valleyBands(gray, b.w, b.h, ink, k)
+        if (bands) return bandBoxes(b, bands, height)
+      }
+      return null
+    }
+    // 여러 줄을 문 상자를 문턱 넘게만 읽은 줄. 갈라 다시 읽어 줄마다 확신하고 평균이 뚜렷이 오르면 바꾼다(촘촘한 표 칸 "신경계 / 두통" → "실걸계" .57)
+    if (tuning.postprocess && lineH) {
+      const weak = items.flatMap(it => {
+        const b = boxOf.get(it)
+        const parts = b && it.confidence < WEAK_LINE_SCORE ? valleySplit(b) : null
+        return parts && parts.length >= 2 ? [{ it, parts }] : []
+      })
+      const flat = weak.flatMap(w => w.parts)
+      const res = flat.length ? await this.recognizeJobs(rgba, width, flat.map((box, k) => ({ box, rot: 0 as const, group: k })), tuning.recBatch) : []
+      let k = 0
+      for (const w of weak) {
+        const rs = res.slice(k, k += w.parts.length)
+        if (rs.some(r => !r || r.confidence < RETRY_SCORE || !r.text.trim())) continue
+        if (rs.reduce((s, r) => s + r!.confidence, 0) / rs.length < w.it.confidence + 0.15) continue
+        const parts = w.parts.map((box, i) => ({ text: restoreSymbols(restoreGlyphs(rgba, width, box, rs[i]!.text, rs[i]!.steps, rs[i]!.stepPx).trim()), ...this.itemBox(rgba, width, box, tuning), confidence: rs[i]!.confidence }))
+        items.splice(items.indexOf(w.it), 1, ...parts)
+      }
+    }
     if (retry.length || blank.length) {
       const subs: Box[] = []
+      /** 골짜기 행으로 가른 띠 (valleySplit) */
+      const valleyed = new Set<Box>()
       /** 세로로 쌓인 글자 상자 — 글자 띠마다 한 자씩 다시 읽는다 */
       const stacks: Array<{ box: Box; parts: Box[]; word: boolean }> = []
       for (const b of [...retry, ...blank]) {
@@ -1002,6 +1060,9 @@ export class OcrEngine {
         // 갈리지 않고 "주자"로 읽혀 버려졌다. 칸 밖(그림 이름표 "주사바늘")은 정답이 그림 글을 빼므로 종전대로 세 배
         const inCell = cellRules.some(r => r.x1 <= b.x + 2 && r.y1 <= b.y && r.y2 >= b.y + b.h) && cellRules.some(r => r.x1 >= b.x + b.w - 2 && r.y1 <= b.y && r.y2 >= b.y + b.h)
         if (cut && b.w >= (inCell ? 2 : 3) * Math.max(cut[0], b.h - cut[1])) { subs.push({ ...b, h: cut[0] }, { ...b, y: b.y + cut[1], h: b.h - cut[1] }); continue }
+        // 빈 행 없이 줄끼리 맞닿은 여러 줄 상자는 골짜기 행에서 줄 수만큼 가른다(촘촘한 표 칸 "구역 / 설사" 가 한 상자로 .10)
+        const valley = retry.includes(b) ? valleySplit(b) : null
+        if (valley) { subs.push(...valley); for (const v of valley) valleyed.add(v); continue }
         const bands = stackedGlyphBands(gray, b.w, b.h, ink)
         // 띠 사이 틈이 글자 높이 0.3배 안이면 세로쓰기 낱말("서/울" 틈 4px·글자 21px) — 한 아이템으로. 더 벌어지면 위아래 두 줄 끝 글자
         // ("자주식 대 / 기계식 대" 틈 8px·글자 22px)라 띠마다 아이템으로 둔다(붙이면 "대대" 가 한 줄에 갔다)
@@ -1015,9 +1076,14 @@ export class OcrEngine {
         const r = res[k]
         // 문턱은 본 인식보다 높게 — 그림 속 작은 글("e-learning" → "eleanig" 0.79)이 붙었다(나라배움터 계획)
         if (!r || r.confidence < RETRY_SCORE) return
-        const text = restoreSymbols(restoreGlyphs(rgba, width, box, r.text, r.steps, r.stepPx).trim())
+        let text = restoreSymbols(restoreGlyphs(rgba, width, box, r.text, r.steps, r.stepPx).trim())
+        // 골짜기로 가른 띠 끝의 짝 없는 닫는 따옴표는 칸 모서리 조각이다(여수 계획 현원표 머리 "전문 경력관’")
+        if (valleyed.has(box) && !/[‘'"“]/u.test(text)) text = text.replace(/(?<=[가-힣])[’”]$/u, "")
         // 글자·숫자가 두 자 이상이어야 — 장식 띠를 "---" 로 읽었고(경기 학교 매뉴얼 머리), 그림 세로 축 글자 한 자("s")가 끼어 줄 묶음이 바뀌었다(ODL 134)
-        if ((text.match(/[\p{L}\p{N}]/gu) ?? []).length >= 2) items.push({ text, ...this.itemBox(rgba, width, box, tuning), confidence: r.confidence })
+        if ((text.match(/[\p{L}\p{N}]/gu) ?? []).length < 2) return
+        // 골짜기로 가른 띠는 겹치는 줄에 이미 든 글이면 버린다. 띠가 이웃 줄 낱말("간식")을 다시 읽어 두 번 들어갔다(수능 국어 표)
+        if (valleyed.has(box) && items.some(o => overlap(box, o) > 0 && o.text.replace(/\s/g, "").includes(text.replace(/\s/g, "")))) return
+        items.push({ text, ...this.itemBox(rgba, width, box, tuning), confidence: r.confidence })
       })
       const free = stacks.filter(st => !items.some(o => overlap(st.box, o) * 2 > st.box.w * st.box.h))
       const parts = free.flatMap(st => st.parts)
@@ -1090,6 +1156,7 @@ export class OcrEngine {
     if (tuning.postprocess) items = joinGapLeaders(rgba, width, items)
     if (tuning.postprocess) restoreBulletItems(items)
     if (candidatesOf) for (const it of items) { const c = candidatesOf.get(it); if (c && c.text === it.text) it.candidates = c.list }
+    if (charsOf) for (const it of items) { const c = charsOf.get(it); const list = c && joinChars(c, it.text); if (list) it.chars = list }
     items.sort((a, b) => (a.y - b.y) || (a.x - b.x))
     return items
   }
@@ -1165,10 +1232,12 @@ export class OcrEngine {
     batchSize: number,
     /** 줄마다 읽기 후보를 이 개수까지 함께 구한다 (0 이면 구하지 않는다) */
     nBest = 0,
-  ): Promise<Array<{ text: string; confidence: number; steps: number[]; stepPx: number; candidates?: OcrLineCandidate[] } | null>> {
+    /** 글자마다 신뢰도와 대안 이 개수까지를 함께 구한다 (없으면 구하지 않는다) */
+    nAlternatives?: number,
+  ): Promise<Array<{ text: string; confidence: number; steps: number[]; stepPx: number; candidates?: OcrLineCandidate[]; charScores?: CharScore[] } | null>> {
     const crops = jobs.map(j => lineCrop(rgba, pageW, j.box, j.rot, j.keep, j.stretch))
     const order = crops.map((_, i) => i).sort((a, b) => crops[a].w - crops[b].w)
-    const results: Array<{ text: string; confidence: number; steps: number[]; stepPx: number; candidates?: OcrLineCandidate[] } | null> = new Array(jobs.length).fill(null)
+    const results: Array<{ text: string; confidence: number; steps: number[]; stepPx: number; candidates?: OcrLineCandidate[]; charScores?: CharScore[] } | null> = new Array(jobs.length).fill(null)
     const plane = REC_HEIGHT
     for (let s = 0; s < order.length;) {
       // 폭 오름차순이라 배치 마지막 원소가 최대 폭
@@ -1203,7 +1272,7 @@ export class OcrEngine {
       if (C !== this.dict.length + 2) throw new KordocError(`OCR rec 출력 클래스 ${C}개가 사전 ${this.dict.length}자 + 2 와 다릅니다 — 모델에 맞는 사전(ocrRecDict)을 지정하세요`)
       const data = logits.data as Float32Array
       idx.forEach((ci, k) => {
-        const r = ctcDecode(data.subarray(k * T * C, (k + 1) * T * C), T, C, this.dict)
+        const r = ctcDecode(data.subarray(k * T * C, (k + 1) * T * C), T, C, this.dict, nAlternatives)
         // CTC 시점 하나가 덮는 원본 픽셀 폭 — crop 은 높이 48 로 줄인 뒤 bw 까지 오른쪽을 채웠다 (회전 crop 은 세로 축)
         const job = jobs[ci], src = job.rot === 0 ? job.box.w : job.box.h
         // 채운 자리(crop 폭 밖)에 찍힌 글자 — CTC 는 짧은 박스의 진짜 끝 글자도 마지막 시점에 찍어("54" → 시점 36·39) 자리만으로는 못 가른다.
@@ -1219,7 +1288,7 @@ export class OcrEngine {
           const inside = chars.filter((c, i) => r.steps[i] <= last && tallCh(c)).length
           let budget = inside <= 2 ? tallInkCount(g, job.box.w, job.box.h, inkStats(g)) - inside : Infinity
           const keep = chars.map((c, i) => r.steps[i] <= last || !tallCh(c) || budget-- > 0)
-          if (!keep.every(Boolean)) kept = { ...r, text: chars.filter((_, i) => keep[i]).join(""), steps: r.steps.filter((_, i) => keep[i]) }
+          if (!keep.every(Boolean)) kept = { ...r, text: chars.filter((_, i) => keep[i]).join(""), steps: r.steps.filter((_, i) => keep[i]), ...(r.charScores && { charScores: r.charScores.filter((_, i) => keep[i]) }) }
         }
         results[ci] = kept && { ...kept, stepPx: (bw / T) * (src / crops[ci].w) }
         const candidates = nBest > 0 && results[ci] ? ctcCandidates(data.subarray(k * T * C, (k + 1) * T * C), T, C, this.dict, nBest) : undefined
@@ -1239,14 +1308,53 @@ function median(gray: Uint8Array): number {
   return 255
 }
 
+/** 글자 하나의 신뢰도·대안 — 글자(코드 포인트) 순서로 ctcDecode 의 steps 와 짝이다 */
+export interface CharScore {
+  confidence: number
+  alternatives?: OcrCharAlternative[]
+}
+
+/** 대안으로 내는 최소 확률 — 이보다 낮은 글자는 읽기에 견줄 대안이 아니다 */
+const MIN_ALTERNATIVE_PROB = 1e-3
+
+/**
+ * 인식 결과 글자마다 상자를 붙인다 (테스트용 export). 가로 경계는 이웃 글자의 CTC 시점 가운데 사이 중점이고 양끝은 줄 상자 끝이다 —
+ * 글자 모양을 잰 것이 아니라 근사다. 세로는 줄 상자 그대로. 글자 수가 시점·점수와 맞지 않으면 null
+ */
+export function lineChars(text: string, steps: number[], scores: CharScore[], boxX: number, stepPx: number,
+  line: { x: number; y: number; w: number; h: number }): OcrChar[] | null {
+  const chars = [...text]
+  if (chars.length !== steps.length || chars.length !== scores.length) return null
+  const lo = line.x, hi = line.x + line.w
+  const at = (i: number) => boxX + (steps[i] + 0.5) * stepPx
+  const edge = (i: number) => i <= 0 ? lo : i >= chars.length ? hi : Math.min(hi, Math.max(lo, (at(i - 1) + at(i)) / 2))
+  return chars.map((ch, i) => {
+    const x = Math.round(edge(i))
+    return { text: ch, box: { x, y: line.y, w: Math.max(0, Math.round(edge(i + 1)) - x), h: line.h }, ...scores[i] }
+  })
+}
+
+/** 글자를 이은 것이 줄 글과 같으면 그 글자들 — 앞뒤 공백 글자는 줄 글이 뗐으면 함께 뗀다. 다르면(후처리가 고친 줄) undefined */
+function joinChars(list: OcrChar[], text: string): OcrChar[] | undefined {
+  if (list.map(c => c.text).join("") === text) return list
+  let a = 0, b = list.length
+  while (a < b && !list[a].text.trim()) a++
+  while (b > a && !list[b - 1].text.trim()) b--
+  const trimmed = list.slice(a, b)
+  return trimmed.length && trimmed.map(c => c.text).join("") === text ? trimmed : undefined
+}
+
 /** CTC greedy 디코드 — 연속 중복 붕괴 → blank(0) 제거 → 사전 매핑 (테스트용 export) */
 export function ctcDecode(
   data: Float32Array,
   T: number,
   C: number,
   dict: string[],
-): { text: string; confidence: number; steps: number[] } | null {
+  /** 주면 글자(코드 포인트)마다 신뢰도와 대안 이 개수까지를 charScores 로 함께 낸다 (ParseOptions.ocrChars) */
+  alternatives?: number,
+): { text: string; confidence: number; steps: number[]; charScores?: CharScore[] } | null {
   let text = ""
+  const scores: CharScore[] | undefined = alternatives === undefined ? undefined : []
   let confSum = 0
   let confCount = 0
   let prev = -1
@@ -1268,7 +1376,8 @@ export function ctcDecode(
     if (best === 0) continue
     // 모델 출력이 softmax 확률이 아니면 (>1) 해당 스텝만 정규화
     let p = bestV
-    if (p > 1.0001 || p < 0) {
+    const logits = p > 1.0001 || p < 0
+    if (logits) {
       let denom = 0
       for (let c = 0; c < C; c++) denom += Math.exp(data[off + c] - bestV)
       p = 1 / denom
@@ -1278,9 +1387,27 @@ export function ctcDecode(
     const tok = best >= 1 && best <= dict.length ? dict[best - 1] : best === dict.length + 1 ? " " : ""
     text += tok
     for (const _ of tok) { const r: [number, number] = [t, t]; runs.push(r); open.push(r) }
+    if (scores) {
+      // 대안은 신뢰도를 잰 시점(글자 구간의 첫 시점)에서 고른 글자 다음으로 확률 높은 글자들 — 공백도 글자로, 여러 글자짜리 사전 항목은
+      // 대안에서 빼고, 고른 것이 여러 글자짜리면 대안을 달지 않는다(글자 하나를 바꿀 대안이 아니다)
+      const alts: OcrCharAlternative[] = []
+      if (alternatives! > 0 && [...tok].length === 1) {
+        const prob = (c: number) => logits ? Math.exp(data[off + c] - bestV) * p : data[off + c]
+        for (let c = 1; c < C; c++) {
+          if (c === best) continue
+          const q = prob(c), alt = c <= dict.length ? dict[c - 1] : " "
+          if (q < MIN_ALTERNATIVE_PROB || [...alt].length !== 1 || (alts.length === alternatives && q <= alts[alts.length - 1].confidence)) continue
+          if (alts.length === alternatives) alts.pop()
+          let i = alts.length
+          while (i > 0 && alts[i - 1].confidence < q) i--
+          alts.splice(i, 0, { text: alt, confidence: q })
+        }
+      }
+      for (const _ of tok) scores.push(alts.length ? { confidence: p, alternatives: alts } : { confidence: p })
+    }
   }
   if (!text) return null
-  return { text, confidence: confCount > 0 ? confSum / confCount : 0, steps: runs.map(([a, b]) => (a + b) / 2) }
+  return { text, confidence: confCount > 0 ? confSum / confCount : 0, steps: runs.map(([a, b]) => (a + b) / 2), ...(scores && { charScores: scores }) }
 }
 
 /** 이진화 확률맵의 4-연결 성분 bbox (score = 성분 평균 확률, 테스트용 export) */

@@ -236,9 +236,8 @@ export function registerParseTools(server: McpServer): void {
           case "hwpml":
           case "xls":
           case "xlsx":
-          case "docx":
-          case "pptx": {
-            // 전용 metadata 추출기가 없는 포맷은 전체 파싱 후 metadata 반환
+          case "docx": {
+            // 전용 metadata (PPTX 는 위 포크 분기 — 실패를 오류로 알린다) 추출기가 없는 포맷은 전체 파싱 후 metadata 반환
             const result = await parse(buffer)
             metadata = result.success ? result.metadata : undefined
             break

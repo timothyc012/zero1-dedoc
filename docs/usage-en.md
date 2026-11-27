@@ -84,6 +84,7 @@ if (result.success) {
 | `ocr` | `--ocr` · `--ocr-force` | default: scanned pages + text in large images (when the model is cached) · `true`: + small images and logos (~18MB model auto-download) · `"force"`: every page · `false`: off · function: external OCR · images embedded in HWP/HWPX are read only with `true`, `"force"` or a function (default: source text only; images in DOCX and other formats are not covered) |
 | `ocrLines` | `--ocr-lines` · `--ocr-lines-all` | built-in OCR lines (box, confidence) as `result.ocrLines` (PDF, images). `"all"` also lists lines dropped for low confidence with `dropped: true` — see [OCR lines and models](#ocr-lines-and-models) |
 | `ocrLineCandidates` | `--ocr-line-candidates <n>` | extends `ocrLines` — up to n (1–5) ranked readings from the recognizer per line as `candidates: [{ text, probability }]`. Used with `ocrLines` — see [OCR lines and models](#ocr-lines-and-models) |
+| `ocrChars` | `--ocr-chars [n]` | extends `ocrLines` — per-character confidence and box per line as `chars: [{ text, box, confidence }]`; with `n` (1–5), up to n alternatives per character as `alternatives`. Used with `ocrLines` — see [OCR lines and models](#ocr-lines-and-models) |
 | `pageImages` | `--page-images png\|webp` | returns the page the existing OCR path read, as `result.pageImages` (PDF, images). `true` / `"png"`: PNG, `"webp"`: lossless WebP. Works with `ocr: false` — see [OCR lines and models](#ocr-lines-and-models) |
 | `ocrDet` · `ocrDetLongSide` | `--ocr-det` · `--ocr-det-long-side` | text detection model `"mobile"` (default), `"server"` (~88MB, downloaded on first use), `"medium"` (PP-OCRv6, ~62MB, downloaded on first use; for skewed, blurred or scanned input) or a local file `{path, sha256}`; detector input long side (32–4096, default 960) |
 | `ocrRec` · `ocrRecDict` | `--ocr-rec` · `--ocr-rec-dict` (+ `--ocr-*-sha256`) | recognition model — by default the default rec reads every page and clearly handwritten pages are re-read with the handwriting rec. `"printed"` (default rec only), `"handwriting"` (Korean handwriting rec for handwritten forms, ~15MB, downloaded on first use), `"auto"` (re-reads handwritten pages with a looser threshold) or a local file `{path, sha256}` (e.g. a fine-tuned rec); dictionary from a local file. Not loaded if the SHA-256 differs |
@@ -282,18 +283,28 @@ await parse("scanned-batch.pdf", { ocr: true, ocrRec: "auto" })                 
 await parse("printed-scan.pdf", { ocr: true, ocrRec: "printed" })                 // never downloads or uses the handwriting model
 ```
 
-- `ocrLines` boxes are in OCR raster pixels (top-left origin). Each page carries `width`, `height`, `scale` (px/pt, 3 = 216dpi for PDF by default), and `deskewAngle`.
-  Orientation correction also sets `pageRotation` (90 or 270 degrees counter-clockwise); dimensions and boxes use the corrected raster.
-  Without rotation, convert PDF boxes to block `bbox` space with `x / scale` and `pageHeight − (y + h) / scale`.
-  For deskew, orientation correction or PDF rotation, use `ocrLinesInPdfSpace(result.ocrLines)` to obtain the original PDF coordinates.
-  For image input the raster follows EXIF orientation and is shrunk if over 24MP.
-- Lines are the ones used to build blocks. Pages where only figure regions were read (the page has a text layer) are marked `regionsOnly: true` and list only lines inside those regions (before the figure-text merge). This path keeps the original PDF region coordinates without rotating the whole page, so `deskewAngle` is 0.
+- `ocrLines` boxes are in OCR raster pixels (top-left origin). Each page carries `width`, `height`, `scale` (px/pt, 3 = 216dpi for PDF by default) and `deskewAngle` (plus `dewarp` on row-flattened pages);
+  convert to block `bbox` space (PDF pt, bottom-left origin) with `x / scale` and `pageHeight − (y + h) / scale`. For image input the raster is the image as shown (EXIF orientation applied; shrunk if over 24MP).
+  Deskewed pages (`deskewAngle` ≠ 0) use the rotated raster — map back with θ = `deskewAngle` (degrees), (cx, cy) = ((`width`−1)/2, (`height`−1)/2):
+  `x₀ = cx + (x−cx)·cosθ − (y−cy)·sinθ`, `y₀ = cy + (x−cx)·sinθ + (y−cy)·cosθ` (apply to the four box corners).
+  Pages whose text-line skew differs top to bottom (perspective, e.g. phone photos) are flattened by shearing each row vertically instead of rotating; they carry `dewarp: { cx, knots }` and `deskewAngle` is 0.
+  `knots` are [row y (px), that row's skew θ (degrees, same sign as `deskewAngle`)] pairs, θ(y) is linear between knots and constant beyond the ends. Map back with `x₀ = x`, `y₀ = y + (x − cx)·tan θ(y)` (apply to the four box corners).
+  Pages turned a further 90° (a landscape table photographed sideways) have no `dewarp`.
+  Orientation correction also sets `pageRotation` (90 or 270 degrees counter-clockwise); dimensions and boxes use the corrected raster (Zero1).
+  To undo deskew, row flattening, orientation correction and PDF rotation in one step, use `ocrLinesInPdfSpace(result.ocrLines)` (Zero1).
+- Table cells found from ruling lines or cell clips (scanned and text-layer PDF) carry their box in `cells[r][c].bbox`, in the same units as the table block's `bbox`;
+  in raster pixels that is `x · scale`, `(pageHeight − y − height) · scale`. Always set, no option; Markdown is unchanged.
+- Lines are the ones used to build blocks. Pages where only figure regions were read (the page has a text layer) are marked `regionsOnly: true` and list only lines inside those regions (before the figure-text merge). This path keeps the original PDF region coordinates without rotating or flattening the whole page, so `deskewAngle` is 0 and there is no `dewarp`.
   A user OcrProvider and OCR of images embedded in HWP have no line geometry and are not covered. With the option off, results are unchanged.
 - `ocrLineCandidates: N` (1–5) adds `candidates` to each line in descending `probability`. `probability` is the reading's probability summed over all CTC alignments (an approximation with a beam of 32 and the top 8 classes per frame),
   so it is comparable between candidates of the same line; the line's `confidence` is a different measure (the mean of per-character top probabilities on the best path). The line's `text` and `confidence` are unchanged. Candidate text is the raw recognizer reading, so it can differ from the line `text` in symbols and bullets,
   and only lines read once from a single line box carry candidates (joined or re-read lines have none). On a page re-read by the handwriting model, candidates come from that model.
+- `ocrChars: true` adds `chars` to each line: per character `text` (one code point, spaces included), `box` (raster px) and `confidence` (the probability at the CTC frame that chose it; the line `confidence` is their mean).
+  `ocrChars: N` (1–5) also adds up to N `alternatives: [{ text, confidence }]` — the next most likely characters at the same frame (≥ 0.001, in descending order). Line `candidates` are whole-line rereadings, while alternatives are per character position,
+  so you can see which character is likely wrong (low confidence) and what could go there. The box height is the line box; the horizontal split is an approximation between neighbouring characters' frames, not a measured glyph outline.
+  Joined `chars` equal the line `text` — lines whose text changed in post-processing, joined or re-read lines, and lines read rotated have none.
 - `pageImages` returns the raster that `ocrLines` coordinates refer to, one `{ pageNumber, filename, width, height, mimeType, data }` per page. Image input comes back upright per EXIF whatever its actual format
-  (deskewed when OCR deskewed it); PDF pages are rendered at the OCR scale, including pages that were not OCR'd and with `ocr: false`.
+  (deskewed or row-flattened when OCR did so); PDF pages are rendered at the OCR scale, including pages that were not OCR'd and with `ocr: false`.
   `"webp"` is lossless; without `sharp`, or for a page with a side over 16,383px, that page is PNG (check `mimeType`). Pages handled after 128MB in total or 1 billion raster pixels (1,000 pages)
   are left out with a `SKIPPED_IMAGE` warning — a PDF collects OCR'd pages first. Image input also carries the page in `images`, so pass `images: false` when the response gets large.
 - Local model files need an absolute path and a SHA-256; the engine reads the bytes, checks them and loads those bytes. A rec whose output classes are not dictionary + 2 is rejected.

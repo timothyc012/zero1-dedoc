@@ -5,12 +5,13 @@
  * 왼쪽 아래 원점 — PDFKit 쪽 좌표)으로 옮긴다. 쪽 상자·/Rotate 는 PDF 파서가 `OcrPageLines.view`·`rotate` 로 싣는다(없으면
  * 래스터 크기의 0 원점 쪽, 회전 0 — 이미지 입력).
  *
- * 1. OCR 방향 보정의 90° 회전을 풀고, 줄 중심을 기울기 보정 전 래스터 자리로 되돌린다. 폭·높이는 바로 선 줄 그대로
+ * 1. OCR 방향 보정의 90° 회전을 풀고, 줄 중심을 기울기 보정(또는 원근 펴기 `dewarp`) 전 래스터 자리로 되돌린다. 폭·높이는 바로 선 줄 그대로
  * 2. 래스터 px → pdfium 이 그린 방향(/Rotate 적용)의 쪽 pt, 왼쪽 아래 원점
  * 3. /Rotate 를 풀어 회전 전 사용자 좌표로. 글 방향도 두 보정 회전과 /Rotate 를 함께 반영한다
  */
 
 import type { OcrPageLines, PdfOcrLine } from "../types.js"
+import { fieldAngle } from "./deskew.js"
 
 /** 좌표 자릿수 — 소수 둘째 자리 (0.01pt) */
 const round2 = (v: number) => Math.round(v * 100) / 100
@@ -35,12 +36,15 @@ export function ocrLinesInPdfSpace(pages: readonly OcrPageLines[] | undefined, o
       // pixel edges, so their centers map around the full width/height instead.
       const [ux, uy] = p.pageRotation === 90 ? [originalW - y, x]
         : p.pageRotation === 270 ? [y, originalH - x] : [x, y]
+      // 원근을 편 쪽(deskewAngle 0, 방향 보정 없음) — 행마다 세로로 민 것을 되돌린다: x₀ = x, y₀ = y + (x − cx)·tanθ(y)
+      const rowAngle = p.dewarp ? fieldAngle(p.dewarp, uy) : 0
       const dx = ux - cx, dy = uy - cy
-      const ox = c * dx - s * dy + cx, oy = s * dx + c * dy + cy
+      const ox = c * dx - s * dy + cx
+      const oy = p.dewarp ? uy + (ux - p.dewarp.cx) * Math.tan((rowAngle * Math.PI) / 180) : s * dx + c * dy + cy
       const width = l.box.w / p.scale, height = l.box.h / p.scale
       const xd = ox / p.scale, yd = drawnH - oy / p.scale
       const [u, v] = r === 90 ? [W - yd, xd] : r === 180 ? [W - xd, H - yd] : r === 270 ? [yd, H - xd] : [xd, yd]
-      const a = ((lineAngle + r + 180) % 360 + 360) % 360 - 180
+      const a = ((lineAngle - rowAngle + r + 180) % 360 + 360) % 360 - 180
       out.push({
         text: l.text,
         bbox: { page: p.pageNumber, x: round2(x1 + u - width / 2), y: round2(y1 + v - height / 2), width: round2(width), height: round2(height) },

@@ -6,7 +6,7 @@
  * 더 쪼개면 인위적 경계에 순환 import만 생김. 클러스터를 다시 부르지 않는 말단 판독 도우미만 section-nodes.ts 에 둔다.
  */
 
-import { collectImageRefs, DELETABLE_OBJECT_TAGS, extractImageRef, findDescendant, findTopLevelTbls, inIndependentDeletionStory, markDeletedObjects, userShapeComment } from "./section-shape.js"
+import { collectImageRefs, DELETABLE_OBJECT_TAGS, extractImageRef, findDescendant, findTopLevelTbls, inIndependentDeletionStory, markDeletedObjects, orphanDeleteBegins, userShapeComment } from "./section-shape.js"
 import { KordocError, sanitizeHref, stripDtd } from "../utils.js"
 import { escapeLiteralTags, wrapScript, tidyScriptTags } from "../script-tags.js"
 import { captionedText, convertTableToText, escapeLiteralDollar, MAX_COLS, MAX_ROWS } from "../table/builder.js"
@@ -44,6 +44,7 @@ export function parseSectionXml(xml: string, styleMap?: HwpxStyleMap, warnings?:
   const ctx: WalkCtx = { styleMap, warnings, sectionNum, shared: shared ?? createSectionShared() }
   // 변경추적 삭제 구간은 섹션 경계를 넘지 않음 — 비정상 파일에서 본문 전체 소실 방지
   ctx.shared.track.deleteDepth = 0
+  ctx.shared.track.orphanBegins = orphanDeleteBegins(doc.documentElement as unknown as Element)
 
   // 실제 페이지 프리패스 (#66) — 조판 캐시로 top-level 문단별 페이지 배정.
   // 신뢰 불가(usable=false) 섹션이 하나라도 있으면 호출자(parser.ts)가 섹션 근사로 되돌린다.
@@ -251,6 +252,7 @@ function walkSection(
             cell.text += ((cell.text || cell.paraSeen) ? "\n" : "") + (footnote ? `${text} (주: ${footnote})` : text)
             cell.paraSeen = true
             const cellBlock: IRBlock = { type: "paragraph", text, pageNumber: ctx.page }
+            if (style) cellBlock.style = style
             if (footnote) cellBlock.footnoteText = footnote
             if (footnoteBlocks) cellBlock.footnoteBlocks = footnoteBlocks
             // 왕복 채널 — 셀 문단도 인라인 강조 span 복원 (v4.0.4: 최상위 한정 확장,
@@ -382,7 +384,7 @@ function walkSection(
 function handleShape(el: Element, sink: IRBlock[], ctx: WalkCtx): void {
   // 캡션은 삭제 개체만 미리 표시하고, 번호·주석 처리는 원래 글상자→캡션 순서로 수행한다.
   const capEl = findChildByLocalName(el, "caption")
-  if (capEl) markDeletedObjects(capEl, ctx.shared.track.deletedObjects, ctx.shared.track.deletedImageRefs)
+  if (capEl) markDeletedObjects(capEl, ctx.shared.track.deletedObjects, ctx.shared.track.deletedImageRefs, ctx.shared.track.orphanBegins)
   const imgRef = extractImageRef(el, 0, ctx.shared.track.deletedObjects)
   const drawTextChild = findDescendant(el, "drawText", 0, ctx.shared.track.deletedObjects)
 
@@ -861,7 +863,7 @@ function extractParagraphInfo(para: Element, styleMap?: HwpxStyleMap, ctx?: Walk
 
         // 변경추적 — 삭제 구간(deleteBegin~End)의 텍스트는 출력 제외 (최종본 상태 재현)
         case "deleteBegin":
-          if (ctx) ctx.shared.track.deleteDepth++
+          if (ctx && !ctx.shared.track.orphanBegins?.has(k)) ctx.shared.track.deleteDepth++
           break
         case "deleteEnd":
           if (ctx && ctx.shared.track.deleteDepth > 0) ctx.shared.track.deleteDepth--
@@ -994,7 +996,7 @@ function extractParagraphInfo(para: Element, styleMap?: HwpxStyleMap, ctx?: Walk
         case "fieldBegin": onFieldBegin(child); break
 
         // run 직계 변경추적 마커 (비표준 경로)
-        case "deleteBegin": if (ctx) ctx.shared.track.deleteDepth++; break
+        case "deleteBegin": if (ctx && !ctx.shared.track.orphanBegins?.has(child)) ctx.shared.track.deleteDepth++; break
         case "deleteEnd": if (ctx && ctx.shared.track.deleteDepth > 0) ctx.shared.track.deleteDepth--; break
         case "insertBegin": case "insertEnd": break
 
@@ -1035,11 +1037,11 @@ function extractParagraphInfo(para: Element, styleMap?: HwpxStyleMap, ctx?: Walk
           break
         }
 
-        // run 요소 — hp:r 은 charPrIDRef 를 문단 대표 스타일로. 첨자 글자 모양이면 이 run 이 더한 글을 <sup>·<sub> 로
+        // run 요소: 첫 run 의 charPrIDRef 를 문단 대표 스타일로(한글 저장본은 hp:run, 종전엔 hp:r 만 읽어 글자 크기 제목이 없었다). 첨자 글자 모양이면 이 run 이 더한 글을 <sup>·<sub> 로
         // (개체·각주 등 컨트롤을 품은 run·필드 경계가 걸친 run 은 글 위치가 섞여 감싸지 않는다)
         case "r": case "run": {
           const runCharPr = child.getAttribute("charPrIDRef")
-          if (tag === "r" && runCharPr && !charPrId) charPrId = runCharPr
+          if (runCharPr && !charPrId) charPrId = runCharPr
           const script = runCharPr ? styleMap?.charProperties.get(runCharPr)?.script : undefined
           const start = text.length, nLinks = linkRanges.length, nOpen = openFields.length
           walk(child, depth + 1)

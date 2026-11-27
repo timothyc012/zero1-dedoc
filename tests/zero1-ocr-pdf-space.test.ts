@@ -34,6 +34,16 @@ describe("ocrLinesInPdfSpace — 래스터 px → 원래 쪽 PDF pt", () => {
     assert.deepEqual([...center(line), line.bbox.width, line.bbox.height], [100, 91, 4, 2])
   })
 
+  it("원근을 편 쪽(dewarp): 행마다 세로로 민 것을 되돌리고, angle 은 그 행 기울기의 반대", () => {
+    // 위 θ=10°, 아래 θ=20° — 가운데 행(y=100)은 15°. 중심 오른쪽 50px 줄은 원래 50·tan15° px 아래에 있었다
+    const dewarp = { cx: 100, knots: [[0, 10], [200, 20]] as Array<[number, number]> }
+    const [line] = ocrLinesInPdfSpace([page({ width: 201, height: 201, scale: 1, view: [0, 0, 201, 201], dewarp,
+      lines: [{ text: "줄", box: { x: 140, y: 95, w: 20, h: 10 }, confidence: 0.8 }] })])
+    const oy = 100 + 50 * Math.tan((15 * Math.PI) / 180)
+    assert.equal(line.angle, -15)
+    assert.deepEqual([...center(line), line.bbox.width, line.bbox.height], [150, Math.round((201 - oy) * 100) / 100, 20, 10])
+  })
+
   it("빈 글 줄과 버린 줄(dropped)은 뺀다 — includeDropped 면 버린 줄도", () => {
     const p = page({ width: 10, height: 10, scale: 1, lines: [
       { text: "  ", box: { x: 0, y: 0, w: 4, h: 2 }, confidence: 0.5 },

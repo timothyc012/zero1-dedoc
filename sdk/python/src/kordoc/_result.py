@@ -69,7 +69,7 @@ class OcrPageLines:
     width: int
     height: int
     scale: float
-    #: 기울기 보정으로 래스터를 돌린 각(°). 좌표는 돌린 래스터 기준
+    #: 기울기 보정으로 래스터를 돌린 각(°). 좌표는 돌린 래스터 기준 — 행마다 펴서 보정한 페이지는 0 이고 ``ParseResult.ocr_dewarp`` 를 본다
     deskew_angle: float
     #: 텍스트층이 있는 쪽이라 그림 영역만 읽었다
     regions_only: bool
@@ -96,6 +96,35 @@ class OcrLineCandidate:
 
     text: str
     probability: float
+
+
+@dataclass(frozen=True)
+class OcrCharAlternative:
+    """글자 대안(``ocr_chars=N``) — ``confidence`` 는 고른 글자의 ``confidence`` 와 같은 시점·같은 척도다."""
+
+    text: str
+    confidence: float
+
+
+@dataclass(frozen=True)
+class OcrChar:
+    """OCR 줄의 글자 하나(``ocr_chars``). ``box`` 는 래스터 픽셀 — 세로는 줄 상자 그대로, 가로는 인식 시점으로 나눈 근사다.
+    ``confidence`` 는 이 글자를 고른 CTC 시점의 확률, ``alternatives`` 는 같은 시점에서 다음으로 확률 높은 글자(``ocr_chars=N`` 일 때)."""
+
+    text: str
+    box: OcrBox
+    confidence: float
+    alternatives: tuple[OcrCharAlternative, ...] = ()
+
+
+@dataclass(frozen=True)
+class OcrDewarp:
+    """글줄 기울기가 위아래로 달라(휴대폰 사진의 원근 등) 회전 대신 행마다 세로로 밀어 편 페이지(``ocr_dewarp``). 좌표는 편 래스터 기준이다.
+    ``knots`` 는 (행 y(px), 그 행의 기울기 θ(°, ``deskew_angle`` 과 같은 뜻)) 이고 θ(y) 는 기준점 사이를 직선으로 잇는다(바깥은 끝 기준점 각).
+    입력 좌표로는 ``x₀ = x``, ``y₀ = y + (x − cx)·tan θ(y)``."""
+
+    cx: float
+    knots: tuple[tuple[float, float], ...]
 
 
 @dataclass(frozen=True)
@@ -146,6 +175,21 @@ class ParseResult:
         """``ocr_lines`` 의 연장 — 줄마다 인식 모델의 읽기 후보(확률 내림차순). ``ocr_line_candidates[p][i]`` 가 ``ocr_lines[p].lines[i]`` 의 후보이고,
         옵션(``ocr_line_candidates=N``)을 안 줬거나 후보가 없는 줄은 빈 튜플."""
         return [[tuple(OcrLineCandidate(c["text"], c["probability"]) for c in ln.get("candidates") or ()) for ln in p["lines"]]
+                for p in self.raw.get("ocrLines") or []]
+
+    @property
+    def ocr_chars(self) -> list[list[tuple[OcrChar, ...]]]:
+        """``ocr_lines`` 의 연장 — 줄마다 글자별 신뢰도·상자. ``ocr_chars[p][i]`` 가 ``ocr_lines[p].lines[i]`` 의 글자이고,
+        옵션(``ocr_chars``)을 안 줬거나 글자가 없는 줄(표기 후처리로 글이 바뀐 줄 등)은 빈 튜플."""
+        return [[tuple(OcrChar(c["text"], OcrBox(c["box"]["x"], c["box"]["y"], c["box"]["w"], c["box"]["h"]), c["confidence"],
+                               tuple(OcrCharAlternative(a["text"], a["confidence"]) for a in c.get("alternatives") or ()))
+                       for c in ln.get("chars") or ()) for ln in p["lines"]]
+                for p in self.raw.get("ocrLines") or []]
+
+    @property
+    def ocr_dewarp(self) -> list[OcrDewarp | None]:
+        """``ocr_lines`` 의 연장 — 페이지마다 행별 기울기 보정. ``ocr_dewarp[p]`` 가 ``ocr_lines[p]`` 의 보정이고, 행마다 펴지 않은 페이지는 None."""
+        return [None if (d := p.get("dewarp")) is None else OcrDewarp(d["cx"], tuple((k[0], k[1]) for k in d["knots"]))
                 for p in self.raw.get("ocrLines") or []]
 
     @property

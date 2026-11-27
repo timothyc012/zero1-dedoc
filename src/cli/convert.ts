@@ -13,8 +13,8 @@ import { htmlCellLinks } from "../html-cell-links.js"
 import { createOutputGuard } from "./output-path.js"
 
 /** --ocr-lines·--ocr-det·--ocr-rec… → ParseOptions. 값 검증은 parse() 가 한다(잘못이면 실패 JSON). 로컬 경로는 현재 디렉터리 기준 절대 경로로 */
-export function cliOcrEngineOptions(opts: OptionValues): Pick<ParseOptions, "ocrLanguage" | "ocrLines" | "ocrLineCandidates" | "ocrDet" | "ocrDetLongSide" | "ocrRec" | "ocrRecDict" | "pageImages"> {
-  const out: Pick<ParseOptions, "ocrLanguage" | "ocrLines" | "ocrLineCandidates" | "ocrDet" | "ocrDetLongSide" | "ocrRec" | "ocrRecDict" | "pageImages"> = {}
+export function cliOcrEngineOptions(opts: OptionValues): Pick<ParseOptions, "ocrLanguage" | "ocrLines" | "ocrLineCandidates" | "ocrChars" | "ocrDet" | "ocrDetLongSide" | "ocrRec" | "ocrRecDict" | "pageImages"> {
+  const out: Pick<ParseOptions, "ocrLanguage" | "ocrLines" | "ocrLineCandidates" | "ocrChars" | "ocrDet" | "ocrDetLongSide" | "ocrRec" | "ocrRecDict" | "pageImages"> = {}
   const file = (path: string, sha256: unknown) => ({ path: resolve(path), sha256: typeof sha256 === "string" ? sha256 : "" })
   // 값 검증은 parse() 가 한다 (korean·en·de 밖이면 실패 JSON)
   if (opts.ocrLanguage !== undefined) out.ocrLanguage = String(opts.ocrLanguage) as ParseOptions["ocrLanguage"]
@@ -22,6 +22,8 @@ export function cliOcrEngineOptions(opts: OptionValues): Pick<ParseOptions, "ocr
   else if (opts.ocrLines) out.ocrLines = true
   // 숫자가 아니면 받은 글 그대로 넘겨 parse() 가 그 값을 들어 거부한다
   if (opts.ocrLineCandidates !== undefined) out.ocrLineCandidates = /^\d+$/.test(String(opts.ocrLineCandidates)) ? Number(opts.ocrLineCandidates) : opts.ocrLineCandidates as number
+  // 값 없이 주면(--ocr-chars) true
+  if (opts.ocrChars !== undefined) out.ocrChars = opts.ocrChars === true ? true : /^\d+$/.test(String(opts.ocrChars)) ? Number(opts.ocrChars) : opts.ocrChars as number
   // 받은 글 그대로 넘겨 parse() 가 그 값을 들어 거부한다
   if (opts.pageImages !== undefined) out.pageImages = opts.pageImages as "png" | "webp"
   if (opts.ocrDet !== undefined) {

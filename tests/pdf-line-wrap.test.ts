@@ -105,8 +105,9 @@ describe("wrapJoiner — 꺾인 자리 붙임/띄움 (hwpx↔pdf 실측 사례)"
     const joined = lexOf("대상 재일학도의용군인 및 가족", "공상공무원 특별공로상이자")
     assert.equal(wrapJoiner("무공수훈자, 보국수훈자, 재", "일학도의용군인, 4.19혁명부상자", joined), "")
     assert.equal(wrapJoiner("4.19혁명부상자, 공상공무", "원 및 특별공로상이자", joined), "")
-    assert.equal(wrapJoiner("주요 기후", "위기 대응", lexOf("최근 기후 위기 극복")), " ")
-    assert.equal(wrapJoiner("주요 기후", "위기 대응", lexOf("최근 기후위기 극복")), "")
+    // 법령 사전에 없는 낱말로 잰다. 사전에 든 꼴("기후위기")은 글자 쌍 띄움 증거보다 사전을 따른다(아래 사전 시험)
+    assert.equal(wrapJoiner("주요 축제", "준비 대응", lexOf("최근 축제 준비 극복")), " ")
+    assert.equal(wrapJoiner("주요 축제", "준비 대응", lexOf("최근 축제준비 극복")), "")
   })
 
   it("한 음절 조각: 줄 안에서 홀로 선 적 없으면 붙이고 낱말(등)이면 띄운다", () => {
@@ -220,13 +221,28 @@ describe("wrapJoiner — 어절 머리 증거", () => {
     // 칸 글(세로 이름표 "학⏎위⏎기⏎준")에는 쓰지 않는다
     assert.equal(wrapJoiner("액상형 전자 담배", "제품으로, 청소년 흡연을", lex, false), " ")
   })
+  it("이은 꼴이 괄호·조사를 붙인 어절 줄기로만 나와도 붙인다 (\"국제⏎에너지기구\" ← \"국제에너지기구(IEA)는\")", () => {
+    // "누리 마루에" 가 있어 글자 쌍 증거가 갈리고 어절 머리 증거("누리 마" 거부권)로도 못 붙이는 자리 — 줄기 "누리마루관" 이 증거다
+    const lex = lexOf("행사는 누리마루관(APEC)에서 열린다", "그 누리 마루에 앉았다")
+    assert.equal(wrapJoiner("정상들은 누리", "마루관에 모였다", lex), "")
+    // 두 조각 줄기를 띄어 쓴 이웃이 있으면 붙이지 않고, 칸 글(heads=false)에는 쓰지 않는다
+    assert.equal(wrapJoiner("정상들은 누리", "마루관에 모였다", lexOf("행사는 누리마루관(APEC)에서 열린다", "그 누리 마루에 앉았다", "오늘 누리 마루관을 둘러봤다")), " ")
+    assert.equal(wrapJoiner("정상들은 누리", "마루관에 모였다", lex, false), " ")
+  })
+  it("줄 끝 어절 꼬리와 뒤 조각을 이은 꼴이 어절 줄기로 나오면 붙인다 (\"서울지방중대범죄⏎수사청\" ← \"중대범죄수사청은\")", () => {
+    const lex = lexOf("이번에 중대범죄수사청은 조직을 신설한다", "범죄 수사 체계를 바꾼다")
+    assert.equal(wrapJoiner("신설한다. 서울지방중대범죄", "수사청 마약수사국 산하에", lex), "")
+    // 꼬리와 뒤 조각 줄기를 띄어 쓴 이웃이 있으면 붙이지 않고, 칸 글(heads=false)에는 쓰지 않는다
+    assert.equal(wrapJoiner("신설한다. 서울지방중대범죄", "수사청 마약수사국 산하에", lexOf("이번에 중대범죄수사청은 조직을 신설한다", "그 중대범죄 수사청 직원")), " ")
+    assert.equal(wrapJoiner("신설한다. 서울지방중대범죄", "수사청 마약수사국 산하에", lex, false), " ")
+  })
   it("같은 꼬리 뒤에 그 음절로 시작하는 어절을 띄어 쓴 적이 있으면 붙이지 않는다 (\"지식재산⏎보호\" ← \"지식재산 보호의\")", () => {
     const lex = lexOf("소속 지식재산보호협력국장은 말했다", "그리고 지식재산 보호의 중요성이 커졌다")
     assert.equal(wrapJoiner("효과적인 기술‧지식재산", "보호 전략을 마련", lex), " ")
   })
-  it("첫 음절만 맞는 다른 복합어는 증거가 아니다 (편람 \"처리⏎방안\" ← \"처리방법\")", () => {
-    const lex = lexOf("이 문서의 처리방법을 따른다", "시설 관리 방침을 정했다")
-    assert.equal(wrapJoiner("민원 처리", "방안에 관한 규정", lex), " ")
+  it("첫 음절만 맞는 다른 복합어는 증거가 아니다 (편람 \"처리⏎방안\" ← \"처리방법\". 법령 사전에 든 \"처리방안\" 대신 \"점검⏎방안\" 으로 잰다)", () => {
+    const lex = lexOf("이 문서의 점검방법을 따른다", "시설 점검 방침을 정했다")
+    assert.equal(wrapJoiner("시설 점검", "방안에 관한 규정", lex), " ")
   })
 })
 
@@ -693,5 +709,83 @@ describe("joinPageBreakWraps — 사이에 낀 쪽 바닥 각주", () => {
     assert.equal(blocks.length, 2)
     assert.ok(blocks[0].text!.endsWith("規定するものとする。"), blocks[0].text)
     assert.equal(blocks[1], note)
+  })
+  it("한글 문단은 한글 어절 가운데서 끊겼을 때만 각주를 건너뛰어 잇는다 (선박 안전 코드 \"…대하여 고속\" ⏎ [58) …] ⏎ \"선 운항지침서에 …\")", () => {
+    const lex = lexOf("이 코드의 규정을 적용받는 고속선의 정상운전상태 및")
+    const page = (head: string, tail: string): IRBlock[] => {
+      const a: IRBlock = { type: "paragraph", text: head, pageNumber: 1, bbox: { page: 1, x: 57, y: 64, width: 481, height: 50 }, style: { fontSize: 12 } }
+      PARA_LAST_LINE.set(a.bbox!, { right: 538, width: 481, fontSize: 12 })
+      const note: IRBlock = { type: "paragraph", text: "58) 제19장 부속서 3의 2.3.2 참조", pageNumber: 1, bbox: { page: 1, x: 57, y: 29, width: 207, height: 11 }, style: { fontSize: 11 } }
+      const b: IRBlock = { type: "paragraph", text: tail, pageNumber: 2, bbox: { page: 2, x: 57, y: 774, width: 339, height: 12 }, style: { fontSize: 12 } }
+      return [a, note, b]
+    }
+    const joined = page("동 시험의 목적은 다음의 사항에 대하여 고속", "선 운항지침서에 포함되어야 하는 정보를 결정하기 위함이다.")
+    joinPageBreakWraps(joined, lex)
+    assert.equal(joined.length, 2)
+    assert.ok(joined[0].text!.endsWith("고속선 운항지침서에 포함되어야 하는 정보를 결정하기 위함이다."), joined[0].text)
+    // 다음 쪽이 항목 머리("(ⅲ) …")로 열면 각주를 건너뛰지 않는다 — 앞 쪽 끝 "…평가" 는 문장 끝 표지가 없어도 문단 끝이다
+    const item = page("민관합동평가단을 통해 성장전략, 혁신역량 등 평가", "(ⅲ) 관련 분야 관계부처가 참여하여 공동 선정")
+    joinPageBreakWraps(item, lex)
+    assert.equal(item.length, 3)
+  })
+})
+
+describe("wrapJoiner: 법령 붙여 쓰기 사전", () => {
+  it("문서 안 증거가 없는 명사+명사 꺾임은 사전에 이은 어절이 있으면 붙인다 (\"행정⏎처분을\", \"방송⏎사업자는\")", () => {
+    assert.equal(wrapJoiner("위반하면 행정", "처분을 받는다"), "")
+    assert.equal(wrapJoiner("지상파 방송", "사업자는 이를"), "")
+  })
+  it("글자 쌍 띄움 증거(\"행정 처리\"의 \"정|처\")가 있어도 사전에 이은 어절이 있으면 붙인다", () => {
+    const lex = lexOf("기관의 행정 처리를 맡는다", "담당 부서가 이를 검토한다")
+    assert.equal(lex.evidence("행정", "처분을"), " ")
+    assert.equal(wrapJoiner("위반하면 행정", "처분을 받는다", lex), "")
+  })
+  it("뒤 조각이 한글 덩이 바로 뒤에 괄호 덧말을 달아도 사전으로 붙인다 (\"행정⏎처분(제재)을\")", () => {
+    assert.equal(wrapJoiner("위반하면 행정", "처분(제재)을 받는다"), "")
+    assert.equal(wrapJoiner("위반하면 행정", "처분·제재를 받는다"), "")
+    // 괄호 앞 한글 덩이 다음에 다른 글자가 오면("처분-제재") 종전대로 쓰지 않는다
+    assert.equal(wrapJoiner("위반하면 행정", "처분-제재를 받는다"), " ")
+  })
+  it("앞 조각 끝 한글 덩이 앞이 가운뎃점·영숫자여도 사전으로 붙인다 (\"산업·행정⏎처분\", \"AI행정⏎처분\")", () => {
+    assert.equal(wrapJoiner("산업·행정", "처분을 받는다"), "")
+    assert.equal(wrapJoiner("이번 AI행정", "처분은"), "")
+    // 끝 한글 덩이 앞이 다른 한글이 아닌 글자("~")면 종전대로 쓰지 않는다
+    assert.equal(wrapJoiner("이번 ~행정", "처분은"), " ")
+  })
+  it("뒤 조각의 앞부분만 맞는 사전 낱말로는 붙이지 않는다 (사전의 \"증가가\"가 \"가계대출\" 머리를 먹지 않게)", () => {
+    assert.equal(wrapJoiner("전년 대비 증가", "가계대출이 늘었다"), " ")
+  })
+  it("사전에 없는 꺾임과 칸 글(heads=false)은 종전대로 띄운다", () => {
+    assert.equal(wrapJoiner("비만", "치료를 위해"), " ")
+    assert.equal(wrapJoiner("행정", "처분", undefined, false), " ")
+  })
+})
+
+describe("wrapJoiner: 줄 끝 용언 어간 꺾임", () => {
+  it("하다·되다 어간 뒤로 넘어온 어미는 붙인다 (\"통과되⏎도록\", \"제시하⏎고\", \"걱정하⏎시지\")", () => {
+    assert.equal(wrapJoiner("국회를 통과되", "도록 노력하겠다"), "")
+    assert.equal(wrapJoiner("방안을 제시하", "고 있다"), "")
+    assert.equal(wrapJoiner("너무 걱정하", "시지 않도록"), "")
+  })
+  it("-아/-어 뒤 보조 용언 지다는 붙인다 (\"높아⏎지고\", \"많아⏎졌다\")", () => {
+    assert.equal(wrapJoiner("필요성도 높아", "지고 있다."), "")
+    assert.equal(wrapJoiner("이용자가 많아", "졌다."), "")
+  })
+  it("어간 꼴이 아닌 줄 끝이나 어미가 아닌 다음 어절은 종전대로 띄운다", () => {
+    assert.equal(wrapJoiner("100만원 이하", "기준으로"), " ")
+    assert.equal(wrapJoiner("아시아", "지역의"), " ")
+  })
+})
+
+describe("wrapJoiner: 연결 어미·조사로 끝난 줄 끝 어절", () => {
+  it("-하고·-하여·-으로 로 끝난 어절 뒤 새 어절은 띄운다 (\"…마련하고⏎민간병원까지\", \"…기관으로⏎자리매김하도록\")", () => {
+    const lex = lexOf("마련하고민간병원까지 함께 간다")
+    assert.equal(wrapJoiner("대책을 마련하고", "민간병원까지 넓힌다", lex), " ")
+    assert.equal(wrapJoiner("핵심 기관으로", "자리매김하도록 돕는다"), " ")
+  })
+  it("갈린 조사(\"으로⏎서\")와 -여 뒤 보조 용언 지다(\"취하여⏎진다면\")는 그대로 붙인다", () => {
+    // 이 규칙이 막지 않으니 문서 어휘 증거대로 붙는다
+    assert.equal(wrapJoiner("대표 기관으로", "서 역할을", lexOf("이 기관으로서 역할을 한다")), "")
+    assert.equal(wrapJoiner("조치가 취하여", "진다면 좋겠다", lexOf("조치가 취하여진다면 좋겠다")), "")
   })
 })

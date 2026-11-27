@@ -103,3 +103,28 @@ Measured on the merge (Node 26.12.0, macOS arm64):
 - Zero1 Office's OCR bridge (`zero1-dedoc-ocr.mjs`, German) on three local scans: `ocrLines` JSON and Markdown identical before and after. 12 local text-layer PDFs (invoices, tax notices, CORDIS reports, a lease draft, a Korean guide, the CID-font fixture): Markdown identical before and after.
 
 Not run: the public ODL 200-document benchmark and `bench:german-smoke` (the hash-pinned inputs are not on this machine), and the corpus gates (`bench/corpus` absent; `verify-pages --gate` reports the corpus empty). `redact-bench --gate` passes on its synthetic track. `@rhwp/core` stays at 0.9.0 in the lockfile, as upstream's lockfile has it; 0.9.1 is the latest release.
+
+## Full merge: upstream v4.25.24 (2026-11-27)
+
+Branch `codex/upstream-sync-v4.25.24` merges `upstream/main` `cca2bbf8` (v4.25.24) into the fork as a normal merge commit; the merge base moves from `35573ec1` (v4.25.5). 73 upstream commits landed: OCR per-character confidence, boxes and alternatives (`ocrChars`), perspective dewarp (rows sheared back per text-line skew, `OcrPageLines.dewarp`), checkbox reading, splitting touching multi-line boxes, per-mille; PDF nested-table continuation, cell boxes on every table cell (`cells[r][c].bbox`), cross-page cell word joins, merged header-cell tables, page-border frames, vector bullets, statute word-joining dictionaries; HWPX tracked deletions and print settings; footnote patching; async PDF image compression; the DP-Bench baseline.
+
+14 files conflicted (`CHANGELOG.md`, `README.md`, `docs/usage{,-en}.md`, `package*.json`, `src/cli/convert.ts`, `src/ocr/{engine,image-ocr,options,pdf-ocr}.ts`, `src/pdf/{line-wrap,table-grid}.ts`, `src/types.ts`). The policy was unchanged.
+
+Kept from the fork:
+
+- `ocrLanguage` in option validation, the CLI and the handwriting-fallback rule (Korean only), next to upstream's `ocrChars`.
+- The German v6 engine import in `src/ocr/engine.ts`; `pageRotation` on OCR lines (image and PDF), now beside upstream's `dewarp`.
+- `dropCoarseClipGrids` in `src/pdf/table-grid.ts`, beside upstream's new gutter-column rule in `enforceMinWidth`.
+- The PPTX branch of the MCP metadata tool, which reports a failed parse as an error; upstream's added `pptx` label in the generic branch was dropped because it could never run.
+- The fork README; the inherited `plugins/kordoc` snapshot reads v4.25.24 (`tests/release-metadata.test.ts` follows it).
+
+New on top of the merge: `ocrLinesInPdfSpace()` undoes the row dewarp (`y₀ = y + (x − cx)·tan θ(y)`, angle `−θ(y)`), covered by a new case in `tests/zero1-ocr-pdf-space.test.ts`. Without it, text layers on flattened photo pages land several points off their lines.
+
+Measured on the merge (Node 26.12.0, macOS arm64):
+
+- `npm run typecheck` and `npm run build` pass (no esbuild warnings). `npm test`: 5,547 tests, 5,520 pass, 0 fail, 26 skipped, 1 todo (hayro#1810).
+- `sync-meta --check` and `check-notices` pass.
+- Zero1 Office's OCR bridge (`zero1-dedoc-ocr.mjs`) against the main checkout's `dist` (still a v4.25.0 build): five image-only PDFs made from local documents (three German pages, one Korean page, and the repository's `image-only-scan.pdf`) give identical `ocrLines` text and Markdown. A German page with an 8% keystone warp now dewarps: word recall against the straight page goes from 0.872 to 0.944, line angle error from 4.2° to 0.9° (median), and text-layer line centres stay within 0.4 pt (median; 10.4 pt without the new dewarp mapping). Text-layer PDFs: 14 German/English local documents give identical Markdown (six of them carry under 50 characters of text, so they say little). Five Korean ones (1–78 pages): three identical; two change in 24 lines in all, mostly upstream's word-joining dictionaries ("다 국적" → "다국적", "결정하고세금" → "결정하고 세금", one new miss "장소 다만" → "장소다만"), and one heading with a label row becomes a one-row table with empty cells ("독일의 4대 사회보장세 / 연금 실업 의료 간호"); not compared with pure upstream.
+- The German v6 engine does not produce `ocrChars` or `ocrLineCandidates` (0 of 99 lines on a German page; 309 and 311 of 341 on a Korean page). Checkbox reading and the touching-line split are likewise in the Korean/English engine only.
+
+Not run: the public ODL 200-document benchmark and `bench:german-smoke` (inputs are not on this machine), the corpus gates (`bench/corpus` absent), the DP-Bench baseline, scan2pdf's `ocr_lines.mjs`, DOCX/XLSX convert and MCP `initialize` on the new build, and the Python/Java SDK contract tests.

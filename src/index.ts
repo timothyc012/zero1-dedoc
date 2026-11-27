@@ -653,7 +653,7 @@ export type {
   ParseWarning, WarningCode, OutlineItem,
   DiffResult, BlockDiff, CellDiff, DiffChangeType,
   FormField, FormResult,
-  OcrProvider, OcrModelFile, OcrPageLines, OcrLine, OcrLineCandidate, PageImage, WatchOptions,
+  OcrProvider, OcrModelFile, OcrPageLines, OcrLine, OcrLineCandidate, OcrChar, OcrCharAlternative, PageImage, WatchOptions,
 } from "./types.js"
 // (Zero1 포크) OCR 줄 → PDF 좌표 (스캔 쪽 텍스트층)
 export { ocrLinesInPdfSpace } from "./ocr/pdf-space.js"
