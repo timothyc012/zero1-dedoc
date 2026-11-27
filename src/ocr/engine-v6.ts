@@ -30,6 +30,7 @@ import { readOnnxCharacterDict } from "./onnx-character-dict.js"
 import { orientedComponentBoxes } from "./oriented-box.js"
 import { ctcPrefixBeamDecode } from "./prefix-beam.js"
 import { grayCrop, inkStats } from "./line-split.js"
+import { restoreCheckboxes } from "./glyph-restore.js"
 import { disableOrtTelemetry } from "./runtime-env.js"
 
 const DET_MIN_SIZE = 3
@@ -153,7 +154,9 @@ export class GermanOcrEngine {
       const r = reads[i]
       if (!r || !r.text.trim()) return
       if (r.confidence < t.textScore) { if (stats) stats.droppedLowConf++; return }
-      const it = { text: r.text, x: b.x, y: b.y, w: b.w, h: b.h, confidence: r.confidence }
+      // 서식 체크 칸 □·[ ] — engine.ts 와 같은 판정(glyph-restore checkboxes). 거의 수평인 상자만(칸 자리를 CTC 시점으로 잡는다)
+      const text = tuning.postprocess && r.steps && r.stepPx !== undefined && nearlyLevel(b) ? restoreCheckboxes(rgba, width, b, r.text, r.steps, r.stepPx) : r.text
+      const it = { text, x: b.x, y: b.y, w: b.w, h: b.h, confidence: r.confidence }
       items.push(it); boxOf.set(it, b); readOf.set(it, r)
     })
     // 두 줄을 한 상자로 잡았지만 문턱은 넘긴 줄 — engine.ts 와 같은 판정: 쪽 상자 높이 중앙값의 1.1배 넘고
@@ -283,8 +286,9 @@ export class GermanOcrEngine {
         const out: V6Read = { text: r.text, confidence: r.confidence }
         // 글자 점수는 greedy 정렬의 것 — beam 이 다른 글을 골랐으면 짝이 맞지 않아 싣지 않는다
         const job = jobs[ci]
-        if (greedy?.charScores && greedy.text === r.text && !("rot" in job)) {
-          out.steps = greedy.steps; out.charScores = greedy.charScores
+        if (greedy && greedy.text === r.text && !("rot" in job)) {
+          out.steps = greedy.steps
+          if (greedy.charScores) out.charScores = greedy.charScores
           // CTC 시점 하나가 덮는 원본 픽셀 폭 — crop 은 높이 48 로 줄인 뒤 bw 까지 오른쪽을 채웠다
           out.stepPx = (bw / T) * (job.w / crops[ci].w)
         }

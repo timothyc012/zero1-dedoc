@@ -98,6 +98,15 @@ export function restoreGlyphs(rgba: Uint8Array, pageW: number, box: Box, text: s
   return chars.join("")
 }
 
+/** (Zero1 포크) 체크 칸 고치기만 — 독일어 v6 엔진용. restoreGlyphs 의 나머지(원문자·괄호·글머리)는 한국어 공문서 꼴이라 걸지 않는다 */
+export function restoreCheckboxes(rgba: Uint8Array, pageW: number, box: Box, text: string, steps: number[], stepPx: number): string {
+  const chars = [...text]
+  if (chars.length !== steps.length) return text
+  const gray = grayCrop(rgba, pageW, box)
+  checkboxes({ chars, cx: i => (steps[i] + 0.5) * stepPx, gray, w: box.w, h: box.h, ink: inkStats(gray) })
+  return chars.join("")
+}
+
 /** 체크 칸 자리에서 모델이 읽는 글 — 칸·표시를 글자로 잘못 읽는다(V·N·M·C·ㄷ·√·~·【1·(V) */
 const BOX_READ = /^[\u25a1\u2610\u2611\u3141\u53e3[\]\u3010\u3011\u3014\u3015()|1VvNMCXx\u3137\u3134\u221a\u2713\u2714~\u2228\u03bd]+$/u
 /** 칸으로 잘못 읽은 영문·숫자 — 앞뒤에 영문·숫자가 붙어 있으면 낱말 속 글자다("MINIMUM"·"State:Mp") */
