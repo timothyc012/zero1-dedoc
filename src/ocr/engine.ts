@@ -1335,7 +1335,7 @@ export function lineChars(text: string, steps: number[], scores: CharScore[], bo
 }
 
 /** 글자를 이은 것이 줄 글과 같으면 그 글자들 — 앞뒤 공백 글자는 줄 글이 뗐으면 함께 뗀다. 다르면(후처리가 고친 줄) undefined */
-function joinChars(list: OcrChar[], text: string): OcrChar[] | undefined {
+export function joinChars(list: OcrChar[], text: string): OcrChar[] | undefined {
   if (list.map(c => c.text).join("") === text) return list
   let a = 0, b = list.length
   while (a < b && !list[a].text.trim()) a++

@@ -20,7 +20,9 @@ import { readFile } from "fs/promises"
 import { availableParallelism } from "node:os"
 import { OPTIONAL_DEP_INSTALL_HINT } from "../utils.js"
 import { lineCrop, sliceBoxY, splitBoxAtCellRules, splitBoxAtRowRules, REC_HEIGHT, type Box } from "./crop.js"
-import { ctcDecode, DEFAULT_OCR_TUNING, midBlankRow, valleyRow, type OcrItem, type OcrPageStats, type OcrTuning } from "./engine.js"
+import { ctcDecode, DEFAULT_OCR_TUNING, joinChars, lineChars, midBlankRow, valleyRow, type CharScore, type OcrItem, type OcrPageStats, type OcrTuning } from "./engine.js"
+import { ctcCandidates } from "./ctc-beam.js"
+import type { OcrLineCandidate } from "../types.js"
 import { createOcrSessions, ocrDevice, ocrGpuDeviceId, ocrSameWidthRecBatch, type OcrSession } from "./execution.js"
 import { ocrCpuThreads } from "./cpu-threads.js"
 import { ocrSourcePath, type OcrModelSelection } from "./models.js"
@@ -143,15 +145,16 @@ export class GermanOcrEngine {
     }
     const rows = rowRules.length ? detected.flatMap(b => splitBoxAtRowRules(b, rowRules)) : detected
     const boxes = cellRules.length ? rows.flatMap(b => splitBoxAtCellRules(b, cellRules)) : rows
-    const reads = await this.recognizeBoxes(rgba, width, boxes, t.recBatch, signal)
+    const reads = await this.recognizeBoxes(rgba, width, boxes, t.recBatch, signal, tuning.lineCandidates, tuning.chars)
     const items: OcrItem[] = []
     const boxOf = new Map<OcrItem, Box>()
+    const readOf = new Map<OcrItem, V6Read>()
     boxes.forEach((b, i) => {
       const r = reads[i]
       if (!r || !r.text.trim()) return
       if (r.confidence < t.textScore) { if (stats) stats.droppedLowConf++; return }
       const it = { text: r.text, x: b.x, y: b.y, w: b.w, h: b.h, confidence: r.confidence }
-      items.push(it); boxOf.set(it, b)
+      items.push(it); boxOf.set(it, b); readOf.set(it, r)
     })
     // 두 줄을 한 상자로 잡았지만 문턱은 넘긴 줄 — engine.ts 와 같은 판정: 쪽 상자 높이 중앙값의 1.1배 넘고
     // 확신 0.9 안 되는 가로 상자만, 가운데 빈 행(골짜기)에서 갈라 다시 읽어 두 조각 모두 확실할 때만 바꾼다.
@@ -188,6 +191,18 @@ export class GermanOcrEngine {
         }
         if (parts.length) items.splice(items.indexOf(hv.it), 1, ...parts)
       })
+    }
+    // 읽기 후보·글자별 점수(ocrLineCandidates·ocrChars) — engine.ts 와 같은 계약: 상자 하나를 읽어 그대로 낸 줄만(갈라 다시 읽은 줄은 없다).
+    // 글자 상자는 CTC 시점을 줄 상자 가로축에 놓은 근사라, 거의 수평인 상자(ROW_CHARS_MAX_DEG 안)에만 단다
+    for (const it of items) {
+      const r = readOf.get(it), b = boxOf.get(it)
+      if (!r || !b) continue
+      if (r.candidates?.length) it.candidates = r.candidates
+      if (r.charScores && r.steps && r.stepPx !== undefined && nearlyLevel(b)) {
+        const list = lineChars(r.text, r.steps, r.charScores, b.x, r.stepPx, it)
+        const fit = list && joinChars(list, it.text)
+        if (fit) it.chars = fit
+      }
     }
     items.sort((a, b) => (a.y - b.y) || (a.x - b.x))
     return items
@@ -227,10 +242,11 @@ export class GermanOcrEngine {
    *  작업은 {box, rot} — orientPage 판정은 같은 상자를 0·90·270 으로 넘긴다 */
   private async recognizeBoxes(
     rgba: Uint8Array, pageW: number, jobs: Array<Box | { box: Box; rot: 0 | 90 | 270 }>, batchSize: number, signal?: AbortSignal,
-  ): Promise<Array<{ text: string; confidence: number } | null>> {
+    nBest = 0, alternatives?: number,
+  ): Promise<Array<V6Read | null>> {
     const crops = jobs.map(j => "rot" in j ? lineCrop(rgba, pageW, j.box, j.rot) : lineCrop(rgba, pageW, j, 0))
     const order = crops.map((_, i) => i).sort((a, b) => crops[a].w - crops[b].w)
-    const results: Array<{ text: string; confidence: number } | null> = new Array(jobs.length).fill(null)
+    const results: Array<V6Read | null> = new Array(jobs.length).fill(null)
     for (let s = 0; s < order.length;) {
       signal?.throwIfAborted()
       // 앞 실행에서 CPU 로 바뀌었을 수 있다 — GPU 는 한 줄씩 채운 폭을 지키고, CPU 에선 묶지 않는다
@@ -261,13 +277,43 @@ export class GermanOcrEngine {
       const data = logits.data as Float32Array
       idx.forEach((ci, k) => {
         const values = data.subarray(k * T * C, (k + 1) * T * C)
-        const r = ctcPrefixBeamDecode(values, T, C, this.dict, ctcDecode(values, T, C, this.dict))
-        results[ci] = r && { text: r.text, confidence: r.confidence }
+        const greedy = ctcDecode(values, T, C, this.dict, alternatives)
+        const r = ctcPrefixBeamDecode(values, T, C, this.dict, greedy)
+        if (!r) return
+        const out: V6Read = { text: r.text, confidence: r.confidence }
+        // 글자 점수는 greedy 정렬의 것 — beam 이 다른 글을 골랐으면 짝이 맞지 않아 싣지 않는다
+        const job = jobs[ci]
+        if (greedy?.charScores && greedy.text === r.text && !("rot" in job)) {
+          out.steps = greedy.steps; out.charScores = greedy.charScores
+          // CTC 시점 하나가 덮는 원본 픽셀 폭 — crop 은 높이 48 로 줄인 뒤 bw 까지 오른쪽을 채웠다
+          out.stepPx = (bw / T) * (job.w / crops[ci].w)
+        }
+        if (nBest > 0) { const list = ctcCandidates(values, T, C, this.dict, nBest); if (list.length) out.candidates = list }
+        results[ci] = out
       })
       s = e
     }
     return results
   }
+}
+
+/** 한 상자 읽기 — 후보·글자 점수는 요청했을 때만 */
+interface V6Read {
+  text: string
+  confidence: number
+  candidates?: OcrLineCandidate[]
+  steps?: number[]
+  stepPx?: number
+  charScores?: CharScore[]
+}
+
+/** 글자 상자를 다는 상자 기울기 상한(°) — 그보다 기운 상자는 CTC 시점을 가로축에 놓으면 글자 자리가 어긋난다 */
+const ROW_CHARS_MAX_DEG = 2
+
+function nearlyLevel(b: Box): boolean {
+  if (!b.quad) return true
+  const [p0, p1] = b.quad
+  return Math.abs((Math.atan2(p1.y - p0.y, p1.x - p0.x) * 180) / Math.PI) <= ROW_CHARS_MAX_DEG
 }
 
 async function tryImport<T>(name: string, loader: () => Promise<T>): Promise<T> {
