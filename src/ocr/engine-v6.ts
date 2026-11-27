@@ -29,8 +29,7 @@ import { ocrSourcePath, type OcrModelSelection } from "./models.js"
 import { readOnnxCharacterDict } from "./onnx-character-dict.js"
 import { orientedComponentBoxes } from "./oriented-box.js"
 import { ctcPrefixBeamDecode } from "./prefix-beam.js"
-import { grayCrop, inkStats } from "./line-split.js"
-import { restoreCheckboxes } from "./glyph-restore.js"
+import { checkboxFrames, grayCrop, inkStats } from "./line-split.js"
 import { disableOrtTelemetry } from "./runtime-env.js"
 
 const DET_MIN_SIZE = 3
@@ -154,9 +153,7 @@ export class GermanOcrEngine {
       const r = reads[i]
       if (!r || !r.text.trim()) return
       if (r.confidence < t.textScore) { if (stats) stats.droppedLowConf++; return }
-      // 서식 체크 칸 □·[ ] — engine.ts 와 같은 판정(glyph-restore checkboxes). 거의 수평인 상자만(칸 자리를 CTC 시점으로 잡는다)
-      const text = tuning.postprocess && r.steps && r.stepPx !== undefined && nearlyLevel(b) ? restoreCheckboxes(rgba, width, b, r.text, r.steps, r.stepPx) : r.text
-      const it = { text, x: b.x, y: b.y, w: b.w, h: b.h, confidence: r.confidence }
+      const it = { text: r.text, x: b.x, y: b.y, w: b.w, h: b.h, confidence: r.confidence }
       items.push(it); boxOf.set(it, b); readOf.set(it, r)
     })
     // 두 줄을 한 상자로 잡았지만 문턱은 넘긴 줄 — engine.ts 와 같은 판정: 쪽 상자 높이 중앙값의 1.1배 넘고
@@ -195,6 +192,7 @@ export class GermanOcrEngine {
         if (parts.length) items.splice(items.indexOf(hv.it), 1, ...parts)
       })
     }
+    if (tuning.postprocess) formCheckboxes(rgba, width, height, items, boxOf, readOf)
     // 읽기 후보·글자별 점수(ocrLineCandidates·ocrChars) — engine.ts 와 같은 계약: 상자 하나를 읽어 그대로 낸 줄만(갈라 다시 읽은 줄은 없다).
     // 글자 상자는 CTC 시점을 줄 상자 가로축에 놓은 근사라, 거의 수평인 상자(ROW_CHARS_MAX_DEG 안)에만 단다
     for (const it of items) {
@@ -286,9 +284,10 @@ export class GermanOcrEngine {
         const out: V6Read = { text: r.text, confidence: r.confidence }
         // 글자 점수는 greedy 정렬의 것 — beam 이 다른 글을 골랐으면 짝이 맞지 않아 싣지 않는다
         const job = jobs[ci]
-        if (greedy && greedy.text === r.text && !("rot" in job)) {
-          out.steps = greedy.steps
-          if (greedy.charScores) out.charScores = greedy.charScores
+        if (greedy && !("rot" in job)) {
+          // greedy 정렬의 글·시점 — 글자 자리를 픽셀로 옮길 때(체크 칸). 글자 점수는 beam 과 글이 같을 때만 싣는다
+          out.greedy = { text: greedy.text, steps: greedy.steps }
+          if (greedy.text === r.text) { out.steps = greedy.steps; if (greedy.charScores) out.charScores = greedy.charScores }
           // CTC 시점 하나가 덮는 원본 픽셀 폭 — crop 은 높이 48 로 줄인 뒤 bw 까지 오른쪽을 채웠다
           out.stepPx = (bw / T) * (job.w / crops[ci].w)
         }
@@ -301,6 +300,95 @@ export class GermanOcrEngine {
   }
 }
 
+/**
+ * 서식 체크 칸 □·[ ] (독일어 서식). v6 검출기는 칸을 글 상자 안에 넣어 공백으로 읽거나(" ledig"·"Zahlungsweise:  Überweisung"),
+ * 상자 밖 왼쪽에 두고 읽지 않는다. 줄 상자를 왼쪽으로 줄 높이 1.6배 넓힌 자리에서 칸 꼴(line-split checkboxFrames)을 찾아,
+ * 칸 자리가 공백이거나 상자 밖이고 칸 뒤 세 변 길이 안에 낱말 머리(줄 처음·공백 뒤)의 글(글자·숫자)이 이어질 때만 그 글 앞에 ☑·□(또는 [√]·[])를 넣는다.
+ * 칸 자리를 다른 글자가 덮었으면(글자 획이 칸 꼴을 이룸) 건드리지 않는다. 거의 수평인 상자만
+ */
+function formCheckboxes(rgba: Uint8Array, width: number, height: number, items: OcrItem[], boxOf: Map<OcrItem, Box>, readOf: Map<OcrItem, V6Read>) {
+  markOnlyBoxes(rgba, width, height, items, boxOf)
+  for (const it of items) {
+    const b = boxOf.get(it), r = readOf.get(it)
+    if (!b || !r || !nearlyLevel(b) || b.w < b.h) continue
+    // 칸을 공백으로 읽은 줄은 beam 글("␣ledig")과 greedy 글("ledig")이 공백만큼 다르다 — 공백 뺀 글자 순서가 같으면 greedy 시점으로 자리를 잡는다
+    const g = r.greedy
+    const bare = (t: string) => t.replace(/\s+/gu, "")
+    if (!g || r.stepPx === undefined || g.steps.length !== [...g.text].length || bare(g.text) !== bare(r.text)) continue
+    const chars = [...g.text], stepPx = r.stepPx
+    const cx = g.steps.map(t => b.x + (t + 0.5) * stepPx)
+    const x0 = Math.max(0, b.x - Math.round(b.h * 1.6))
+    // 넓힌 자리에 다른 줄 상자가 있으면 그 줄의 것 — 넓히지 않는다
+    const left = items.some(o => o !== it && o.x < b.x && o.x + o.w > x0 && o.y < b.y + b.h && o.y + o.h > b.y) ? b.x : x0
+    // 위아래도 줄 높이 0.25배 — 칸이 글자보다 커서 칸 변이 꼭 맞춘 줄 상자 밖으로 나간다("Lastschrift")
+    const pad = Math.round(b.h * 0.25), top = Math.max(0, b.y - pad)
+    const ext: Box = { x: left, y: top, w: b.x + b.w - left, h: Math.min(height, b.y + b.h + pad) - top }
+    const gray = grayCrop(rgba, width, ext)
+    const frames = checkboxFrames(gray, ext.w, ext.h, inkStats(gray))
+    /** beam 글에서 낱말 머리인 공백 아닌 글자 순번 */
+    const wordHeads = new Set<number>()
+    { let k = 0, prev = " "; for (const c of r.text) { if (c.trim()) { if (!prev.trim()) wordHeads.add(k); k++ } prev = c } }
+    const taken: Array<[number, number]> = []
+    const inserts: Array<{ at: number; glyph: string }> = []
+    for (const f of frames) {
+      const s = f.x1 - f.x0, fx0 = ext.x + f.x0, fx1 = ext.x + f.x1
+      if (s < b.h * 0.45 || s > b.h * 1.1 || Math.abs((f.y1 - f.y0) - s) > s * 0.25 || Math.abs(ext.y + (f.y0 + f.y1) / 2 - (b.y + b.h / 2)) > b.h * 0.25) continue
+      if (taken.some(([a, c]) => a <= fx1 && fx0 <= c)) continue
+      const own = chars.map((_, i) => i).filter(i => cx[i] >= fx0 - s * 0.2 && cx[i] <= fx1 + s * 0.2)
+      if (own.some(i => chars[i].trim())) continue
+      const next = chars.findIndex((c, i) => cx[i] > fx1 && c.trim())
+      if (next < 0 || cx[next] > fx1 + s * 3 || !/^[\p{L}\p{N}]/u.test(chars[next])) continue
+      // 낱말 머리에만 — beam 글에서 그 글자 앞이 줄 처음이거나 공백이어야 한다. 낱말 속 글자 획이 칸 꼴을 이룬 자리("de|s"·"abzure|chnen")를 막는다
+      const ord = chars.slice(0, next).filter(c => c.trim()).length
+      if (!wordHeads.has(ord)) continue
+      taken.push([fx0, fx1])
+      inserts.push({ at: ord, glyph: f.kind === "\u25a1" ? (f.checked ? "\u2611" : "\u25a1") : f.checked ? "[\u221a]" : "[]" })
+    }
+    if (!inserts.length) continue
+    // 공백 아닌 글자 순번(at) 앞에 넣는다 — beam 글 기준
+    const at = new Map(inserts.map(x => [x.at, x.glyph]))
+    let out = "", k = 0
+    for (const c of r.text) {
+      const glyph = c.trim() ? at.get(k++) : undefined
+      if (glyph) out = out.replace(/\s+$/u, "") + (out ? " " : "") + glyph + " "
+      out += c
+    }
+    it.text = out.trim()
+  }
+}
+
+/** 체크 표시·칸 글자 하나만 든 상자 — 검출기가 표시된 칸을 따로 잡은 것("✓") */
+const MARK_ONLY = /^[\u2713\u2714\u221a\u2611\u2612\u2717\u00d7xX\u2610\u25a1]$/u
+
+/**
+ * 칸만 따로 잡은 상자 — 그 자리에 칸 꼴이 있고 같은 줄 오른쪽 세 변 길이 안에 글 상자가 이어지면, 표시 상자를 빼고 그 글 앞에
+ * ☑·□(또는 [√]·[])를 붙인다. 칸 꼴이 없으면 글자 "x"·"×" 일 수 있어 그대로 둔다 (테스트용 export)
+ */
+export function markOnlyBoxes(rgba: Uint8Array, width: number, height: number, items: OcrItem[], boxOf: Map<OcrItem, Box>) {
+  for (const it of [...items]) {
+    const b = boxOf.get(it)
+    if (!b || !MARK_ONLY.test(it.text.trim())) continue
+    const pad = Math.round(b.h * 0.3), x = Math.max(0, b.x - pad), y = Math.max(0, b.y - pad)
+    const h = Math.min(height, b.y + b.h + pad) - y
+    // checkboxFrames 는 폭이 높이 이상인 줄 crop 을 받는다 — 좁은 표시 상자는 오른쪽으로 넓힌다
+    const ext: Box = { x, y, w: Math.min(width, Math.max(b.x + b.w + pad, x + h)) - x, h }
+    if (ext.w < ext.h) continue
+    const gray = grayCrop(rgba, width, ext)
+    const f = checkboxFrames(gray, ext.w, ext.h, inkStats(gray)).find(f => {
+      const s = f.x1 - f.x0
+      return s >= ext.h * 0.4 && Math.abs((f.y1 - f.y0) - s) <= s * 0.25
+    })
+    if (!f) continue
+    const s = f.x1 - f.x0, fx1 = ext.x + f.x1, mid = ext.y + (f.y0 + f.y1) / 2
+    const next = items.filter(o => o !== it && o.x >= fx1 - 2 && o.x <= fx1 + s * 3 && o.y < mid && o.y + o.h > mid && /^[\p{L}\p{N}]/u.test(o.text.trim()))
+      .sort((p, q) => p.x - q.x)[0]
+    if (!next) continue
+    const glyph = f.kind === "\u25a1" ? (f.checked ? "\u2611" : "\u25a1") : f.checked ? "[\u221a]" : "[]"
+    next.text = glyph + " " + next.text.trim()
+    items.splice(items.indexOf(it), 1)
+  }
+}
+
 /** 한 상자 읽기 — 후보·글자 점수는 요청했을 때만 */
 interface V6Read {
   text: string
@@ -309,6 +397,8 @@ interface V6Read {
   steps?: number[]
   stepPx?: number
   charScores?: CharScore[]
+  /** greedy 정렬의 글·시점 (beam 과 공백만 다를 수 있다) */
+  greedy?: { text: string; steps: number[] }
 }
 
 /** 글자 상자를 다는 상자 기울기 상한(°) — 그보다 기운 상자는 CTC 시점을 가로축에 놓으면 글자 자리가 어긋난다 */

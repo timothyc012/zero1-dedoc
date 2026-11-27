@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { GermanOcrEngine } from "../src/ocr/engine-v6.js"
+import { GermanOcrEngine, markOnlyBoxes } from "../src/ocr/engine-v6.js"
 import { DEFAULT_OCR_TUNING, type OcrItem } from "../src/ocr/engine.js"
 
 // (Zero1 포크) 독일어 v6 엔진의 ocrLineCandidates·ocrChars — engine.ts 와 같은 계약:
@@ -77,10 +77,10 @@ test("v6 — ocrChars: 많이 기운 상자에는 글자 상자를 달지 않는
   assert.equal(it.candidates![0].text, "AB")
 })
 
-// 서식 체크 칸 — 가짜 rec 가 칸(X 표시)을 "√", 뒤 글을 "AB" 로 읽는다. engine.ts 와 같은 glyph-restore 판정으로 "☑AB" 가 된다
-function checkboxEngine(box: { x: number; y: number; w: number; h: number }) {
-  const dict = ["√", "A", "B"], C = dict.length + 2, T = 6
-  const seq = [1, 0, 2, 3, 0, 0] // √ · blank · A · B · blank · blank
+// 서식 체크 칸 (formCheckboxes) — v6 검출기는 칸을 상자 안에 넣어 공백으로 읽거나 상자 밖 왼쪽에 둔다.
+// 가짜 rec 는 seq 의 클래스를 시점마다 낸다(0 blank, 1 A, 2 B, 3 공백). 칸 30px 은 쪽 x 24..54(표시 X), 글자 잉크는 그 오른쪽
+function seqEngine(box: { x: number; y: number; w: number; h: number }, seq: number[]) {
+  const dict = ["A", "B"], C = dict.length + 2, T = seq.length
   class Tensor { constructor(public type: string, public data: Float32Array, public dims: number[]) {} }
   return Object.assign(Object.create(GermanOcrEngine.prototype), {
     sameWidthRecBatch: 1, dict, ort: { Tensor },
@@ -99,28 +99,57 @@ function checkboxEngine(box: { x: number; y: number; w: number; h: number }) {
   })
 }
 
-function formPage(box: { x: number; y: number }) {
+/** 칸(왼쪽 위 쪽 좌표 x0, y 35)과 글자 잉크 둘 */
+function formPage(x0 = 24) {
   const rgba = page()
-  const ink = (x: number, y: number) => { const o = ((box.y + y) * W + box.x + x) * 4; rgba[o] = rgba[o + 1] = rgba[o + 2] = 0 }
-  // 칸 30px (x 4..34, y 5..35), 변 3px, 안에 X
-  for (let y = 5; y <= 35; y++) for (let x = 4; x <= 34; x++) {
-    const edge = x <= 6 || x >= 32 || y <= 7 || y >= 33
-    const cross = Math.abs((x - 4) - (y - 5)) <= 1 || Math.abs((x - 4) + (y - 5) - 30) <= 1
-    if (edge || (cross && x > 9 && x < 29 && y > 10 && y < 30)) ink(x, y)
+  const ink = (x: number, y: number) => { const o = (y * W + x) * 4; rgba[o] = rgba[o + 1] = rgba[o + 2] = 0 }
+  for (let y = 0; y <= 30; y++) for (let x = 0; x <= 30; x++) {
+    const edge = x <= 2 || x >= 28 || y <= 2 || y >= 28
+    const cross = (Math.abs(x - y) <= 1 || Math.abs(x + y - 30) <= 1) && x > 5 && x < 25
+    if (edge || cross) ink(x0 + x, 35 + y)
   }
-  // 글자 자리 잉크 (A·B)
-  for (const x0 of [95, 140]) for (let y = 10; y <= 32; y++) for (let x = x0; x <= x0 + 22; x += 3) ink(x, y)
+  for (const gx of [115, 160]) for (let y = 40; y <= 62; y++) for (let x = gx; x <= gx + 22; x += 3) ink(x, y)
   return rgba
 }
 
-test("v6 — 서식 체크 칸: 표시가 있는 칸을 ☑ 로", async () => {
+const formTuning = { ...DEFAULT_OCR_TUNING, orientPage: false }
+
+test("v6 — 서식 체크 칸: 상자 안 칸을 공백으로 읽은 자리에 ☑", async () => {
   const box = { x: 20, y: 30, w: 240, h: 40 }
-  const [it] = await checkboxEngine(box).recognizePage(formPage(box), W, H, { droppedLowConf: 0 }, { ...DEFAULT_OCR_TUNING, orientPage: false })
-  assert.equal(it.text, "☑AB")
+  const [it] = await seqEngine(box, [3, 0, 1, 0, 2, 0]).recognizePage(formPage(), W, H, { droppedLowConf: 0 }, formTuning)
+  assert.equal(it.text, "\u2611 AB")
+})
+
+test("v6 — 서식 체크 칸: 상자 밖 왼쪽 칸은 줄 앞에", async () => {
+  const box = { x: 60, y: 30, w: 200, h: 40 }
+  const [it] = await seqEngine(box, [1, 0, 2, 0, 0, 0]).recognizePage(formPage(), W, H, { droppedLowConf: 0 }, formTuning)
+  assert.equal(it.text, "\u2611 AB")
+})
+
+test("v6 — 서식 체크 칸: 낱말 속(공백 없이 붙은 두 글자 사이) 칸 꼴은 그대로", async () => {
+  const box = { x: 20, y: 30, w: 240, h: 40 }
+  const [it] = await seqEngine(box, [1, 0, 0, 2, 0, 0]).recognizePage(formPage(80), W, H, { droppedLowConf: 0 }, formTuning)
+  assert.equal(it.text, "AB")
 })
 
 test("v6 — 서식 체크 칸: postprocess 를 끄면 읽은 글 그대로", async () => {
   const box = { x: 20, y: 30, w: 240, h: 40 }
-  const [it] = await checkboxEngine(box).recognizePage(formPage(box), W, H, { droppedLowConf: 0 }, { ...DEFAULT_OCR_TUNING, orientPage: false, postprocess: false })
-  assert.equal(it.text, "√AB")
+  const [it] = await seqEngine(box, [3, 0, 1, 0, 2, 0]).recognizePage(formPage(), W, H, { droppedLowConf: 0 }, { ...formTuning, postprocess: false })
+  assert.equal(it.text, " AB")
+})
+
+test("v6 — 서식 체크 칸: 표시만 따로 잡은 상자(✓)는 빼고 옆 글 앞에 ☑", () => {
+  const mark = { text: "✓", x: 26, y: 37, w: 26, h: 26, confidence: 0.9 }
+  const word = { text: "AB", x: 70, y: 32, w: 120, h: 36, confidence: 0.99 }
+  const items = [mark, word]
+  markOnlyBoxes(formPage(), W, H, items, new Map([[mark, mark], [word, word]]))
+  assert.deepEqual(items.map(i => i.text), ["☑ AB"])
+})
+
+test("v6 — 서식 체크 칸: 칸 꼴이 없는 x 상자는 글자 그대로", () => {
+  const x = { text: "x", x: 300, y: 37, w: 20, h: 26, confidence: 0.9 }
+  const word = { text: "AB", x: 330, y: 32, w: 60, h: 36, confidence: 0.99 }
+  const items = [x, word]
+  markOnlyBoxes(formPage(), W, H, items, new Map([[x, x], [word, word]]))
+  assert.deepEqual(items.map(i => i.text), ["x", "AB"])
 })

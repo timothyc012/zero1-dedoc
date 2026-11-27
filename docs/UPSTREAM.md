@@ -128,3 +128,8 @@ Measured on the merge (Node 26.12.0, macOS arm64):
 - The German v6 engine does not produce `ocrChars` or `ocrLineCandidates` (0 of 99 lines on a German page; 309 and 311 of 341 on a Korean page). Checkbox reading and the touching-line split are likewise in the Korean/English engine only.
 
 Not run: the public ODL 200-document benchmark and `bench:german-smoke` (inputs are not on this machine), the corpus gates (`bench/corpus` absent), the DP-Bench baseline, scan2pdf's `ocr_lines.mjs`, DOCX/XLSX convert and MCP `initialize` on the new build, and the Python/Java SDK contract tests.
+
+### Gates run after the v4.25.24 merge (2026-11-27)
+
+- Public ODL 200-document benchmark (opendataloader-bench `main`, evaluator with `apted`, `beautifulsoup4`, `lxml`, `rapidfuzz` only): v4.25.5 build (`105e1f53`) overall 0.96500 → `bcbda399` 0.96504 (NID 0.96443 → 0.96444, TEDS 0.98053 → 0.98069, MHS 0.95315 → 0.95321). Two documents improve (`01030000000119` TEDS 0.993 → 1.0, `01030000000163` MHS 0.9145 → 0.9201), none get worse, 198 are unchanged.
+- `bench:german-smoke`: the Ministry of Justice form PDF still matches its pinned hash. The Ministry of Finance republished the August 2026 tax PDF on 2026-10-15, so its hash (`e50a520a…`) no longer matches the pinned `1bbaae93…` and its gold rows (page 1 now 46 rows, not 47) fail on the v4.25.5 build as well. On both current files, v4.25.5 and `bcbda399` give identical Markdown and identical cells in all 33 tables. The pinned-hash gate itself stays unverified until the original file is restored.
