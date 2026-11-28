@@ -38,9 +38,12 @@ export function ocrLinesInPdfSpace(pages: readonly OcrPageLines[] | undefined, o
         : p.pageRotation === 270 ? [y, originalH - x] : [x, y]
       // 원근을 편 쪽(deskewAngle 0, 방향 보정 없음) — 행마다 세로로 민 것을 되돌린다: x₀ = x, y₀ = y + (x − cx)·tanθ(y)
       const rowAngle = p.dewarp ? fieldAngle(p.dewarp, uy) : 0
-      const dx = ux - cx, dy = uy - cy
+      // Upstream may rotate first and then dewarp rows. Undo the row warp before undoing deskew.
+      const dewarpedX = ux
+      const dewarpedY = p.dewarp ? uy + (ux - p.dewarp.cx) * Math.tan((rowAngle * Math.PI) / 180) : uy
+      const dx = dewarpedX - cx, dy = dewarpedY - cy
       const ox = c * dx - s * dy + cx
-      const oy = p.dewarp ? uy + (ux - p.dewarp.cx) * Math.tan((rowAngle * Math.PI) / 180) : s * dx + c * dy + cy
+      const oy = s * dx + c * dy + cy
       const width = l.box.w / p.scale, height = l.box.h / p.scale
       const xd = ox / p.scale, yd = drawnH - oy / p.scale
       const [u, v] = r === 90 ? [W - yd, xd] : r === 180 ? [W - xd, H - yd] : r === 270 ? [yd, H - xd] : [xd, yd]

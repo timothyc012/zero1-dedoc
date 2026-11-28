@@ -19,6 +19,7 @@ import { parsePageRange } from "../page-range.js"
 import { detectHwp5SectionPages, type Hwp5SectionPageDetect } from "./page-boundary.js"
 import { indexHwp5Tables } from "./table-ids.js"
 import { parseSection, createHwp5DocState } from "./body.js"
+import { oleObjectBlocks } from "./ole-chart.js"
 
 export { parseSection, createHwp5DocState, hasRealStrike, hasRealUnderline, type Hwp5DocState } from "./body.js"
 
@@ -218,6 +219,17 @@ export function parseHwp5Document(buffer: Buffer, options?: ParseOptions): Inter
   const doc = createHwp5DocState()
   doc.keepTrailingEmptyCols = options?.keepTrailingEmptyCols
   doc.includeFieldPlaceholders = options?.includeFieldPlaceholders
+  // OLE 개체(차트·엑셀): BinData 는 개체를 처음 만날 때 한 번만 읽는다
+  let bins: Map<number, { data: Buffer; name: string }> | undefined
+  const charts = new Map<number, IRBlock[]>()
+  // charts 옵션을 켰을 때만(차트·엑셀 개체). 원본 표 구조 모드(layoutTables "keep", 패치·양식)는 내지 않는다 — 표 서수가 원본 표와 어긋난다
+  if (options?.charts && options.layoutTables !== "keep") doc.oleBlocks = storageId => {
+    if (!charts.has(storageId)) {
+      bins ??= readHwp5BinData(c)
+      charts.set(storageId, oleObjectBlocks(bins.get(storageId)?.data))
+    }
+    return charts.get(storageId)!
+  }
   let parsedSections = 0
   let pageBase = 0
   for (let si = 0; si < sections.length; si++) {

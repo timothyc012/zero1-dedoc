@@ -28,12 +28,15 @@ import {
 } from "../hwp5/record.js"
 import type { IRBlock, IRTable, PatchOptions, PatchResult, PatchSkip, DiffResult } from "../types.js"
 import {
-  buildOrigUnits, alignUnits, diffUnitLists, textUnitStyled, patchHwpx, fallbackPlain, tableUnitCells, type OrigUnit,
+  buildOrigUnits, diffUnitLists, textUnitStyled, patchHwpx, fallbackPlain, tableUnitCells, type OrigUnit,
 } from "./patcher.js"
+import { previewTextFromBlocks, PREVIEW_IMAGE_NOTE } from "./preview-text.js"
+import { stageCellLines, fixTopLevelLastMark } from "./hwp5-cell-lines.js"
+import { anchorAfter, anchorAfterHost, plainNewText, deleteBodyPara, addBodyPara, type BodyAnchor } from "./hwp5-body-paras.js"
 import { findRuns, planRunEdits, prepareFallback } from "./text-fallback.js"
 import { detectFormat } from "../detect.js"
 import {
-  splitMarkdownUnits, normForMatch, sanitizeText, parseGfmTable, unescapeGfmCell, unescapeGfm, escapeGfm, summarize, isInlineColumnTable, replicateColumnTable,
+  splitMarkdownUnits, alignUnitsEx, alignImageNames, normForMatch, sanitizeText, parseGfmTable, unescapeGfmCell, unescapeGfm, escapeGfm, summarize, isInlineColumnTable, replicateColumnTable,
   replicateTableToHtml, replicateHtmlTable, parseHtmlTable, htmlCellInnerToLines, extractTopLevelTables,
   stripHeadMarker, stripShownHeadMarker, noScriptTags, editedFromVisual, editedFromWideCols, LAYOUT_MODE_MISMATCH,
   removeNoteMarks, noteMarksOf, splitCellNote, planNoteEdits, noteParaEdit, NOTE_TEXT_UNSUPPORTED, type MdUnit,
@@ -117,6 +120,8 @@ function serializeRecords(recs: RawRecord[], repl?: Map<number, Buffer | null>, 
     const data = repl?.get(i)
     if (data !== null) push(recs[i].tagId, recs[i].level, data ?? recs[i].data)
   }
+  // 섹션 맨 끝에 붙인 레코드(마지막 칸 끝 문단 뒤에 더한 문단 등)
+  for (const ins of inserts?.get(recs.length) ?? []) push(ins.tagId, ins.level, ins.data)
   return Buffer.concat(parts)
 }
 
@@ -149,14 +154,18 @@ export interface ScanPara5 {
   notes?: ScanPara5[][]
 }
 
-interface ScanCell5 {
+export interface ScanCell5 {
+  /** 칸 머리(LIST_HEADER) 레코드 — 첫 2바이트가 칸 문단 수 */
+  listHeaderIdx: number
   paras: ScanPara5[]
   /** 칸 문단에 앵커된 중첩 표 (레코드 순서 — IR 칸 blocks 의 표 순서와 같다) */
   tables: ScanTable5[]
 }
 
-interface ScanTable5 {
+export interface ScanTable5 {
   sectionIndex: number
+  /** 표 컨트롤을 담은 문단(PARA_HEADER) 레코드 — 표 뒤에 문단을 끼울 자리 */
+  hostIdx: number
   rows: number
   cols: number
   /** "row,col" → 셀 (앵커 좌표 기준) */
@@ -303,11 +312,11 @@ function scanSection(stream: Buffer, sectionIndex: number, compressed: boolean):
         k++
       }
       if (lh.data.length >= 16) {
-        cells.set(`${lh.data.readUInt16LE(10)},${lh.data.readUInt16LE(8)}`, { paras: cellParas, tables: cellTables })
+        cells.set(`${lh.data.readUInt16LE(10)},${lh.data.readUInt16LE(8)}`, { listHeaderIdx: j, paras: cellParas, tables: cellTables })
       }
       j = k
     }
-    return { sectionIndex, rows, cols, cells }
+    return { sectionIndex, hostIdx: parent[i], rows, cols, cells }
   }
 
   // 최상위 표 수집 (다른 tbl 내부에 중첩된 표 제외 — IR 최상위 표 서수와 정렬). 중첩 표는 칸의 tables 로
@@ -384,6 +393,8 @@ export async function patchHwp(
   let keepTrailingEmptyCols = false
   try {
     const trimmed = parseHwp5Document(originalBuf, { layoutTables: "keep" })
+    // parse() 가 바꾼 그림 확장자(BMP → PNG 등)는 원본 이름으로 — 그림 블록이 "바뀜"으로 건너뛰지 않게
+    editedMarkdown = alignImageNames(editedMarkdown, trimmed.markdown)
     const wide = parseHwp5Document(originalBuf, { layoutTables: "keep", keepTrailingEmptyCols: true })
     keepTrailingEmptyCols = editedFromWideCols(trimmed.markdown, wide.markdown, editedMarkdown)
     const kept = keepTrailingEmptyCols ? wide : trimmed
@@ -423,7 +434,8 @@ export async function patchHwp(
   // 4) 유닛 구성 + 정렬 (HWPX 패처와 동일한 마크다운 도메인 diff)
   const origUnits = buildOrigUnits(origBlocks)
   const editedUnits = splitMarkdownUnits(editedMarkdown)
-  const pairs = alignUnits(origUnits.map(u => u.raw), editedUnits.map(u => u.raw))
+  // 거친 정렬(대형 문서에서 편집이 너무 많음)의 추가·삭제는 실제 편집이 아닐 수 있다 — 본문 문단 더하기·빼기를 하지 않는다
+  const { pairs, coarse } = alignUnitsEx(origUnits.map(u => u.raw), editedUnits.map(u => u.raw))
 
   const paraMap = resolveParaMappings(origBlocks, scans)
   const tableMap = resolveTableMappings(origBlocks, scans.flatMap(s => s.tables))
@@ -431,18 +443,53 @@ export async function patchHwp(
   // 5) 변경 적용 (스테이징)
   const ctx: PatchCtx5 = { origBlocks, paraMap, scans, tableMap, skipped, keepLineseg: options?.keepLineseg === true, charBook }
   const unitKeys = origUnits.map(u => (u.kind === "text" ? fallbackPlain(u.raw, origBlocks[u.blockIdx]).replace(/\s+/g, "") : ""))
+  // 본문 문단 더하기·빼기 — 바로 앞 원문 블록(문단·표 담은 문단) 뒤가 새 문단 자리다
+  let anchor: BodyAnchor | null = null, anchorBlock = -1
+  const bodyEdited = new Set<SectionScan5>()
+  const plainBlock = (i: number): ScanPara5 | undefined => {
+    const b = origBlocks[i], p = paraMap.get(i)?.para
+    return b?.type === "paragraph" && b.text && !b.style?.bold && p && p.kind === "body" && scans[p.sectionIndex].records[p.headerIdx].level === 0 ? p : undefined
+  }
+  const plainTemplateNear = (i: number): ScanPara5 | undefined => {
+    if (i < 0 || plainBlock(i)) return undefined  // 앞 블록이 평문 문단이면 그 모양 그대로
+    for (let d = 1; d <= 30; d++) {
+      const p = plainBlock(i + d) ?? plainBlock(i - d)
+      if (p) return p
+    }
+    return undefined
+  }
+  const anchorOf = (u: OrigUnit): BodyAnchor | null => {
+    if (u.fragment) return null
+    if (u.kind === "text") {
+      const p = paraMap.get(u.blockIdx)?.para
+      return p ? anchorAfter(scans[p.sectionIndex], p) : null
+    }
+    const t = tableMap.get(u.blockIdx)
+    return t ? anchorAfterHost(scans[t.sectionIndex], t.hostIdx, scans[t.sectionIndex].paras) : null
+  }
   for (const [oi, ei] of pairs) {
     if (oi !== null && ei !== null) {
       const orig = origUnits[oi]
       const edited = editedUnits[ei]
+      anchor = anchorOf(orig); anchorBlock = orig.blockIdx
       if (orig.raw === edited.raw) continue
       applied += modifyUnit5(oi, orig, edited, ctx, unitKeys)
     } else if (oi !== null) {
-      skipped.push({ reason: "블록 삭제는 미지원 (v1) — 원본 유지", before: summarize(origUnits[oi].raw) })
+      const u = origUnits[oi], p = u.kind === "text" && !u.fragment ? paraMap.get(u.blockIdx)?.para : undefined
+      anchor = anchorOf(u); anchorBlock = u.blockIdx
+      if (p && !coarse && deleteBodyPara(scans[p.sectionIndex], p)) { applied++; bodyEdited.add(scans[p.sectionIndex]); continue }
+      skipped.push({ reason: "블록 삭제는 미지원 (v1), 원본 유지", before: summarize(u.raw) })
     } else if (ei !== null) {
-      skipped.push({ reason: "블록 추가는 미지원 (v1)", after: summarize(editedUnits[ei].raw) })
+      const text = editedUnits[ei].kind === "text" ? plainNewText(editedUnits[ei].raw) : null
+      if (text && anchor && anchor.scan.safe && !coarse) {
+        // 새 평문 문단이 앞 제목·굵은 문단 모양을 물려받으면 제목·굵은 글로 읽힌다 — 가까운 평문 문단 모양으로
+        addBodyPara({ ...anchor, tpl: plainTemplateNear(anchorBlock) ?? anchor.tpl }, text)
+        applied++; bodyEdited.add(anchor.scan); continue
+      }
+      skipped.push({ reason: text ? "블록 추가: 앞 원문 블록을 못 찾아 미지원" : "블록 추가는 서식 없는 한 줄 글 문단만 지원 (제목·목록·표·강조는 미지원)", after: summarize(editedUnits[ei].raw) })
     }
   }
+  for (const scan of bodyEdited) fixTopLevelLastMark(scan)
 
   // 6) 섹션 재직렬화 + 재압축 + 섹터 레벨 in-place 교체 — 컨테이너 전체 재조립 없음
   //    (수정된 섹션의 데이터 섹터/FAT 체인/디렉토리 start·size 외에는 원본 바이트 유지)
@@ -480,6 +527,12 @@ export async function patchHwp(
         out = replaceOleStream(out, "/FileHeader", header)
         warnings.push("변경 내용 추적 문서라 한글이 고친 본문을 그리도록 추적 표시를 껐습니다. 한글에서는 지금 내용만 보이고 누가 무엇을 바꿨는지의 기록은 보이지 않습니다(원본 파일에는 남아 있음).")
       }
+      // 미리보기 글(PrvText, UTF-16LE) — 고친 본문으로 다시 쓴다. 고치기 전 글(지운 개인정보 포함)이 남지 않게 (#248)
+      if (CFB.find(cfb, "/PrvText")?.content) {
+        const text = previewTextFromBlocks(parseHwp5Document(out).blocks)
+        out = replaceOleStream(out, "/PrvText", Buffer.from(text, "utf16le"))
+      }
+      if (CFB.find(cfb, "/PrvImage")?.content) warnings.push(PREVIEW_IMAGE_NOTE)
       data = new Uint8Array(out)
     } catch (err) {
       return { success: false, applied: 0, skipped, error: `HWP 섹터 수술 실패: ${msg(err)}` }
@@ -745,6 +798,10 @@ function modifyUnit5(oi: number, orig: OrigUnit, edited: MdUnit, ctx: PatchCtx5,
         const ec = e.flat()[f]
         if (oc === ec || keys[f] === ec.replace(/\s+/g, "")) return
         const occ = keys.slice(0, f).filter(x => x === keys[f]).length
+        // 칸 줄 수가 바뀐 편집은 문단 추가·삭제다 — 글 찾기로 남은 문단에 나눠 넣으면 새 줄이 앞 줄 끝에 공백으로 붙고
+        // 손대지 않은 줄이 다른 문단으로 밀린다. 좌표 경로의 건너뜀(문단 수 변경)을 그대로 남겨 대체본(.rewrite.hwpx)이 맡게 한다 (#249)
+        const lines = (x: string) => x.replace(/^\u0000/, "").split("\n").length  // tableUnitCells 가 <br> 을 "\n" 으로 편다
+        if (lines(oc) !== lines(ec)) { failed.push({ before: oc.replace("\u0000", ""), after: ec.replace("\u0000", "") }); return }
         if (!oc.startsWith("\u0000") && keys[f] && edit(oc, ec, occ, keys.filter(x => x === keys[f]).length, scope)) applied++
         else failed.push({ before: oc.replace("\u0000", ""), after: ec.replace("\u0000", "") })
       })
@@ -918,6 +975,14 @@ function patchGfmCells(
         applied += Math.max(noteDone, stageParaPatch(ctx.scans[para.sectionIndex], para, after, cellSkip, ctx.keepLineseg, before, // 바뀐 자리만 — 굵은 조각 등 run 유지
           noted ? undefined : cellLineStyles(origRows[r][c], editedRows[r][c], ctx.charBook)(0, after)))
         continue
+      }
+      // 줄(문단) 더하기·빼기, 강제 줄바꿈 든 칸 문단 (#249) — 칸 문단을 줄로 편 것이 옛 줄과 맞을 때 (stageCellLines 가 확인)
+      if (afterParts.length !== cell.paras.length || beforeParts.length !== cell.paras.length) {
+        const b = beforeParts.map(gfmCellToPlain), a = afterParts.map(gfmCellToPlain)
+        if (b.every(l => l !== null) && a.every(l => l !== null && !l.includes("\n") && sanitizeText(l) === l)) {
+          const n = stageCellLines(ctx.scans[cell.paras[0].sectionIndex], cell, b as string[], a as string[], cellSkip, ctx.keepLineseg)
+          if (n !== null) { applied += n; continue }
+        }
       }
       if (beforeParts.length !== cell.paras.length || afterParts.length !== cell.paras.length) {
         cellSkip("셀 문단 수 변경 — 미지원 (문단 추가/삭제)"); continue
@@ -1112,6 +1177,12 @@ function applyCellEdit5(
   }
 
   const nonEmpty = cell.paras.filter(p => normForMatch(p.rawText) !== "")
+  // 줄(문단) 더하기·빼기, 강제 줄바꿈 든 칸 문단 (#249) — 칸 문단이 모두 글 있는 줄이고 강조 표지가 없을 때. 그 밖은 아래 종전 처리
+  if (nonEmpty.length === cell.paras.length && newLines.length > 0 && (newLines.length !== nonEmpty.length || (origLineCount !== undefined && origLineCount !== nonEmpty.length))
+    && newLines.every(l => !l.includes("\n") && sanitizeText(l) === l) && !/\*\*|<\/?(?:u|sup|sub)>/.test(before + after)) {
+    const n = stageCellLines(ctx.scans[cell.paras[0].sectionIndex], cell, cell.paras.flatMap(p => p.rawText.split("\n")), newLines, skip, ctx.keepLineseg)
+    if (n !== null) return n
+  }
   if (origLineCount !== undefined && nonEmpty.length > 0 && origLineCount !== nonEmpty.length) {
     return skip("셀 줄 경계 매핑 모호 (문단 내 줄바꿈) — 미지원")
   }

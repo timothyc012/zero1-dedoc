@@ -93,7 +93,8 @@ function noTextParagraph(level = 0): Buffer {
 }
 
 /** 2x2 표 (앵커 문단 + tbl 컨트롤 + 셀 4개). 셀 값 null = PARA_TEXT 생략형 빈 문단 */
-function table2x2(cells: (string | null)[][]): Buffer {
+/** 칸 값: 글 = 문단 하나, 배열 = 칸 안 문단 여럿, null = 빈 문단 */
+function table2x2(cells: (string | string[] | null)[][]): Buffer {
   const anchorHeader = Buffer.alloc(24)
   const ctrlChar = Buffer.alloc(16)
   ctrlChar.writeUInt16LE(0x0b, 0)
@@ -120,14 +121,15 @@ function table2x2(cells: (string | null)[][]): Buffer {
   for (let r = 0; r < 2; r++) {
     for (let c = 0; c < 2; c++) {
       const lh = Buffer.alloc(34)
-      lh.writeUInt16LE(1, 0)  // paraCount
+      const v = cells[r][c]
+      lh.writeUInt16LE(Array.isArray(v) ? v.length : 1, 0)  // paraCount
       lh.writeUInt16LE(c, 8)  // colAddr
       lh.writeUInt16LE(r, 10) // rowAddr
       lh.writeUInt16LE(1, 12)
       lh.writeUInt16LE(1, 14)
       parts.push(rec(0x48, 2, lh))
-      const v = cells[r][c]
-      parts.push(v === null ? noTextParagraph(2) : paragraph(v, 2))
+      if (Array.isArray(v)) parts.push(...v.map(t => paragraph(t, 2)))
+      else parts.push(v === null ? noTextParagraph(2) : paragraph(v, 2))
     }
   }
   return Buffer.concat(parts)
@@ -842,7 +844,7 @@ describe("patchHwp — 셀 다중줄 (강제 줄바꿈 0x0a)", () => {
     assert.equal(ls.data.readInt32LE(40) - ls.data.readInt32LE(4), 1320, "seg1이 pitch(lineH+lineSpc=1320)만큼 아래")
   })
 
-  it("HTML 병합셀에 줄 추가 — 넘치는 줄을 마지막 문단에 강제 줄바꿈으로 병합", async () => {
+  it("HTML 병합셀에 줄 추가 — 새 줄은 새 문단으로 (#249, 종전엔 마지막 문단에 강제 줄바꿈으로 합침)", async () => {
     const hwp = buildHwp([tableMerged("머리글", "왼쪽", "오른쪽")])
     const md = parseHwp5Document(Buffer.from(hwp)).markdown
     assert.ok(md.includes("<td>오른쪽</td>"), `HTML 렌더 확인: ${md}`)
@@ -1106,15 +1108,81 @@ describe("patchHwp — 안전 게이트", () => {
     assert.equal(noop.warnings, undefined)
   })
 
-  it("블록 추가/삭제는 skip으로 보고", async () => {
-    const hwp = buildHwp([paragraph("하나"), paragraph("둘셋넷")])
-    const md = parseHwp5Document(Buffer.from(hwp)).markdown
-    const r = await patchHwp(hwp, md + "\n\n새로 추가된 문단")
-    assert.equal(r.success, true)
-    assert.ok(r.skipped.some(s => s.reason.includes("추가")))
+  it("강제 줄바꿈 든 칸 문단 — 문단 안 두 줄 사이는 그 문단 줄로, 문단 사이는 새 문단, 줄이 다 빠진 문단은 지운다 (#249)", async () => {
+    const hwp = buildHwp([table2x2([["항목", "경과"], ["기록", ["첫 줄\n둘째 줄", "셋째 줄"]]])])
+    const md = parseHwp5Document(Buffer.from(hwp), { layoutTables: "keep" }).markdown
+    assert.match(md, /첫 줄<br>둘째 줄<br>셋째 줄/)
+    const heads = (data: Uint8Array) => {
+      const recs = readRecords(Buffer.from(CFB.find(CFB.parse(Buffer.from(data)), "/BodyText/Section0").content))
+      const li = recs.map(x => x.tagId).lastIndexOf(0x48)
+      return { count: recs[li].data.readUInt16LE(0), paras: recs.slice(li + 1).filter(x => x.tagId === 0x42 && x.level === recs[li].level).length }
+    }
+    for (const [cell, paras, label] of [
+      ["첫 줄<br>사이 줄<br>둘째 줄<br>셋째 줄", 2, "문단 안 두 줄 사이"],
+      ["첫 줄<br>둘째 줄<br>새 문단<br>셋째 줄", 3, "문단 사이"],
+      ["첫 줄<br>둘째 줄", 1, "문단째 지우기"],
+      ["첫 줄 고침<br>둘째 줄<br>셋째 줄", 2, "같은 줄 수 고치기"],
+    ] as const) {
+      const r = await patchHwp(hwp, md.replace("첫 줄<br>둘째 줄<br>셋째 줄", cell))
+      assert.equal(r.applied, 1, label)
+      assert.deepEqual(r.skipped, [], label)
+      assert.match(parseHwp5Document(Buffer.from(r.data!), { layoutTables: "keep" }).markdown, new RegExp(`\\| ${cell} \\|`), label)
+      const h = heads(r.data!)
+      assert.equal(h.paras, paras, `${label}: 칸 문단 수`)
+      assert.equal(h.count, paras, `${label}: 칸 머리 문단 수`)
+    }
   })
 
-  it("비수정 스트림(PrvText 등)은 바이트 보존", async () => {
+  it("본문 문단 더하기·빼기 — 평문 새 문단은 앞 문단 모양으로, 맨 문단은 지운다, 서식 든 새 블록은 건너뜀", async () => {
+    const hwp = buildHwp([paragraph("첫째 문단입니다"), paragraph("둘째 문단입니다"), paragraph("셋째 문단입니다")])
+    const md = parseHwp5Document(Buffer.from(hwp)).markdown
+    const topHeads = (data: Uint8Array) => readRecords(Buffer.from(CFB.find(CFB.parse(Buffer.from(data)), "/BodyText/Section0").content))
+      .filter(x => x.tagId === 0x42 && x.level === 0)
+    for (const [edited, label] of [
+      [md.replace("둘째 문단입니다", "둘째 문단입니다\n\n새로 넣은 문단입니다"), "가운데 더하기"],
+      [md + "\n\n끝에 넣은 문단입니다", "끝에 더하기"],
+      [md.replace("\n\n둘째 문단입니다", ""), "가운데 빼기"],
+      [md.replace("\n\n셋째 문단입니다", ""), "끝 빼기"],
+      [md.replace("둘째 문단입니다", "둘째 문단입니다\n\n[붙임 1] 사업 계획서"), "대괄호 든 평문 더하기"],
+    ] as const) {
+      const r = await patchHwp(hwp, edited)
+      assert.ok(r.applied >= 1, label)
+      assert.deepEqual(r.skipped, [], label)
+      assert.equal(parseHwp5Document(Buffer.from(r.data!)).markdown.trim(), edited.trim(), label)
+      const heads = topHeads(r.data!)
+      assert.deepEqual(heads.map(h => h.data.readUInt32LE(0) >>> 31), heads.map((_, k) => (k === heads.length - 1 ? 1 : 0)), `${label}: 마지막 문단 표시`)
+    }
+    const fmt = await patchHwp(hwp, md + "\n\n## 새 제목")
+    assert.ok(fmt.skipped.some(s => s.reason.includes("추가")), "서식 든 새 블록은 건너뜀")
+  })
+
+  it("칸 줄(문단) 더하기·빼기 — 새 줄은 제 문단으로, 칸 문단 수·마지막 문단 표시를 맞춘다 (#249)", async () => {
+    const hwp = buildHwp([table2x2([["항목", "경과"], ["기록", ["첫째 줄", "둘째 줄", "셋째 줄"]]])])
+    const md = parseHwp5Document(Buffer.from(hwp), { layoutTables: "keep" }).markdown
+    assert.match(md, /첫째 줄<br>둘째 줄<br>셋째 줄/)
+    const cases: Array<[string, string]> = [
+      ["첫째 줄<br>추가 줄<br>둘째 줄<br>셋째 줄", "가운데 더하기"],
+      ["첫째 줄<br>둘째 줄<br>셋째 줄<br>넷째 줄", "끝에 더하기"],
+      ["영째 줄<br>첫째 줄<br>둘째 줄<br>셋째 줄", "앞에 더하기"],
+      ["첫째 줄<br>셋째 줄", "가운데 빼기"],
+      ["첫째 줄<br>둘째 줄", "끝 빼기"],
+      ["첫째 줄 고침<br>새 줄<br>둘째 줄<br>셋째 줄", "고치며 더하기"],
+    ]
+    for (const [cell, label] of cases) {
+      const r = await patchHwp(hwp, md.replace("첫째 줄<br>둘째 줄<br>셋째 줄", cell))
+      assert.equal(r.applied, 1, label)
+      assert.deepEqual(r.skipped, [], label)
+      assert.match(parseHwp5Document(Buffer.from(r.data!), { layoutTables: "keep" }).markdown, new RegExp(`\\| ${cell} \\|`), label)
+      // 레코드: 칸 머리 문단 수 = 문단 수, 마지막 문단에만 끝 표시
+      const recs = readRecords(Buffer.from(CFB.find(CFB.parse(Buffer.from(r.data!)), "/BodyText/Section0").content))  // buildHwp 는 압축 안 함
+      const li = recs.map(x => x.tagId).lastIndexOf(0x48)
+      const heads = recs.slice(li + 1).filter(x => x.tagId === 0x42 && x.level === recs[li].level)
+      assert.equal(recs[li].data.readUInt16LE(0), heads.length, label)
+      assert.deepEqual(heads.map(h => h.data.readUInt32LE(0) >>> 31), heads.map((_, k) => (k === heads.length - 1 ? 1 : 0)), label)
+    }
+  })
+
+  it("비수정 스트림(FileHeader·DocInfo)은 바이트 보존, 미리보기 글(PrvText)은 고친 본문으로 (#248)", async () => {
     const hwp = buildHwp([paragraph("수정될 문단"), paragraph("고정 문단")])
     const md = parseHwp5Document(Buffer.from(hwp)).markdown
     const r = await patchHwp(hwp, md.replace("수정될 문단", "바뀐 문단"))
@@ -1122,11 +1190,14 @@ describe("patchHwp — 안전 게이트", () => {
     assert.equal(r.applied, 1)
     const c1 = CFB.parse(Buffer.from(hwp))
     const c2 = CFB.parse(Buffer.from(r.data!))
-    for (const p of ["/FileHeader", "/DocInfo", "/PrvText"]) {
+    for (const p of ["/FileHeader", "/DocInfo"]) {
       const a = Buffer.from(CFB.find(c1, p).content)
       const b = Buffer.from(CFB.find(c2, p).content)
       assert.deepEqual(b, a, `${p} 스트림이 변경됨`)
     }
+    const prv = Buffer.from(CFB.find(c2, "/PrvText").content).toString("utf16le")
+    assert.match(prv, /바뀐 문단/)
+    assert.doesNotMatch(prv, /수정될 문단|미리보기/)
     // 이물질 엔트리 미주입 — 원본에 없던 엔트리가 패치본에 생기면 안 됨
     // (합성 원본은 테스트 빌더의 CFB.write가 넣은 Sh33tJ5를 이미 포함 — 그 이상 금지)
     const names1 = new Set<string>(c1.FullPaths)

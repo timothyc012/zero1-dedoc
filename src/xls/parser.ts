@@ -13,6 +13,7 @@
 
 import type {
   IRBlock,
+  MemoNote,
   DocumentMetadata,
   InternalParseResult,
   ParseOptions,
@@ -20,6 +21,7 @@ import type {
   SourceCellProvenance,
 } from "../types.js"
 import { KordocError } from "../utils.js"
+import { parsePageRange } from "../page-range.js"
 import { blocksToMarkdown } from "../table/builder.js"
 import { parseLenientCfb } from "../hwp5/cfb-lenient.js"
 import {
@@ -42,6 +44,8 @@ import { extractSheetCells, type RawSheet, type CellValue } from "./cell.js"
 import { decodeUtf16Le } from "./encoding.js"
 import { dateKindOfFmt, dateSerialToIso, type DateKind } from "../xlsx/parser.js"
 import { sheetToBlocks } from "../xlsx/sheet-blocks.js"
+import { sheetNotes, sheetTextObjects } from "./notes.js"
+import { locateMemoBlocks } from "../memo-notes.js"
 
 // ─── 상수 ─────────────────────────────────────────
 
@@ -259,11 +263,16 @@ function rawSheetToBlocks(
 
 // ─── 메인 ─────────────────────────────────────────
 
-export async function parseXlsDocument(
-  buffer: ArrayBuffer,
+export async function parseXlsDocument(buffer: ArrayBuffer, options?: ParseOptions): Promise<InternalParseResult> {
+  return parseXlsDocumentSync(buffer, options)
+}
+
+/** 동기판 — HWP 문서 안 엑셀 개체(OLE)처럼 동기 파서 안에서 읽을 때 */
+export function parseXlsDocumentSync(
+  buffer: ArrayBuffer | Uint8Array,
   options?: ParseOptions,
-): Promise<InternalParseResult> {
-  const buf = Buffer.from(buffer)
+): InternalParseResult {
+  const buf = buffer instanceof Uint8Array ? Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength) : Buffer.from(buffer)
 
   // 1. OLE2 컨테이너 → Workbook 스트림
   let cfb
@@ -320,12 +329,12 @@ export async function parseXlsDocument(
   const totalSheets = Math.min(globals.sheets.length, MAX_SHEETS)
   let pageFilter: Set<number> | null = null
   if (options?.pages) {
-    const { parsePageRange } = await import("../page-range.js")
     pageFilter = parsePageRange(options.pages, totalSheets)
   }
 
   // 6. 각 시트 처리
   const allBlocks: IRBlock[] = []
+  const memos: MemoNote[] = []
   for (let i = 0; i < totalSheets; i++) {
     if (pageFilter && !pageFilter.has(i + 1)) continue
     const meta = globals.sheets[i]
@@ -359,6 +368,10 @@ export async function parseXlsDocument(
       })
       const blocks = rawSheetToBlocks(meta.name, sheet, i, warnings, options?.keepTrailingEmptyCols, options?.includeCellProvenance)
       allBlocks.push(...blocks)
+      // 글상자·도형·체크 상자 글 — 시트 표 뒤 문단으로(칸 밖에 띄운 글도 문서 내용이다)
+      for (const text of sheetTextObjects(records, bofIdx)) allBlocks.push({ type: "paragraph", text, pageNumber: i + 1 })
+      // 칸 메모 — 본문 표에는 섞지 않고 결과 memos 로(XLSX 칸 메모와 같다)
+      memos.push(...sheetNotes(records, bofIdx, sheet.cells))
     } catch (e) {
       warnings.push({
         page: i + 1,
@@ -378,5 +391,6 @@ export async function parseXlsDocument(
     blocks: allBlocks,
     metadata,
     warnings: warnings.length > 0 ? warnings : undefined,
+    ...(memos.length ? { memos: locateMemoBlocks(allBlocks, memos) } : {}),
   }
 }

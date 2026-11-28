@@ -12,13 +12,16 @@ import { symbolChar } from "./symbol-font.js"
 import { DOMParser, warnInto } from "../xml/dom.js"
 import type {
   CellContext, IRBlock, DocumentMetadata, InternalParseResult,
-  ParseOptions, ParseWarning, ExtractedImage, InlineStyle,
+  ParseOptions, ParseWarning, ExtractedImage, InlineStyle, MemoNote,
 } from "../types.js"
 import { KordocError, partExtension, precheckZipSize, unzipLimitBytes, stripDtd, sanitizeHref } from "../utils.js"
 import { blocksToMarkdown, buildTable, escapeLiteralDollar } from "../table/builder.js"
 import { ommlElementToLatex, isDisplayMath } from "./equation.js"
 import { detectImageMime } from "../hwp5/images.js"
 import { readZipEntry } from "../hwpx/parser-shared.js"
+import { parseChartXml, chartBlock, smartArtBlocks } from "../shared/chart-xml.js"
+import { docxComments } from "./comments.js"
+import { locateMemoBlocks } from "../memo-notes.js"
 import { parsePageRange } from "../page-range.js"
 
 /** ZIP 압축 해제 누적 최대 크기 (100MB) — ZIP bomb 방지 */
@@ -270,10 +273,11 @@ function parseRels(xml: string, warnings?: ParseWarning[], part?: string): Map<s
 
 // ─── 각주 파싱 ─────────────────────────────────────────
 
-function parseFootnotes(xml: string, warnings?: ParseWarning[]): Map<string, string> {
-  const doc = parseXml(xml, warnings, "word/footnotes.xml")
+/** 각주(footnotes.xml) 또는 미주(endnotes.xml, kind "endnote" — id 앞에 "e:" 를 붙여 같은 표에 둔다) */
+function parseFootnotes(xml: string, warnings?: ParseWarning[], kind: "footnote" | "endnote" = "footnote"): Map<string, string> {
+  const doc = parseXml(xml, warnings, `word/${kind}s.xml`)
   const notes = new Map<string, string>()
-  const fnElements = findElements(doc, "footnote")
+  const fnElements = findElements(doc, kind)
   for (const fn of fnElements) {
     const id = getAttr(fn, "id")
     if (!id || id === "0" || id === "-1") continue // 0=separator, -1=continuation
@@ -286,7 +290,7 @@ function parseFootnotes(xml: string, warnings?: ParseWarning[]): Map<string, str
         for (const t of tElements) texts.push(escapeLiteralTags(escapeLiteralDollar(t.textContent ?? "")))
       }
     }
-    notes.set(id, texts.join("").trim())
+    notes.set(kind === "endnote" ? `e:${id}` : id, texts.join("").trim())
   }
   return notes
 }
@@ -489,6 +493,12 @@ function collectInline(
       if (fnRefEls.length > 0) {
         const fnId = getAttr(fnRefEls[0], "id")
         if (fnId && footnotes.has(fnId)) footnoteText = footnotes.get(fnId)
+      }
+      // 미주 — 각주와 같은 자리(footnoteText)에. 종전엔 endnotes.xml 을 읽지 않아 미주 글이 빠졌다
+      const enRefEls = getChildElements(el, "endnoteReference")
+      if (enRefEls.length > 0) {
+        const enId = getAttr(enRefEls[0], "id")
+        if (enId && footnotes.has(`e:${enId}`)) footnoteText = footnotes.get(`e:${enId}`)
       }
 
       if (rr.text) {
@@ -899,6 +909,43 @@ function emitParagraphImages(
   }
 }
 
+/**
+ * 본문 관계 중 차트(word/charts/chartN.xml)·SmartArt 데이터(word/diagrams/dataN.xml) 파트를 읽어 관계 id → 블록.
+ * 종전에는 w:drawing 의 차트·SmartArt 글을 버렸다
+ */
+async function loadGraphicParts(zip: JSZip, rels: Map<string, string>): Promise<Map<string, IRBlock[]>> {
+  const out = new Map<string, IRBlock[]>()
+  for (const [id, target] of rels) {
+    const isChart = /(^|\/)charts\/chart\d*\.xml$/i.test(target), isDiagram = /(^|\/)diagrams\/data\d*\.xml$/i.test(target)
+    if (!isChart && !isDiagram) continue
+    const file = zip.file(target.startsWith("/") ? target.slice(1) : `word/${target.replace(/^\.\//, "")}`)
+    if (!file) continue
+    try {
+      const xml = await readZipEntry(file, "text")
+      if (isDiagram) { const b = smartArtBlocks(xml); if (b.length) out.set(id, b) }
+      else { const c = parseChartXml(xml); if (c) out.set(id, [chartBlock(c)]) }
+    } catch {
+      // 깨진 차트 파트는 건너뛴다 — 본문 파싱을 막지 않는다
+    }
+  }
+  return out
+}
+
+/** 문단 안 a:graphicData 의 차트(c:chart r:id)·SmartArt(dgm:relIds r:dm)를 문서 순서대로. mc:Fallback 사본은 건너뛴다 */
+function emitParagraphGraphics(p: Element, parts: Map<string, IRBlock[]>, out: IRBlock[], depth = 0): void {
+  if (depth > 40) return
+  for (const el of effectiveChildElements(p)) {
+    if (matchesLocal(el, "Fallback") || matchesLocal(el, "txbxContent")) continue
+    if (matchesLocal(el, "chart") || matchesLocal(el, "relIds")) {
+      const id = getAttr(el, matchesLocal(el, "chart") ? "id" : "dm")
+      const blocks = id ? parts.get(id) : undefined
+      if (blocks) out.push(...blocks.map(b => ({ ...b })))
+      continue
+    }
+    emitParagraphGraphics(el, parts, out, depth + 1)
+  }
+}
+
 // ─── 메인 파서 ─────────────────────────────────────────
 
 // ─── 머리글·바닥글 ──────────────────────────────────────
@@ -1014,6 +1061,7 @@ export async function parseDocxDocument(
 
   // 4. 각주 로드
   let footnotes = new Map<string, string>()
+  const enFile = zip.file("word/endnotes.xml")
   const fnFile = zip.file("word/footnotes.xml")
   if (fnFile) {
     try {
@@ -1023,6 +1071,13 @@ export async function parseDocxDocument(
         code: "PARTIAL_PARSE",
         message: `DOCX 각주(footnotes.xml) 파싱 실패 — 각주 생략: ${err instanceof Error ? err.message : String(err)}`,
       })
+    }
+  }
+  if (enFile) {
+    try {
+      for (const [k, v] of parseFootnotes(await readZipEntry(enFile, "text"), warnings, "endnote")) footnotes.set(k, v)
+    } catch (err) {
+      warnings.push({ code: "PARTIAL_PARSE", message: `DOCX 미주(endnotes.xml) 읽기 실패, 미주 생략: ${err instanceof Error ? err.message : String(err)}` })
     }
   }
 
@@ -1048,6 +1103,9 @@ export async function parseDocxDocument(
   const pageBreaks = topLevel.map(el => countRenderedPageBreaks(el))
   const breakCount = pageBreaks.reduce((n, b) => n + b.leading + b.trailing, 0)
   const rendered = breakCount > 0 && breakCount + 1 === await readSavedPageCount(zip)
+  // 차트·SmartArt 관계 id → 표·목록 블록 (본문 문단의 a:graphicData 가 가리킨다)
+  // charts 옵션을 켰을 때만. 원본 표 구조 모드(layoutTables "keep")는 내지 않는다 — 표 서수가 원본 표와 어긋난다
+  const graphicParts = options?.charts && options.layoutTables !== "keep" ? await loadGraphicParts(zip, rels) : new Map<string, IRBlock[]>()
   // 그림 관계 id → 쪽. 본문 워크에서 링크되지 않아 문서 끝에 붙는 그림(표 칸 안 등)에 쓴다
   const imagePages = new Map<string, number>()
   let page = 1
@@ -1071,15 +1129,19 @@ export async function parseDocxDocument(
       if (block) blocks.push(block)
       // 문단 내 이미지를 문서 순서대로 본문에 삽입 (저장만 되고 링크 누락되던 버그 수정)
       if (imageMap.size > 0) emitParagraphImages(el, imageMap, linkedImages, blocks, pageOf)
+      if (graphicParts.size > 0) emitParagraphGraphics(el, graphicParts, blocks)
       // 텍스트박스(도형 안 글) 문단 — 앵커 문단 뒤에 별도 블록으로
       for (const tp of collectTextboxParagraphs(el)) {
         const tb = parseParagraph(tp, styles, numbering, footnotes, rels)
         if (tb) blocks.push(tb)
         if (imageMap.size > 0) emitParagraphImages(tp, imageMap, linkedImages, blocks, pageOf)
+        if (graphicParts.size > 0) emitParagraphGraphics(tp, graphicParts, blocks)
       }
     } else if (localName === "tbl") {
       const block = parseTable(el, styles, numbering, footnotes, rels, options?.keepTrailingEmptyCols)
       if (block) blocks.push(block)
+      // 표 칸 안 차트·SmartArt — 칸 글은 평문이라 표 바로 뒤에 낸다(표 칸 안 그림이 문서 끝 참조로 가는 것과 같은 까닭)
+      if (graphicParts.size > 0) emitParagraphGraphics(el, graphicParts, blocks)
     }
     if (breaks) {
       for (let i = first; i < blocks.length; i++) blocks[i].pageNumber ??= page
@@ -1145,6 +1207,17 @@ export async function parseDocxDocument(
 
   const markdown = blocksToMarkdown(blocks, { tableFormat: options?.tableFormat })
 
+  // 메모(word/comments.xml) — 본문에 섞지 않고 결과 memos 로 (HWP·HWPX 메모와 같다)
+  let memos: MemoNote[] = []
+  const commentsFile = zip.file("word/comments.xml")
+  if (commentsFile) {
+    try {
+      memos = locateMemoBlocks(blocks, docxComments(parseXml(await readZipEntry(commentsFile, "text"), warnings, "word/comments.xml"), bodyEl))
+    } catch (err) {
+      warnings.push({ code: "PARTIAL_PARSE", message: `DOCX 메모(comments.xml) 읽기 실패: ${err instanceof Error ? err.message : String(err)}` })
+    }
+  }
+
   return {
     markdown,
     blocks,
@@ -1152,5 +1225,6 @@ export async function parseDocxDocument(
     outline: outline.length > 0 ? outline : undefined,
     warnings: warnings.length > 0 ? warnings : undefined,
     images: images.length > 0 ? images : undefined,
+    ...(memos.length ? { memos } : {}),
   }
 }

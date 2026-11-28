@@ -405,7 +405,9 @@ function handleShape(el: Element, sink: IRBlock[], ctx: WalkCtx): void {
     if (capText) sink.push({ type: "paragraph", text: capText, pageNumber: ctx.page })
   }
 
-  if (!imgRef && !drawTextChild && ctx.warnings && ctx.sectionNum) {
+  // 그림 참조가 빈 그림 틀(hc:img binaryItemIDRef="" — 서명 칸·사진 붙일 자리)은 건너뛴 그림이 없다. 경고하지 않는다
+  const emptyFrame = !imgRef && [...el.getElementsByTagName("*")].some(c => (c.localName ?? c.tagName.replace(/^[^:]+:/, "")) === "img" && c.getAttribute("binaryItemIDRef") === "")
+  if (!imgRef && !drawTextChild && !emptyFrame && ctx.warnings && ctx.sectionNum) {
     const localTag = (el.tagName || el.localName || "").replace(/^[^:]+:/, "")
     ctx.warnings.push({ page: ctx.page, message: `스킵된 요소: ${localTag}`, code: "SKIPPED_IMAGE" })
   }
@@ -662,6 +664,18 @@ function walkParagraphChildren(
           mergeBlocksIntoCell(tableCtx.cell, sink)
         } else {
           extractDrawTextBlocks(el, blocks, ctx)
+        }
+      } else if (localTag === "switch" || localTag === "ole") {
+        // 차트(hp:switch > hp:case > hp:chart)·OLE 개체(hp:ole — 엑셀 개체, 차트 갈래가 없는 차트) — 미리 읽어 둔 표를 그 자리에
+        // (셀 안이면 칸 블록으로). 종전에는 둘 다 건너뛰어 차트 값·엑셀 표가 통째로 빠졌다. switch 는 한컴처럼 갈래 하나만 본다
+        const branch = localTag === "ole" ? el : findChildByLocalName(el, "case") ?? findChildByLocalName(el, "default")
+        const objs = !branch ? [] : localTag === "ole" ? [el] : [...branch.getElementsByTagName("*")].filter(c => /^(chart|ole)$/.test(c.localName ?? c.tagName.replace(/^[^:]+:/, "")))
+        const sink = objs.flatMap(c => ((c.localName ?? c.tagName.replace(/^[^:]+:/, "")) === "chart"
+          ? ctx.shared.charts?.get(c.getAttribute("chartIDRef") ?? "") : ctx.shared.oles?.get(c.getAttribute("binaryItemIDRef") ?? "")) ?? [])
+          .map(b => ({ ...b, pageNumber: ctx.page }))
+        if (sink.length) {
+          if (tableCtx?.cell) mergeBlocksIntoCell(tableCtx.cell, sink)
+          else blocks.push(...sink)
         }
       } else if (localTag === "r" || localTag === "run" || localTag === "ctrl") {
         // <hp:run>, <hp:ctrl> 내부에 테이블/캡션이 포함될 수 있음 — 재귀

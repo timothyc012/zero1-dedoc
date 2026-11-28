@@ -9,13 +9,17 @@ import JSZip from "jszip"
 import { DOMParser, warnInto } from "../xml/dom.js"
 import type {
   IRBlock, IRTable, IRCell, DocumentMetadata, InternalParseResult,
-  ParseOptions, ParseWarning, ExtractedImage, SourceCellProvenance,
+  ParseOptions, ParseWarning, ExtractedImage, SourceCellProvenance, MemoNote,
 } from "../types.js"
 import { KordocError, precheckZipSize, unzipLimitBytes, stripDtd } from "../utils.js"
 import { blocksToMarkdown, escapeLiteralDollar } from "../table/builder.js"
 import { escapeLiteralTags } from "../script-tags.js"
 import { MAX_SHEET_COLS, sheetToBlocks, type SheetMerge } from "./sheet-blocks.js"
 import { readZipEntry } from "../hwpx/parser-shared.js"
+import { sheetChartBlocks, sheetShapeTexts } from "./sheet-charts.js"
+import { sheetComments } from "./sheet-comments.js"
+import { applySheetLinks } from "./sheet-links.js"
+import { locateMemoBlocks } from "../memo-notes.js"
 
 // ─── 상수 ────────────────────────────────────────────
 
@@ -466,6 +470,7 @@ export async function parseXlsxDocument(
 
   // 5. 각 시트 파싱
   const blocks: IRBlock[] = []
+  const memos: MemoNote[] = []
   const processedSheets = Math.min(sheets.length, MAX_SHEETS)
 
   for (let i = 0; i < processedSheets; i++) {
@@ -504,8 +509,15 @@ export async function parseXlsxDocument(
         page: i + 1, code: "PARTIAL_PARSE",
         message: `시트 "${sheet.name}": 계산 결과 캐시가 없는 수식 ${uncachedFormulas}개 — 수식 텍스트만 출력함`,
       })
+      await applySheetLinks(zip, sheetPath, sheetXml, rows)  // 칸 하이퍼링크 → "[글](주소)"
       const sheetBlocks = sheetToBlocks(sheet.name, rows, maxCol, merges, i, warnings, options?.keepTrailingEmptyCols, sourceCells)
       blocks.push(...sheetBlocks)
+      // charts 옵션을 켰을 때만. 원본 표 구조 모드(layoutTables "keep")는 내지 않는다 — 표 서수가 시트 표와 어긋난다
+      if (options?.charts && options.layoutTables !== "keep") blocks.push(...await sheetChartBlocks(zip, sheetPath, i + 1))
+      // 도형·글상자 글 — 시트 표 뒤 문단으로(칸 밖에 띄운 글도 문서 내용이다)
+      for (const text of await sheetShapeTexts(zip, sheetPath)) blocks.push({ type: "paragraph", text, pageNumber: i + 1 })
+      // 칸 메모 — 본문 표에는 섞지 않고 결과 memos 로(HWP·HWPX 메모와 같다)
+      memos.push(...await sheetComments(zip, sheetPath, rows))
     } catch (err) {
       warnings.push({
         page: i + 1,
@@ -540,5 +552,5 @@ export async function parseXlsxDocument(
 
   const markdown = blocksToMarkdown(blocks, { tableFormat: options?.tableFormat })
 
-  return { markdown, blocks, metadata, warnings: warnings.length > 0 ? warnings : undefined }
+  return { markdown, blocks, metadata, warnings: warnings.length > 0 ? warnings : undefined, ...(memos.length ? { memos: locateMemoBlocks(blocks, memos) } : {}) }
 }

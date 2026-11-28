@@ -325,7 +325,7 @@ export interface ParseOptions {
   keepTrailingEmptyCols?: boolean
   /** 테두리가 안 보이는 틀 표 처리 (v4.17.0). 기본 `"visual"`: 보이는 대로 — 선이 없는 틀은 글로 풀고 선이 보이는 부분만 표로,
    *  칸으로 조립한 분수는 `$\frac{…}{…}$` 수식으로. `"keep"`: 종전대로 원본 표 구조 그대로(왕복 패치·양식 채우기처럼
-   *  원본 표 서수가 필요한 경로). HWPX·HWP5·PDF */
+   *  원본 표 서수가 필요한 경로). HWPX·HWP5·PDF. `"keep"` 에서는 `charts` 를 켜도 차트를 표로 내지 않는다(원본 표가 아니라 서수가 밀린다) */
   layoutTables?: "visual" | "keep"
   /** 구조 파싱 뒤 표를 의미표/레이아웃/불확실로 분류해 `IRTable.classification` 에 붙인다 (#76).
    *  기본 false — 기본 parse 출력 불변. 중첩표·셀 blocks·캡션 blocks 까지 재귀, 원문 순서는 바꾸지 않는다. */
@@ -339,7 +339,7 @@ export interface ParseOptions {
   /** 미기입 누름틀 안내문도 마크다운에 낸다 (#92). 기본 false: 종전대로 뺀다(한컴은 화면에만 흐리게 보이고 인쇄하지 않는 글).
    *  빈 서식 문서에서 "이 칸에 무엇을 적나"(예: "학교명 기재 금지")가 안내문뿐일 때 켠다. HWPX·HWP5 */
   includeFieldPlaceholders?: boolean
-  /** 메모(한글 "메모 넣기")를 마크다운 끝에 "메모" 절로 모아 낸다 (#180). 기본 false: 본문만 — 메모는 결과 `memos` 로만. HWPX·HWP5 */
+  /** 메모(한글 "메모 넣기")를 마크다운 끝에 "메모" 절로 모아 낸다 (#180). 기본 false: 본문만 — 메모는 결과 `memos` 로만. HWPX·HWP5·DOCX·XLSX */
   memos?: boolean
   /** 비밀번호로 보호된 문서의 열기 암호.
    *  HWPX(ODF AES-256-CBC)·HWP3(DES) 지원. 한컴 DRM(문서 보안)은 별개라 해당 없음. */
@@ -402,6 +402,10 @@ export interface ParseOptions {
   /** 그림 속 QR 코드를 읽어 그림 블록 `qr` 과 Markdown 그림 자리 다음 줄에 값을 낸다 (#187). 기본 false — 끄면 출력 불변.
    *  모든 형식의 그림(HWP·HWPX·HWP3·DOCX·PPTX·PDF), `images: false` 여도 읽는다. optional dependency `zxing-wasm` 이 필요하다 */
   qrCodes?: boolean
+  /** 차트 값을 표로("차트: 제목 (종류)" 캡션, 항목 열 + 계열 열), SmartArt 를 중첩 목록으로 낸다. HWP·HWPX·DOCX·PPTX·XLSX.
+   *  HWP·HWPX 안 엑셀 개체(OLE, BIFF8 통합 문서)도 시트 표로("엑셀 개체: 시트 이름" 캡션).
+   *  기본 false — 끄면 출력 불변(차트는 본문 글이 아니라 별도 파트의 그림 자료다). `layoutTables: "keep"` 에서는 내지 않는다 */
+  charts?: boolean
   /**
    * 그림 형식 (#188). 기본(지정 안 함)은 LLM 이 읽는 형식으로 정규화한다 — 주요 LLM API(Claude·OpenAI·Gemini)가 모두 받는
    * PNG·JPEG·WebP 는 원본 바이트 그대로, 그 밖(BMP·GIF·TIFF·AVIF·HEIC·SVG)은 PNG. PDF 그림은 지금처럼 PNG. 이미지 파일 입력은 페이지마다 그 페이지 이미지.
@@ -551,7 +555,7 @@ export interface ParseSuccess extends ParseResultBase {
   ocrLines?: OcrPageLines[]
   /** OCR 경로가 읽은 페이지 래스터 — `pageImages` 옵션을 켠 PDF·이미지 입력에서만. 쪽 번호 순 */
   pageImages?: PageImage[]
-  /** 문서의 메모(한글 "메모 넣기") — 메모가 있는 HWPX·HWP5 문서에서만, 문서 순서 (#180). 본문 마크다운에는 섞지 않는다
+  /** 문서의 메모(한글 "메모 넣기") — 메모가 있는 HWPX·HWP5·DOCX(메모)·XLSX(칸 메모) 문서에서만, 문서 순서 (#180). 본문 마크다운에는 섞지 않는다
    *  (`memos` 옵션을 켜면 끝에 모아 낸다) */
   memos?: MemoNote[]
 }
@@ -604,7 +608,8 @@ export interface OcrPageLines {
   /** 기울기 보정 뒤 OCR 을 위해 래스터에 적용한 반시계 회전. 270은 시계 90도; 없으면 회전하지 않음.
    *  width·height와 줄 상자는 회전 후 래스터 기준이며, PDF /Rotate와는 별개다. */
   pageRotation?: 90 | 270
-  /** 글줄 기울기가 위아래로 달라(휴대폰으로 비스듬히 찍은 쪽) 회전 대신 행마다 세로로 밀어 편 쪽만 — 좌표는 편 래스터 기준이고 deskewAngle 은 0.
+  /** 글줄 기울기가 위아래로 달라(휴대폰으로 비스듬히 찍은 쪽) 행마다 세로로 밀어 편 쪽.
+   *  원근에 회전이 겹치면 deskewAngle 만큼 먼저 돌린 뒤 폅니다. 입력 좌표로는 이 펴기를 먼저 되돌리고 deskewAngle 회전을 나중에 되돌립니다.
    *  knots 는 [행 y(px), 그 행의 기울기 θ(°, deskewAngle 과 같은 뜻)] 이고 θ(y) 는 기준점 사이를 잇는 구간 직선(바깥은 끝 기준점 각)이다.
    *  입력 좌표로는 x₀ = x, y₀ = y + (x − cx)·tan θ(y) */
   dewarp?: { cx: number; knots: Array<[number, number]> }

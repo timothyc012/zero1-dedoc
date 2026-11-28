@@ -28,7 +28,7 @@ import { patchZipEntries } from "./zip-patch.js"
 import { checkPatchIntegrity } from "./integrity.js"
 import { stripHeadMarker, stripShownHeadMarker, noScriptTags,
   splitMarkdownUnits, normForMatch, sanitizeText, unescapeGfm, summarize, parseGfmTable, parseHtmlTable, htmlCellInnerToLines,
-  alignUnits, editedFromVisual, editedFromWideCols, LAYOUT_MODE_MISMATCH, removeNoteMarks, NOTE_TEXT_UNSUPPORTED,
+  alignUnits, alignUnitsEx, alignImageNames, editedFromVisual, editedFromWideCols, LAYOUT_MODE_MISMATCH, removeNoteMarks, NOTE_TEXT_UNSUPPORTED,
   type MdUnit,
 } from "./markdown-units.js"
 import { patchGfmTable, patchHtmlTable, patchTextChunkTable, EMPHASIS_NOTE } from "./table-patch.js"
@@ -44,6 +44,7 @@ import { noteEditSplices } from "./note-edit.js"
 import { lineBreakTextSplices } from "./line-break-edit.js"
 import { fallbackTextEdit, fallbackTableEdits } from "./text-fallback.js"
 import { readZipEntry } from "../hwpx/parser-shared.js"
+import { refreshHwpxPreview } from "./preview-text.js"
 import { createStructureEditor, pairTablesInGaps, charStyles } from "./structure-edit.js"
 
 export type { PatchOptions, PatchResult, PatchSkip } from "../types.js"
@@ -81,6 +82,8 @@ export async function patchHwpx(
   let keepTrailingEmptyCols = false
   try {
     const trimmed = await parseHwpxDocument(u8ToArrayBuffer(original), { layoutTables: "keep" })
+    // parse() 가 바꾼 그림 확장자(BMP → PNG 등)는 원본 이름으로 — 그림 블록이 "바뀜"으로 건너뛰지 않게
+    editedMarkdown = alignImageNames(editedMarkdown, trimmed.markdown)
     const wide = await parseHwpxDocument(u8ToArrayBuffer(original), { layoutTables: "keep", keepTrailingEmptyCols: true })
     keepTrailingEmptyCols = editedFromWideCols(trimmed.markdown, wide.markdown, editedMarkdown)
     const parsed = keepTrailingEmptyCols ? wide : trimmed
@@ -130,17 +133,17 @@ export async function patchHwpx(
   // 3) 유닛 구성 + 정렬 (마크다운 도메인 diff)
   const origUnits = buildOrigUnits(origBlocks)
   const editedUnits = splitMarkdownUnits(editedMarkdown)
-  const pairs = alignUnits(origUnits.map(u => looseRaw(u.raw)), editedUnits.map(u => looseRaw(u.raw)))
+  const { pairs, coarse } = alignUnitsEx(origUnits.map(u => looseRaw(u.raw)), editedUnits.map(u => looseRaw(u.raw)))
 
   // 4) 본문 문단 ↔ 소스맵 문단 매핑 (정규화 텍스트 + 등장 순서)
   const paraMap = resolveParagraphMappings(origBlocks, scans)
   const scanTables = scans.flatMap(s => s.tables.filter(t => t.rows.length > 0 && !t.channel))
   const obTableOrdinals = buildTableOrdinals(origBlocks)
 
-  // 5) 변경 적용 — 문단 추가·삭제(structure)는 정확 정렬(대형 문서 폴백이 아닌 LCS)일 때만: 폴백은 가운데 구간을 통째로
-  //    삭제+추가로 보고하므로 그대로 반영하면 원본 서식이 전부 복제본으로 갈린다
+  // 5) 변경 적용 — 문단 추가·삭제(structure)는 정확 정렬(LCS 또는 대형 문서 Myers)일 때만: 거친 정렬(coarse)은 가운데 구간을
+  //    통째로 삭제+추가로 보고하므로 그대로 반영하면 원본 서식이 전부 복제본으로 갈린다
   const sectionSplices: SpliceEdit[][] = scans.map(() => [])
-  const structural = options?.structure !== false && origUnits.length * editedUnits.length <= 4_000_000
+  const structural = options?.structure !== false && !coarse
   const charBook = tableInsert && charPrBook(tableInsert.headerXml)
   const ctx: PatchCtx = { origBlocks, paraMap, scans, scanTables, obTableOrdinals, sectionSplices, skipped, tableInsert, structure: structural, borders, charBook,
     unitKeys: origUnits.map(u => (u.kind === "text" ? fallbackPlain(u.raw, origBlocks[u.blockIdx]).replace(/\s+/g, "") : "")) }
@@ -196,11 +199,13 @@ export async function patchHwpx(
   }
 
   let data: Uint8Array
+  const warnings: string[] = []
   if (replacements.size === 0) {
     data = new Uint8Array(original) // Buffer.slice는 view라 명시적 복사
   } else {
     try {
-      data = patchZipEntries(original, replacements)
+      // 미리보기 글(Preview/PrvText.txt) — 고친 본문으로 다시 쓴다. 고치기 전 글(지운 개인정보 포함)이 남지 않게 (#248)
+      data = await refreshHwpxPreview(zip, original, replacements, patchZipEntries(original, replacements), warnings)
     } catch (err) {
       return { success: false, applied: 0, skipped, error: `ZIP 재조립 실패: ${err instanceof Error ? err.message : String(err)}` }
     }
@@ -220,7 +225,7 @@ export async function patchHwpx(
     }
   }
 
-  return { success: true, data, applied, skipped, verification }
+  return { success: true, data, applied, skipped, verification, ...(warnings.length ? { warnings } : {}) }
 }
 
 // ─── 유닛 구성 ───────────────────────────────────────

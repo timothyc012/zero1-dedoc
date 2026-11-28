@@ -95,7 +95,7 @@ await writeFile("report.hwpx", Buffer.from(hwpx))
 
 ## Features
 
-- **Read**: Markdown, IR, page text, RAG chunks, local OCR (handwriting included), QR code values in images (`--qr-codes`), one image format for all images (`--image-format png|webp`)
+- **Read**: Markdown, IR, page text, RAG chunks, local OCR (handwriting included), QR code values in images (`--qr-codes`), one image format for all images (`--image-format png|webp`), chart data as tables and SmartArt as lists (`--charts`, HWP, HWPX, DOCX, PPTX, XLSX)
 - **Compare and edit**: Block/cell diffs, format-preserving HWPX/HWP patches, new content in a sample's format
 - **Create**: Markdown → HWPX or HWP (HWP needs `npm install @rhwp/core`, then `-o doc.hwp`), government-document presets, department templates (`--template`) and the look of a report PDF (`--layout`), TOC page numbers, tables, equations and charts
 - **Convert**: HWP 5.x → HWPX keeping its formatting (fonts, paragraph shapes, tables, pictures, shapes, equations, headers, footnotes, charts; distribution-protected and track-changes documents included). PDF, DOCX and others become HWPX from what was read with `-o document.hwpx`
@@ -112,6 +112,11 @@ Results use fixed corpora and reference criteria. Measured on: default 4.22.14 (
 
 | Target | Population | Result |
 | --- | --- | --- |
+| 4.25.31 | HWP 5.x patch also adds and removes body paragraphs and lines in cells with forced line breaks. Large-document patch alignment is exact now (Myers). Reads DOCX comments and endnotes, XLSX and XLS cell notes, XLSX and PPTX links, and XLS/XLSX text boxes. Feeding `parse()` output back no longer skips image cells | HWP body paragraphs: 158 added, 145 removed (200 docs) · cell line edits 92 → **98** · notes 0 → **89** (XLSX 20, XLS 69, XLS 69/69 against the converted reference) · links 0 → **185** · skips on an unedited report 68 → **0** · score, formats, roundtrip, annex, gen: 0 drops |
+| 4.25.30 | HWP 5.x patch adds and removes table cell lines (paragraphs) (#249). New lines become new paragraphs with the previous paragraph's shape, and the cell paragraph count and last-paragraph mark are kept in sync | Adding lines to HWP cells: skipped → **applied in place** · 92 corpus HWP 5.x edits: reparse matches 92, opens in rhwp 92 · 5,418 tests, 0 failures |
+| 4.25.29 | patch no longer pushes a value typed into a blank bracket placeholder behind its spaces (#247) and rewrites the preview text from the edited body (#248, fill and sessions too). HWP 5.x cell edits that change the line count are reported as skipped instead of being glued onto the previous line (#249). `<br>` in body paragraphs of generate becomes a line break (#250). DOCX `--charts` also reads charts in table cells and text boxes | Blank bracket: 27 leftover spaces → **0** · deleted lines left in the preview → **gone** · `<br>` in 9 presets: literal → **line break** · roundtrip 75 and gen 5 docs, 0 drops · 5,418 tests, 0 failures |
+| 4.25.28 | `--charts` also reads Excel objects (OLE) in HWP/HWPX as sheet tables. The `charts` option is available in MCP `parse_document` and the Python and Java SDKs. Empty picture frames no longer raise a skipped-image warning | Excel objects in 2 HWP docs: 0 → **3** tables · option on vs off over 4,353 docs: 0 errors, 0 changes outside chart/Excel blocks · default output: score 5,465, formats 146, annex 544 docs, 0 drops · false warnings in 199 HWPX docs → **0** |
+| 4.25.27 | `--charts` (`charts: true`) reads chart data as tables and SmartArt as lists in HWP, HWPX, DOCX, PPTX and XLSX. Chart text used to be dropped. Off by default, so default output is unchanged | 161 docs with chart parts: chart text recall 0.172 → **1**, numbers 0.058 → **1** · 28 HWP/HWPX chart pairs give identical output · default output: score 5,465, formats 146, annex 544 docs, 0 drops |
 | HWPX | 2,424 documents · 10,342 tables | Table structure match **10,342/10,342 · 100%** |
 | HWP 5.x ↔ HWPX | 1,130 pairs · 4,315 tables | Paired-document table structure match **100%** |
 | HWP 5.x → HWPX conversion | 264 pairs saved by Hangul (232 compared attribute by attribute) | Attribute match **99.21%** · exact **69/232** · text **264/264** · 80 documents checked side by side in Hangul |
@@ -130,15 +135,10 @@ Table structure, cell content and visual fidelity are separate metrics. The nest
 
 ## Recent updates
 
-Latest release: **[4.25.24](https://github.com/chrisryugj/kordoc/releases/tag/v4.25.24)** · 2026-11-27
+Latest release: **[4.25.31](https://github.com/chrisryugj/kordoc/releases/tag/v4.25.31)** · 2026-11-28
 
 | Version | What changed | Measured change |
 | --- | --- | --- |
-| 4.25.24 | OCR now splits touching lines that the detector grouped into one box in dense table cells and reads each line, instead of reading them as one line and dropping it. Table cell headings starting with "#" are no longer escaped | KoOCR 877 pages 4 up, OCR 1 up (header "전문경력관" was empty), degraded robustness 1 up · ODL table TEDS 1 doc 0.993 → **1** · 0 drops |
-| 4.25.23 | Finds check boxes □/[ ] in scanned and photographed forms and outputs whether each is checked as ☑/□ (#243, @VerifiedIdiot). Fixes OCR pages where a page border welded to inner tables swallowed the body text, and even-spacing collapse joining "각 과 및 안전센터". Adds an Upstage DP-Bench baseline benchmark (#245, @LimePencil) | KoOCR 877 pages 0.907 → **0.908** (tables 0.918 → 0.919, gazette notice page CER 0.877 → 0.388), 0 drops · OCR 56 docs 3 up · PDF text 5 up, tables 1 up · 0 drops · DP-Bench NID 96.12, TEDS 99.11 |
-| 4.25.22 | patch now edits footnote text too (HWPX and HWP 5.x, #241, @serithemage), changing only the edited footnote's paragraphs and leaving footnote numbers and objects intact. In HWP 5.x, editing a body paragraph no longer flips how an untouched title line is read (#242) | Footnote text edits: skipped → **applied** · draft-document HWP body edit verification modified 1 → **0** · score 5,465 docs and roundtrip 75 docs, 0 drops · 5,367 tests, 0 failures |
-| 4.25.21 | patch now edits the body of paragraphs and table cells that carry footnotes (HWP 5.x and HWPX, #240), leaving the footnotes intact and reporting footnote-only edits by that reason. OCR reads the per-mille sign ‰ correctly | Body edits in footnoted HWP paragraphs and HWP/HWPX cells: skipped → **applied** · KoOCR 877 pages: 2 up, 0 down · **No** drop on roundtrip, formats, OCR and robustness · 0 test failures |
-| 4.25.20 | PDF image PNG encoding now runs asynchronously, speeding up image-heavy PDFs (#239, @LimePencil). Fixed gazette fund tables with merged header cells being demoted to text boxes, and OCR source lines under a table leaking into its last row | 400 PDFs processed in 560 s → **431 s** (byte-identical output) · KoOCR 877 pages: 11 up, 0 down, tables 0.916 → **0.918** · Gazette fund table CER 0.148 → 0.003 · **No** drop on tables, annex, ODL, text, OCR and robustness · 0 test failures |
 
 See the [changelog](CHANGELOG.md) for earlier releases and details.
 

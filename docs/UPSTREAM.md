@@ -133,3 +133,19 @@ Not run: the public ODL 200-document benchmark and `bench:german-smoke` (inputs 
 
 - Public ODL 200-document benchmark (opendataloader-bench `main`, evaluator with `apted`, `beautifulsoup4`, `lxml`, `rapidfuzz` only): v4.25.5 build (`105e1f53`) overall 0.96500 → `bcbda399` 0.96504 (NID 0.96443 → 0.96444, TEDS 0.98053 → 0.98069, MHS 0.95315 → 0.95321). Two documents improve (`01030000000119` TEDS 0.993 → 1.0, `01030000000163` MHS 0.9145 → 0.9201), none get worse, 198 are unchanged.
 - `bench:german-smoke`: the Ministry of Justice form PDF still matches its pinned hash. The Ministry of Finance republished the August 2026 tax PDF on 2026-10-15, so its hash (`e50a520a…`) no longer matches the pinned `1bbaae93…` and its gold rows (page 1 now 46 rows, not 47) fail on the v4.25.5 build as well. On both current files, v4.25.5 and `bcbda399` give identical Markdown and identical cells in all 33 tables. The pinned-hash gate itself stays unverified until the original file is restored.
+
+## Full merge: upstream v4.25.31 (2026-11-28)
+
+Branch `codex/upstream-sync-2026-11-28` merges `upstream/main` `3b3f9606` (v4.25.31) into the fork as a normal merge commit; the merge base moves from v4.25.24 (`cca2bbf8`). Thirty upstream commits landed: HWP 5.x patch support for body paragraphs and cell lines with Myers alignment; DOCX comments and endnotes; XLS/XLSX cell comments, spreadsheet shape text and hyperlinks; PPTX hyperlinks; chart and SmartArt extraction, including embedded Excel workbooks in HWP/HWPX; and updates to OCR perspective correction and ruling-line detection.
+
+Ten files conflicted: `CHANGELOG.md`, `README.md`, `docs/usage.md`, `package.json`, `package-lock.json`, `src/mcp/tools-parse.ts`, `src/ocr/image-ocr.ts`, `src/pptx/parser.ts`, `src/types.ts`, and `src/xlsx/parser.ts`.
+
+Kept from the fork:
+
+- Zero1 package, CLI and MCP binary names; no upstream `mcpName`; package version follows the upstream base as `4.25.31-zero1.1`. `server.json` follows upstream v4.25.31, while the fork README remains in place.
+- German v6 OCR, `ocrLanguage`, `pageRotation`, form-checkbox recognition and the PDF-space line contract. `ocrLinesInPdfSpace()` now reverses row dewarp before deskew when both `dewarp` and `deskewAngle` are present.
+- XLS/XLSX `includeCellProvenance`, plus PPTX group visual ordering, notes, and missing-picture warnings.
+
+The upstream charts, SmartArt, links, memos, comments, endnotes, HWP patch and OCR updates are included. The superseded `@xmldom/xmldom` dependency was removed with upstream's Rust XML reader.
+
+Not run after this merge: typecheck, unit tests, the fixed German inputs, the public ODL 200-document benchmark, and the Korean regression corpus. Those results remain unverified for this sync.
