@@ -1,7 +1,7 @@
 {
   "schema_version": "zero1-bmf-front-gold.v1",
-  "pdf_sha256": "1bbaae9366524c2830b52092b9e6a5f9b9bdb5a801402e48dd9e58d32385c4b2",
-  "xlsx_sha256": "36dd814e82b1066493201069cee7c638f9e753e9ea77fc52fd00a8a7d7f64f80",
+  "pdf_sha256": "e50a520a1f711be96e6e2196195339a3f823e3573b0df20726cf8fa2bc77cea6",
+  "xlsx_sha256": "a60a65b1404bbd0da4c5ed1b9eb4d37575b96426893e9e27e7d1a8b05fa4ff05",
   "method": "Official workbook source cells and print table regions; numeric F/G/I/J integer, H/K one decimal in German display format",
   "pages": [
     {
@@ -10,7 +10,7 @@
       "tables": [
         {
           "index": 1,
-          "expectedRows": 47,
+          "expectedRows": 46,
           "expectedCols": 7,
           "headers": [
             {
@@ -1267,46 +1267,46 @@
             {
               "sourceRow": 29,
               "role": "data",
-              "label": "Kernbrennstoffsteuer",
+              "label": "Kaffeesteuer",
               "labelSources": [
                 "C29"
               ],
               "values": [
                 {
                   "source": "F29",
-                  "raw": "x",
-                  "display": "x",
-                  "sourceType": "string"
+                  "raw": "69999.25576",
+                  "display": "69.999",
+                  "sourceType": "number"
                 },
                 {
                   "source": "G29",
-                  "raw": "x",
-                  "display": "x",
-                  "sourceType": "string"
+                  "raw": "78941.356350000002",
+                  "display": "78.941",
+                  "sourceType": "number"
                 },
                 {
                   "source": "H29",
-                  "raw": "x",
-                  "display": "x",
-                  "sourceType": "string"
+                  "raw": "-11.3275233710878",
+                  "display": "-11,3",
+                  "sourceType": "number"
                 },
                 {
                   "source": "I29",
-                  "raw": "x",
-                  "display": "x",
-                  "sourceType": "string"
+                  "raw": "667157.90608999995",
+                  "display": "667.158",
+                  "sourceType": "number"
                 },
                 {
                   "source": "J29",
-                  "raw": "x",
-                  "display": "x",
-                  "sourceType": "string"
+                  "raw": "673169.96462999994",
+                  "display": "673.170",
+                  "sourceType": "number"
                 },
                 {
                   "source": "K29",
-                  "raw": "x",
-                  "display": "x",
-                  "sourceType": "string"
+                  "raw": "-0.89309667036384799",
+                  "display": "-0,9",
+                  "sourceType": "number"
                 }
               ],
               "merges": [
@@ -1319,45 +1319,45 @@
             {
               "sourceRow": 30,
               "role": "data",
-              "label": "Kaffeesteuer",
+              "label": "Luftverkehrsteuer",
               "labelSources": [
                 "C30"
               ],
               "values": [
                 {
                   "source": "F30",
-                  "raw": "69999.25576",
-                  "display": "69.999",
+                  "raw": "170828.55515999999",
+                  "display": "170.829",
                   "sourceType": "number"
                 },
                 {
                   "source": "G30",
-                  "raw": "78941.356350000002",
-                  "display": "78.941",
+                  "raw": "200541.58087999999",
+                  "display": "200.542",
                   "sourceType": "number"
                 },
                 {
                   "source": "H30",
-                  "raw": "-11.3275233710878",
-                  "display": "-11,3",
+                  "raw": "-14.8163914882967",
+                  "display": "-14,8",
                   "sourceType": "number"
                 },
                 {
                   "source": "I30",
-                  "raw": "667157.90608999995",
-                  "display": "667.158",
+                  "raw": "1261556.83418",
+                  "display": "1.261.557",
                   "sourceType": "number"
                 },
                 {
                   "source": "J30",
-                  "raw": "673169.96462999994",
-                  "display": "673.170",
+                  "raw": "1298990.84663",
+                  "display": "1.298.991",
                   "sourceType": "number"
                 },
                 {
                   "source": "K30",
-                  "raw": "-0.89309667036384799",
-                  "display": "-0,9",
+                  "raw": "-2.88177646109793",
+                  "display": "-2,9",
                   "sourceType": "number"
                 }
               ],
@@ -1371,46 +1371,46 @@
             {
               "sourceRow": 31,
               "role": "data",
-              "label": "Luftverkehrsteuer",
+              "label": "EU-Energiekrisenbeitrag",
               "labelSources": [
                 "C31"
               ],
               "values": [
                 {
                   "source": "F31",
-                  "raw": "170828.55515999999",
-                  "display": "170.829",
+                  "raw": "0",
+                  "display": "0",
                   "sourceType": "number"
                 },
                 {
                   "source": "G31",
-                  "raw": "200541.58087999999",
-                  "display": "200.542",
+                  "raw": "0",
+                  "display": "0",
                   "sourceType": "number"
                 },
                 {
                   "source": "H31",
-                  "raw": "-14.8163914882967",
-                  "display": "-14,8",
-                  "sourceType": "number"
+                  "raw": "x",
+                  "display": "x",
+                  "sourceType": "string"
                 },
                 {
                   "source": "I31",
-                  "raw": "1261556.83418",
-                  "display": "1.261.557",
+                  "raw": "-38762.016000000003",
+                  "display": "-38.762",
                   "sourceType": "number"
                 },
                 {
                   "source": "J31",
-                  "raw": "1298990.84663",
-                  "display": "1.298.991",
+                  "raw": "133826.31700000001",
+                  "display": "133.826",
                   "sourceType": "number"
                 },
                 {
                   "source": "K31",
-                  "raw": "-2.88177646109793",
-                  "display": "-2,9",
-                  "sourceType": "number"
+                  "raw": "-",
+                  "display": "-",
+                  "sourceType": "string"
                 }
               ],
               "merges": [
@@ -1423,46 +1423,46 @@
             {
               "sourceRow": 32,
               "role": "data",
-              "label": "EU-Energiekrisenbeitrag",
+              "label": "Schaumweinsteuer",
               "labelSources": [
                 "C32"
               ],
               "values": [
                 {
                   "source": "F32",
-                  "raw": "0",
-                  "display": "0",
+                  "raw": "23643.31148",
+                  "display": "23.643",
                   "sourceType": "number"
                 },
                 {
                   "source": "G32",
-                  "raw": "0",
-                  "display": "0",
+                  "raw": "24734.68016",
+                  "display": "24.735",
                   "sourceType": "number"
                 },
                 {
                   "source": "H32",
-                  "raw": "x",
-                  "display": "x",
-                  "sourceType": "string"
+                  "raw": "-4.4123015658189901",
+                  "display": "-4,4",
+                  "sourceType": "number"
                 },
                 {
                   "source": "I32",
-                  "raw": "-38762.016000000003",
-                  "display": "-38.762",
+                  "raw": "175046.92811000001",
+                  "display": "175.047",
                   "sourceType": "number"
                 },
                 {
                   "source": "J32",
-                  "raw": "133826.31700000001",
-                  "display": "133.826",
+                  "raw": "226875.21197999999",
+                  "display": "226.875",
                   "sourceType": "number"
                 },
                 {
                   "source": "K32",
-                  "raw": "-",
-                  "display": "-",
-                  "sourceType": "string"
+                  "raw": "-22.844401297824",
+                  "display": "-22,8",
+                  "sourceType": "number"
                 }
               ],
               "merges": [
@@ -1475,45 +1475,45 @@
             {
               "sourceRow": 33,
               "role": "data",
-              "label": "Schaumweinsteuer",
+              "label": "Zwischenerzeugnissteuer",
               "labelSources": [
                 "C33"
               ],
               "values": [
                 {
                   "source": "F33",
-                  "raw": "23643.31148",
-                  "display": "23.643",
+                  "raw": "1847.82592",
+                  "display": "1.848",
                   "sourceType": "number"
                 },
                 {
                   "source": "G33",
-                  "raw": "24734.68016",
-                  "display": "24.735",
+                  "raw": "1985.90714",
+                  "display": "1.986",
                   "sourceType": "number"
                 },
                 {
                   "source": "H33",
-                  "raw": "-4.4123015658189901",
-                  "display": "-4,4",
+                  "raw": "-6.9530552168718698",
+                  "display": "-7,0",
                   "sourceType": "number"
                 },
                 {
                   "source": "I33",
-                  "raw": "175046.92811000001",
-                  "display": "175.047",
+                  "raw": "10944.991309999999",
+                  "display": "10.945",
                   "sourceType": "number"
                 },
                 {
                   "source": "J33",
-                  "raw": "226875.21197999999",
-                  "display": "226.875",
+                  "raw": "14986.035159999999",
+                  "display": "14.986",
                   "sourceType": "number"
                 },
                 {
                   "source": "K33",
-                  "raw": "-22.844401297824",
-                  "display": "-22,8",
+                  "raw": "-26.965396830151299",
+                  "display": "-27,0",
                   "sourceType": "number"
                 }
               ],
@@ -1527,46 +1527,46 @@
             {
               "sourceRow": 34,
               "role": "data",
-              "label": "Zwischenerzeugnissteuer",
+              "label": "Alkopopsteuer",
               "labelSources": [
                 "C34"
               ],
               "values": [
                 {
                   "source": "F34",
-                  "raw": "1847.82592",
-                  "display": "1.848",
+                  "raw": "91.321539999999999",
+                  "display": "91",
                   "sourceType": "number"
                 },
                 {
                   "source": "G34",
-                  "raw": "1985.90714",
-                  "display": "1.986",
+                  "raw": "0.55840999999999996",
+                  "display": "1",
                   "sourceType": "number"
                 },
                 {
                   "source": "H34",
-                  "raw": "-6.9530552168718698",
-                  "display": "-7,0",
+                  "raw": "16253.8511129815",
+                  "display": "16.253,9",
                   "sourceType": "number"
                 },
                 {
                   "source": "I34",
-                  "raw": "10944.991309999999",
-                  "display": "10.945",
+                  "raw": "348.65102000000002",
+                  "display": "349",
                   "sourceType": "number"
                 },
                 {
                   "source": "J34",
-                  "raw": "14986.035159999999",
-                  "display": "14.986",
+                  "raw": "-633.84601999999995",
+                  "display": "-634",
                   "sourceType": "number"
                 },
                 {
                   "source": "K34",
-                  "raw": "-26.965396830151299",
-                  "display": "-27,0",
-                  "sourceType": "number"
+                  "raw": "-",
+                  "display": "-",
+                  "sourceType": "string"
                 }
               ],
               "merges": [
@@ -1579,46 +1579,46 @@
             {
               "sourceRow": 35,
               "role": "data",
-              "label": "Alkopopsteuer",
+              "label": "Pauschalierte Einfuhrabgabe",
               "labelSources": [
                 "C35"
               ],
               "values": [
                 {
                   "source": "F35",
-                  "raw": "91.321539999999999",
-                  "display": "91",
+                  "raw": "310.21269000000001",
+                  "display": "310",
                   "sourceType": "number"
                 },
                 {
                   "source": "G35",
-                  "raw": "0.55840999999999996",
-                  "display": "1",
+                  "raw": "263.55941000000001",
+                  "display": "264",
                   "sourceType": "number"
                 },
                 {
                   "source": "H35",
-                  "raw": "16253.8511129815",
-                  "display": "16.253,9",
+                  "raw": "17.7012385936059",
+                  "display": "17,7",
                   "sourceType": "number"
                 },
                 {
                   "source": "I35",
-                  "raw": "348.65102000000002",
-                  "display": "349",
+                  "raw": "2160.6367700000001",
+                  "display": "2.161",
                   "sourceType": "number"
                 },
                 {
                   "source": "J35",
-                  "raw": "-633.84601999999995",
-                  "display": "-634",
+                  "raw": "2242.16552",
+                  "display": "2.242",
                   "sourceType": "number"
                 },
                 {
                   "source": "K35",
-                  "raw": "-",
-                  "display": "-",
-                  "sourceType": "string"
+                  "raw": "-3.63616108056108",
+                  "display": "-3,6",
+                  "sourceType": "number"
                 }
               ],
               "merges": [
@@ -1631,45 +1631,45 @@
             {
               "sourceRow": 36,
               "role": "data",
-              "label": "Pauschalierte Einfuhrabgabe",
+              "label": "sonstige Bundessteuern",
               "labelSources": [
                 "C36"
               ],
               "values": [
                 {
                   "source": "F36",
-                  "raw": "310.21269000000001",
-                  "display": "310",
+                  "raw": "5.0000000000000001E-3",
+                  "display": "0",
                   "sourceType": "number"
                 },
                 {
                   "source": "G36",
-                  "raw": "263.55941000000001",
-                  "display": "264",
+                  "raw": "5.5E-2",
+                  "display": "0",
                   "sourceType": "number"
                 },
                 {
                   "source": "H36",
-                  "raw": "17.7012385936059",
-                  "display": "17,7",
+                  "raw": "-90.909090909090907",
+                  "display": "-90,9",
                   "sourceType": "number"
                 },
                 {
                   "source": "I36",
-                  "raw": "2160.6367700000001",
-                  "display": "2.161",
+                  "raw": "0.35243999999999998",
+                  "display": "0",
                   "sourceType": "number"
                 },
                 {
                   "source": "J36",
-                  "raw": "2242.16552",
-                  "display": "2.242",
+                  "raw": "2.0740400000000001",
+                  "display": "2",
                   "sourceType": "number"
                 },
                 {
                   "source": "K36",
-                  "raw": "-3.63616108056108",
-                  "display": "-3,6",
+                  "raw": "-83.007077973423804",
+                  "display": "-83,0",
                   "sourceType": "number"
                 }
               ],
@@ -1683,95 +1683,43 @@
             {
               "sourceRow": 37,
               "role": "data",
-              "label": "sonstige Bundessteuern",
+              "label": "Bundessteuern insgesamt",
               "labelSources": [
-                "C37"
+                "B37"
               ],
               "values": [
                 {
                   "source": "F37",
-                  "raw": "5.0000000000000001E-3",
-                  "display": "0",
-                  "sourceType": "number"
-                },
-                {
-                  "source": "G37",
-                  "raw": "5.5E-2",
-                  "display": "0",
-                  "sourceType": "number"
-                },
-                {
-                  "source": "H37",
-                  "raw": "-90.909090909090907",
-                  "display": "-90,9",
-                  "sourceType": "number"
-                },
-                {
-                  "source": "I37",
-                  "raw": "0.35243999999999998",
-                  "display": "0",
-                  "sourceType": "number"
-                },
-                {
-                  "source": "J37",
-                  "raw": "2.0740400000000001",
-                  "display": "2",
-                  "sourceType": "number"
-                },
-                {
-                  "source": "K37",
-                  "raw": "-83.007077973423804",
-                  "display": "-83,0",
-                  "sourceType": "number"
-                }
-              ],
-              "merges": [
-                {
-                  "source": "C37:E37",
-                  "pageColSpan": 1
-                }
-              ]
-            },
-            {
-              "sourceRow": 38,
-              "role": "data",
-              "label": "Bundessteuern insgesamt",
-              "labelSources": [
-                "B38"
-              ],
-              "values": [
-                {
-                  "source": "F38",
                   "raw": "7853095.7590300003",
                   "display": "7.853.096",
                   "sourceType": "number"
                 },
                 {
-                  "source": "G38",
+                  "source": "G37",
                   "raw": "8347561.7211699998",
                   "display": "8.347.562",
                   "sourceType": "number"
                 },
                 {
-                  "source": "H38",
+                  "source": "H37",
                   "raw": "-5.92347776100896",
                   "display": "-5,9",
                   "sourceType": "number"
                 },
                 {
-                  "source": "I38",
+                  "source": "I37",
                   "raw": "65626206.059309997",
                   "display": "65.626.206",
                   "sourceType": "number"
                 },
                 {
-                  "source": "J38",
+                  "source": "J37",
                   "raw": "69784144.905870005",
                   "display": "69.784.145",
                   "sourceType": "number"
                 },
                 {
-                  "source": "K38",
+                  "source": "K37",
                   "raw": "-5.9582858716239002",
                   "display": "-6,0",
                   "sourceType": "number"
@@ -1779,99 +1727,151 @@
               ],
               "merges": [
                 {
-                  "source": "B38:E38",
+                  "source": "B37:E37",
                   "pageColSpan": 1
                 }
               ]
             },
             {
-              "sourceRow": 39,
+              "sourceRow": 38,
               "role": "section",
               "label": "Ländersteuern",
               "labelSources": [
-                "B39"
+                "B38"
               ],
               "values": [
                 {
-                  "source": "F39",
+                  "source": "F38",
                   "raw": null,
                   "display": null
                 },
                 {
-                  "source": "G39",
+                  "source": "G38",
                   "raw": null,
                   "display": null
                 },
                 {
-                  "source": "H39",
+                  "source": "H38",
                   "raw": null,
                   "display": null
                 },
                 {
-                  "source": "I39",
+                  "source": "I38",
                   "raw": null,
                   "display": null
                 },
                 {
-                  "source": "J39",
+                  "source": "J38",
                   "raw": null,
                   "display": null
                 },
                 {
-                  "source": "K39",
+                  "source": "K38",
                   "raw": null,
                   "display": null
                 }
               ],
               "merges": [
                 {
-                  "source": "B39:K39",
+                  "source": "B38:K38",
                   "pageColSpan": 7
+                }
+              ]
+            },
+            {
+              "sourceRow": 39,
+              "role": "data",
+              "label": "Grunderwerbsteuer",
+              "labelSources": [
+                "C39"
+              ],
+              "values": [
+                {
+                  "source": "F39",
+                  "raw": "1181689.62876",
+                  "display": "1.181.690",
+                  "sourceType": "number"
+                },
+                {
+                  "source": "G39",
+                  "raw": "1211010.17280667",
+                  "display": "1.211.010",
+                  "sourceType": "number"
+                },
+                {
+                  "source": "H39",
+                  "raw": "-2.4211641409017002",
+                  "display": "-2,4",
+                  "sourceType": "number"
+                },
+                {
+                  "source": "I39",
+                  "raw": "10300032.036459999",
+                  "display": "10.300.032",
+                  "sourceType": "number"
+                },
+                {
+                  "source": "J39",
+                  "raw": "9982187.6481233295",
+                  "display": "9.982.188",
+                  "sourceType": "number"
+                },
+                {
+                  "source": "K39",
+                  "raw": "3.18411554201169",
+                  "display": "3,2",
+                  "sourceType": "number"
+                }
+              ],
+              "merges": [
+                {
+                  "source": "C39:E39",
+                  "pageColSpan": 1
                 }
               ]
             },
             {
               "sourceRow": 40,
               "role": "data",
-              "label": "Grunderwerbsteuer",
+              "label": "Erbschaftsteuer",
               "labelSources": [
                 "C40"
               ],
               "values": [
                 {
                   "source": "F40",
-                  "raw": "1181689.62876",
-                  "display": "1.181.690",
+                  "raw": "926027.32233999996",
+                  "display": "926.027",
                   "sourceType": "number"
                 },
                 {
                   "source": "G40",
-                  "raw": "1211010.17280667",
-                  "display": "1.211.010",
+                  "raw": "1005154.67186",
+                  "display": "1.005.155",
                   "sourceType": "number"
                 },
                 {
                   "source": "H40",
-                  "raw": "-2.4211641409017002",
-                  "display": "-2,4",
+                  "raw": "-7.8721565680610999",
+                  "display": "-7,9",
                   "sourceType": "number"
                 },
                 {
                   "source": "I40",
-                  "raw": "10300032.036459999",
-                  "display": "10.300.032",
+                  "raw": "8222343.2490600003",
+                  "display": "8.222.343",
                   "sourceType": "number"
                 },
                 {
                   "source": "J40",
-                  "raw": "9982187.6481233295",
-                  "display": "9.982.188",
+                  "raw": "11084897.650359999",
+                  "display": "11.084.898",
                   "sourceType": "number"
                 },
                 {
                   "source": "K40",
-                  "raw": "3.18411554201169",
-                  "display": "3,2",
+                  "raw": "-25.823913685004001",
+                  "display": "-25,8",
                   "sourceType": "number"
                 }
               ],
@@ -1885,45 +1885,45 @@
             {
               "sourceRow": 41,
               "role": "data",
-              "label": "Erbschaftsteuer",
+              "label": "Rennwett- und Lotteriesteuer",
               "labelSources": [
                 "C41"
               ],
               "values": [
                 {
                   "source": "F41",
-                  "raw": "926027.32233999996",
-                  "display": "926.027",
+                  "raw": "219366.73707999999",
+                  "display": "219.367",
                   "sourceType": "number"
                 },
                 {
                   "source": "G41",
-                  "raw": "1005154.67186",
-                  "display": "1.005.155",
+                  "raw": "194982.04897999999",
+                  "display": "194.982",
                   "sourceType": "number"
                 },
                 {
                   "source": "H41",
-                  "raw": "-7.8721565680610999",
-                  "display": "-7,9",
+                  "raw": "12.5061195261628",
+                  "display": "12,5",
                   "sourceType": "number"
                 },
                 {
                   "source": "I41",
-                  "raw": "8222343.2490600003",
-                  "display": "8.222.343",
+                  "raw": "1708084.1019900001",
+                  "display": "1.708.084",
                   "sourceType": "number"
                 },
                 {
                   "source": "J41",
-                  "raw": "11084897.650359999",
-                  "display": "11.084.898",
+                  "raw": "1624053.4447999999",
+                  "display": "1.624.053",
                   "sourceType": "number"
                 },
                 {
                   "source": "K41",
-                  "raw": "-25.823913685004001",
-                  "display": "-25,8",
+                  "raw": "5.1741312737616401",
+                  "display": "5,2",
                   "sourceType": "number"
                 }
               ],
@@ -1937,45 +1937,45 @@
             {
               "sourceRow": 42,
               "role": "data",
-              "label": "Rennwett- und Lotteriesteuer",
+              "label": "Biersteuer",
               "labelSources": [
                 "C42"
               ],
               "values": [
                 {
                   "source": "F42",
-                  "raw": "219366.73707999999",
-                  "display": "219.367",
+                  "raw": "52406.049299999999",
+                  "display": "52.406",
                   "sourceType": "number"
                 },
                 {
                   "source": "G42",
-                  "raw": "194982.04897999999",
-                  "display": "194.982",
+                  "raw": "51552.101880000002",
+                  "display": "51.552",
                   "sourceType": "number"
                 },
                 {
                   "source": "H42",
-                  "raw": "12.5061195261628",
-                  "display": "12,5",
+                  "raw": "1.6564744963993301",
+                  "display": "1,7",
                   "sourceType": "number"
                 },
                 {
                   "source": "I42",
-                  "raw": "1708084.1019900001",
-                  "display": "1.708.084",
+                  "raw": "349789.57552999997",
+                  "display": "349.790",
                   "sourceType": "number"
                 },
                 {
                   "source": "J42",
-                  "raw": "1624053.4447999999",
-                  "display": "1.624.053",
+                  "raw": "366808.89237999998",
+                  "display": "366.809",
                   "sourceType": "number"
                 },
                 {
                   "source": "K42",
-                  "raw": "5.1741312737616401",
-                  "display": "5,2",
+                  "raw": "-4.6398321315418496",
+                  "display": "-4,6",
                   "sourceType": "number"
                 }
               ],
@@ -1989,45 +1989,45 @@
             {
               "sourceRow": 43,
               "role": "data",
-              "label": "Biersteuer",
+              "label": "Feuerschutzsteuer",
               "labelSources": [
                 "C43"
               ],
               "values": [
                 {
                   "source": "F43",
-                  "raw": "52406.049299999999",
-                  "display": "52.406",
+                  "raw": "42535.065909999998",
+                  "display": "42.535",
                   "sourceType": "number"
                 },
                 {
                   "source": "G43",
-                  "raw": "51552.101880000002",
-                  "display": "51.552",
+                  "raw": "39289.874150000003",
+                  "display": "39.290",
                   "sourceType": "number"
                 },
                 {
                   "source": "H43",
-                  "raw": "1.6564744963993301",
-                  "display": "1,7",
+                  "raw": "8.2596135269117603",
+                  "display": "8,3",
                   "sourceType": "number"
                 },
                 {
                   "source": "I43",
-                  "raw": "349789.57552999997",
-                  "display": "349.790",
+                  "raw": "609986.60812589701",
+                  "display": "609.987",
                   "sourceType": "number"
                 },
                 {
                   "source": "J43",
-                  "raw": "366808.89237999998",
-                  "display": "366.809",
+                  "raw": "574274.25439000002",
+                  "display": "574.274",
                   "sourceType": "number"
                 },
                 {
                   "source": "K43",
-                  "raw": "-4.6398321315418496",
-                  "display": "-4,6",
+                  "raw": "6.2186931527743301",
+                  "display": "6,2",
                   "sourceType": "number"
                 }
               ],
@@ -2041,46 +2041,46 @@
             {
               "sourceRow": 44,
               "role": "data",
-              "label": "Feuerschutzsteuer",
+              "label": "Vermögensteuer",
               "labelSources": [
                 "C44"
               ],
               "values": [
                 {
                   "source": "F44",
-                  "raw": "42535.065909999998",
-                  "display": "42.535",
+                  "raw": "0",
+                  "display": "0",
                   "sourceType": "number"
                 },
                 {
                   "source": "G44",
-                  "raw": "39289.874150000003",
-                  "display": "39.290",
+                  "raw": "13.981820000000001",
+                  "display": "14",
                   "sourceType": "number"
                 },
                 {
                   "source": "H44",
-                  "raw": "8.2596135269117603",
-                  "display": "8,3",
+                  "raw": "-100",
+                  "display": "-100,0",
                   "sourceType": "number"
                 },
                 {
                   "source": "I44",
-                  "raw": "609986.60812589701",
-                  "display": "609.987",
+                  "raw": "-27.522379999999998",
+                  "display": "-28",
                   "sourceType": "number"
                 },
                 {
                   "source": "J44",
-                  "raw": "574274.25439000002",
-                  "display": "574.274",
+                  "raw": "8.8079400000000003",
+                  "display": "9",
                   "sourceType": "number"
                 },
                 {
                   "source": "K44",
-                  "raw": "6.2186931527743301",
-                  "display": "6,2",
-                  "sourceType": "number"
+                  "raw": "-",
+                  "display": "-",
+                  "sourceType": "string"
                 }
               ],
               "merges": [
@@ -2093,46 +2093,46 @@
             {
               "sourceRow": 45,
               "role": "data",
-              "label": "Vermögensteuer",
+              "label": "sonstige Ländersteuern",
               "labelSources": [
                 "C45"
               ],
               "values": [
                 {
                   "source": "F45",
+                  "raw": "1.7",
+                  "display": "2",
+                  "sourceType": "number"
+                },
+                {
+                  "source": "G45",
                   "raw": "0",
                   "display": "0",
                   "sourceType": "number"
                 },
                 {
-                  "source": "G45",
-                  "raw": "13.981820000000001",
-                  "display": "14",
-                  "sourceType": "number"
-                },
-                {
                   "source": "H45",
-                  "raw": "-100",
-                  "display": "-100,0",
-                  "sourceType": "number"
+                  "raw": "x",
+                  "display": "x",
+                  "sourceType": "string"
                 },
                 {
                   "source": "I45",
-                  "raw": "-27.522379999999998",
-                  "display": "-28",
+                  "raw": "4.5999999999999996",
+                  "display": "5",
                   "sourceType": "number"
                 },
                 {
                   "source": "J45",
-                  "raw": "8.8079400000000003",
-                  "display": "9",
+                  "raw": "2",
+                  "display": "2",
                   "sourceType": "number"
                 },
                 {
                   "source": "K45",
-                  "raw": "-",
-                  "display": "-",
-                  "sourceType": "string"
+                  "raw": "130",
+                  "display": "130,0",
+                  "sourceType": "number"
                 }
               ],
               "merges": [
@@ -2145,95 +2145,43 @@
             {
               "sourceRow": 46,
               "role": "data",
-              "label": "sonstige Ländersteuern",
+              "label": "Ländersteuern insgesamt",
               "labelSources": [
-                "C46"
+                "B46"
               ],
               "values": [
                 {
                   "source": "F46",
-                  "raw": "1.7",
-                  "display": "2",
-                  "sourceType": "number"
-                },
-                {
-                  "source": "G46",
-                  "raw": "0",
-                  "display": "0",
-                  "sourceType": "number"
-                },
-                {
-                  "source": "H46",
-                  "raw": "x",
-                  "display": "x",
-                  "sourceType": "string"
-                },
-                {
-                  "source": "I46",
-                  "raw": "4.5999999999999996",
-                  "display": "5",
-                  "sourceType": "number"
-                },
-                {
-                  "source": "J46",
-                  "raw": "2",
-                  "display": "2",
-                  "sourceType": "number"
-                },
-                {
-                  "source": "K46",
-                  "raw": "130",
-                  "display": "130,0",
-                  "sourceType": "number"
-                }
-              ],
-              "merges": [
-                {
-                  "source": "C46:E46",
-                  "pageColSpan": 1
-                }
-              ]
-            },
-            {
-              "sourceRow": 47,
-              "role": "data",
-              "label": "Ländersteuern insgesamt",
-              "labelSources": [
-                "B47"
-              ],
-              "values": [
-                {
-                  "source": "F47",
                   "raw": "2422026.5033900002",
                   "display": "2.422.027",
                   "sourceType": "number"
                 },
                 {
-                  "source": "G47",
+                  "source": "G46",
                   "raw": "2502002.8514966699",
                   "display": "2.502.003",
                   "sourceType": "number"
                 },
                 {
-                  "source": "H47",
+                  "source": "H46",
                   "raw": "-3.1964930838838099",
                   "display": "-3,2",
                   "sourceType": "number"
                 },
                 {
-                  "source": "I47",
+                  "source": "I46",
                   "raw": "21190213.583845899",
                   "display": "21.190.214",
                   "sourceType": "number"
                 },
                 {
-                  "source": "J47",
+                  "source": "J46",
                   "raw": "23632232.697993301",
                   "display": "23.632.233",
                   "sourceType": "number"
                 },
                 {
-                  "source": "K47",
+                  "source": "K46",
                   "raw": "-10.3334253066778",
                   "display": "-10,3",
                   "sourceType": "number"
@@ -2241,97 +2189,97 @@
               ],
               "merges": [
                 {
-                  "source": "B47:E47",
+                  "source": "B46:E46",
                   "pageColSpan": 1
                 }
               ]
             },
             {
-              "sourceRow": 48,
+              "sourceRow": 47,
               "role": "section",
               "label": "Zölle",
               "labelSources": [
-                "B48"
+                "B47"
               ],
               "values": [
                 {
-                  "source": "F48",
+                  "source": "F47",
                   "raw": null,
                   "display": null
                 },
                 {
-                  "source": "G48",
+                  "source": "G47",
                   "raw": null,
                   "display": null
                 },
                 {
-                  "source": "H48",
+                  "source": "H47",
                   "raw": null,
                   "display": null
                 },
                 {
-                  "source": "I48",
+                  "source": "I47",
                   "raw": null,
                   "display": null
                 },
                 {
-                  "source": "J48",
+                  "source": "J47",
                   "raw": null,
                   "display": null
                 },
                 {
-                  "source": "K48",
+                  "source": "K47",
                   "raw": null,
                   "display": null
                 }
               ],
               "merges": [
                 {
-                  "source": "B48:K48",
+                  "source": "B47:K47",
                   "pageColSpan": 7
                 }
               ]
             },
             {
-              "sourceRow": 49,
+              "sourceRow": 48,
               "role": "data",
               "label": "Zölle",
               "labelSources": [
-                "C49"
+                "C48"
               ],
               "values": [
                 {
-                  "source": "F49",
+                  "source": "F48",
                   "raw": "590293.29676000006",
                   "display": "590.293",
                   "sourceType": "number"
                 },
                 {
-                  "source": "G49",
+                  "source": "G48",
                   "raw": "529520.59794000001",
                   "display": "529.521",
                   "sourceType": "number"
                 },
                 {
-                  "source": "H49",
+                  "source": "H48",
                   "raw": "11.4769281981522",
                   "display": "11,5",
                   "sourceType": "number"
                 },
                 {
-                  "source": "I49",
+                  "source": "I48",
                   "raw": "4005606.0512000001",
                   "display": "4.005.606",
                   "sourceType": "number"
                 },
                 {
-                  "source": "J49",
+                  "source": "J48",
                   "raw": "3868987.91292",
                   "display": "3.868.988",
                   "sourceType": "number"
                 },
                 {
-                  "source": "K49",
+                  "source": "K48",
                   "raw": "3.53110791129073",
                   "display": "3,5",
                   "sourceType": "number"
@@ -2339,51 +2287,51 @@
               ],
               "merges": [
                 {
-                  "source": "C49:E49",
+                  "source": "C48:E48",
                   "pageColSpan": 1
                 }
               ]
             },
             {
-              "sourceRow": 51,
+              "sourceRow": 50,
               "role": "data",
               "label": "Steuern insgesamt ohne Gemeindesteuern",
               "labelSources": [
-                "B51"
+                "B50"
               ],
               "values": [
                 {
-                  "source": "F51",
+                  "source": "F50",
                   "raw": "64323010.518858202",
                   "display": "64.323.011",
                   "sourceType": "number"
                 },
                 {
-                  "source": "G51",
+                  "source": "G50",
                   "raw": "63238965.023986697",
                   "display": "63.238.965",
                   "sourceType": "number"
                 },
                 {
-                  "source": "H51",
+                  "source": "H50",
                   "raw": "1.7142049912745201",
                   "display": "1,7",
                   "sourceType": "number"
                 },
                 {
-                  "source": "I51",
+                  "source": "I50",
                   "raw": "581782276.54554296",
                   "display": "581.782.277",
                   "sourceType": "number"
                 },
                 {
-                  "source": "J51",
+                  "source": "J50",
                   "raw": "576546323.98201394",
                   "display": "576.546.324",
                   "sourceType": "number"
                 },
                 {
-                  "source": "K51",
+                  "source": "K50",
                   "raw": "0.90815817320027703",
                   "display": "0,9",
                   "sourceType": "number"
@@ -2391,7 +2339,7 @@
               ],
               "merges": [
                 {
-                  "source": "B51:E51",
+                  "source": "B50:E50",
                   "pageColSpan": 1
                 }
               ]
@@ -3318,8 +3266,8 @@
                 },
                 {
                   "source": "I23",
-                  "raw": "-7462796.5273620598",
-                  "display": "-7.462.797",
+                  "raw": "-7468422.8507457199",
+                  "display": "-7.468.423",
                   "sourceType": "number"
                 },
                 {
@@ -3370,8 +3318,8 @@
                 },
                 {
                   "source": "I24",
-                  "raw": "240849889.371151",
-                  "display": "240.849.889",
+                  "raw": "240844263.04776701",
+                  "display": "240.844.263",
                   "sourceType": "number"
                 },
                 {
@@ -3382,7 +3330,7 @@
                 },
                 {
                   "source": "K24",
-                  "raw": "-3.0383260383898998",
+                  "raw": "-3.04059109126143",
                   "display": "-3,0",
                   "sourceType": "number"
                 }
@@ -4220,8 +4168,8 @@
                 },
                 {
                   "source": "I42",
-                  "raw": "7462796.5273620598",
-                  "display": "7.462.797",
+                  "raw": "7468422.8507457199",
+                  "display": "7.468.423",
                   "sourceType": "number"
                 },
                 {
@@ -4232,8 +4180,8 @@
                 },
                 {
                   "source": "K42",
-                  "raw": "-8.9022951238095498",
-                  "display": "-8,9",
+                  "raw": "-8.8336150860698606",
+                  "display": "-8,8",
                   "sourceType": "number"
                 }
               ],
@@ -4272,8 +4220,8 @@
                 },
                 {
                   "source": "I43",
-                  "raw": "270004122.02156699",
-                  "display": "270.004.122",
+                  "raw": "270009748.34495097",
+                  "display": "270.009.748",
                   "sourceType": "number"
                 },
                 {
@@ -4284,7 +4232,7 @@
                 },
                 {
                   "source": "K43",
-                  "raw": "1.32937784221607",
+                  "raw": "1.3314893353434201",
                   "display": "1,3",
                   "sourceType": "number"
                 }

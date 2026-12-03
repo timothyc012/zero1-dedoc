@@ -13,7 +13,7 @@ if (!taxPath || !formPath) {
 }
 
 const inputs = [
-  { path: taxPath, sha256: "1bbaae9366524c2830b52092b9e6a5f9b9bdb5a801402e48dd9e58d32385c4b2" },
+  { path: taxPath, sha256: "e50a520a1f711be96e6e2196195339a3f823e3573b0df20726cf8fa2bc77cea6" },
   { path: formPath, sha256: "9fb138c73c0d7065203e1ed30a90d2febb3a2ab94a980cb31e679ce49f1ddda6" },
 ]
 const results = []
@@ -38,8 +38,8 @@ const bmfPages = bmfGold.pages.map(page => scoreBmfPage(page, tax.blocks.filter(
 assert.ok(bmfPages.every(page => page.fullCellGoldPass), `BMF full cell/merge gold failed: ${JSON.stringify(bmfPages.filter(page => !page.fullCellGoldPass))}`)
 const augustStates = tables.find(block => block.pageNumber === 6 && block.table.rows === 36 && block.table.cols === 10)?.table
 assert.deepEqual(augustStates?.cells[2].map(cell => cell.text), ["Lohnsteuer", "1.457.433", "473.347", "236.049", "737.285", "335.632", "339.160", "24.276.071", "2.121.474", "26.397.545"])
-const augustCorporate = tables.find(block => block.pageNumber === 7 && block.table.rows === 38 && block.table.cols === 10)?.table
-assert.deepEqual(augustCorporate?.cells[2].map(cell => cell.text), ["Körperschaftsteuer", "-10.482", "14.115", "-3.022", "-17.420", "10.111", "-1.685", "-283.425", "2.100", "-281.326"])
+const augustCorporate = tables.find(block => block.pageNumber === 7 && block.table.rows === 37 && block.table.cols === 10)?.table
+assert.deepEqual(augustCorporate?.cells.find(row => row[0]?.text === "Körperschaftsteuer")?.map(cell => cell.text), ["Körperschaftsteuer", "-10.482", "14.115", "-3.022", "-17.420", "10.111", "-1.685", "-283.425", "2.100", "-281.326"])
 const first = front[0].table
 const lohnsteuer = first.cells.find(row => row.some(cell => cell.text === "Lohnsteuer"))
 assert.deepEqual(lohnsteuer?.map(cell => cell.text), ["Lohnsteuer", "21.890.941", "20.966.969", "4,4", "178.401.148", "170.488.348", "4,6"])

@@ -9,8 +9,8 @@ const row = (number: number, sourceRow: number) => page(number).rows.find((item:
 describe("official BMF workbook-to-PDF page gold", () => {
   it("splits each 26-column workbook sheet into four printed pages", () => {
     assert.deepEqual(gold.pages.map((item: any) => [item.page, item.rows.length, item.printedColumnCount]), [
-      [4, 35, 11], [5, 37, 11], [6, 35, 10], [7, 37, 10],
-      [8, 35, 11], [9, 37, 11], [10, 35, 10], [11, 37, 10],
+      [4, 35, 11], [5, 36, 11], [6, 35, 10], [7, 36, 10],
+      [8, 35, 11], [9, 36, 11], [10, 35, 10], [11, 36, 10],
     ])
   })
 
@@ -23,9 +23,10 @@ describe("official BMF workbook-to-PDF page gold", () => {
   })
 
   it("pins page 7 corporation tax and the full-width section merge", () => {
-    assert.equal(row(7, 45).values[0].display, "-10.482")
-    assert.equal(row(7, 44).role, "section")
-    assert.ok(row(7, 44).merges.some((merge: any) => merge.pageColSpan === 10))
+    // 2026-10-15 republished workbook: the corporation-tax heading row (43) closes page 6, so page 7 opens with the data row
+    assert.equal(row(7, 44).values[0].display, "-10.482")
+    assert.equal(row(7, 53).role, "section")
+    assert.ok(row(7, 53).merges.some((merge: any) => merge.pageColSpan === 10))
     assert.equal(page(7).footerIsOutsideTable, true)
   })
 })

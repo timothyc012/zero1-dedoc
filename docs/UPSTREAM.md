@@ -177,3 +177,13 @@ Not run: the pinned-hash German smoke (original tax PDF unavailable), the Korean
 - The German v6 engine now runs upstream's upside-down probe for image input (`flipProbe`), so German photos report `pageRotation: 180` too.
 - `dewarp` is kept when a page is turned, with its knots in the raster before the turn. Upstream drops it there; the fork's `ocrLinesInPdfSpace()` undoes the turn first and then the row warp, so it needs the knots.
 - The v4.25.31 merge removed `@xmldom/xmldom` with upstream's XML reader, but the fork's source-side Office gold still uses it on purpose (independent of the parser). It is back as a dev dependency. The earlier runs passed only because Node found the package in the main checkout's `node_modules` above the worktree.
+
+### German smoke re-pinned (2026-12-03, scoring baseline change)
+
+The Ministry of Finance republished the August 2026 tax PDF and its XLSX at the same URLs on 2026-10-15 (PDF `1bbaae93…` → `e50a520a…`, XLSX `36dd814e…` → `a60a65b1…`). The originals are not in the Internet Archive, so the pinned gate could not run. With the user's approval the gate now pins the republished files:
+
+- `bench/build-bmf-gold.mjs` and `bench/build-bmf-front-gold.mjs` take the new hashes; their row ranges follow the republished workbook, checked against the PDF text layer (Poppler), not the parser: page 1 body rows 6–48 and total row 50 (46×7 printed), pages 4–11 rows 44–82 with footnotes at 83–84 (they had moved up one row and were being read as a table row). `bench/office-pdf-gold.json` and `bench/bmf-front-gold.json` are regenerated from the workbook.
+- `bench/zero1-german-smoke.mjs`: new PDF hash; the page-7 table is 37 rows; the corporation-tax row is found by its label because page 7 now opens with that data row. The pinned values are the same as before.
+- `tests/bmf-gold-fixture.test.ts` and `tests/bmf-front-gold.test.ts` follow the new gold; `bench/german-native-docling.py` and `bench/pdf-grid-trace.mjs` take the new hash.
+- Result: current main (`3dc0eb6f`) and the v4.25.5 build (`105e1f53`) both pass (front pages 714 aligned values, pages 4–11 2,318 aligned values).
+- Not changed: the 20-document Office/PDF development gate (`bench/office-pdf-manifest.json`, `bench/office-pdf-baseline.json`, `bench/office-cell-provenance-baseline.json`, `bench/bmf-gold-baseline.json`). It still pins the original BMF files and may only be re-recorded on its approved parser commit; its other 18 inputs are not on this machine.

@@ -11,8 +11,8 @@ const input = join(root, "bench/corpus/office-pdf")
 const pdfBytes = await readFile(join(input, "bmf-tax-tables.pdf"))
 const xlsxBytes = await readFile(join(input, "bmf-tax-tables.xlsx"))
 const sha = bytes => createHash("sha256").update(bytes).digest("hex")
-const pdfSha = "1bbaae9366524c2830b52092b9e6a5f9b9bdb5a801402e48dd9e58d32385c4b2"
-const xlsxSha = "36dd814e82b1066493201069cee7c638f9e753e9ea77fc52fd00a8a7d7f64f80"
+const pdfSha = "e50a520a1f711be96e6e2196195339a3f823e3573b0df20726cf8fa2bc77cea6"
+const xlsxSha = "a60a65b1404bbd0da4c5ed1b9eb4d37575b96426893e9e27e7d1a8b05fa4ff05"
 if (sha(pdfBytes) !== pdfSha || sha(xlsxBytes) !== xlsxSha) throw new Error("Official BMF source hash mismatch")
 const sheets = await xlsxSourceCells(xlsxBytes)
 const byName = new Map(sheets.map(sheet => [sheet.name, sheet]))
@@ -20,10 +20,10 @@ const columns = ["F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U"
 const first = columns.slice(0,10), second = columns.slice(10)
 const labelColumns = ["A","B","C","D","E"]
 const pageSpecs = [
-  [4,"5 Länder",5,43,first], [5,"5 Länder",44,83,first],
-  [6,"5 Länder",5,43,second], [7,"5 Länder",44,83,second],
-  [8,"5a Länder",5,43,first], [9,"5a Länder",44,83,first],
-  [10,"5a Länder",5,43,second], [11,"5a Länder",44,83,second],
+  [4,"5 Länder",5,43,first], [5,"5 Länder",44,82,first],
+  [6,"5 Länder",5,43,second], [7,"5 Länder",44,82,second],
+  [8,"5a Länder",5,43,first], [9,"5a Länder",44,82,first],
+  [10,"5a Länder",5,43,second], [11,"5a Länder",44,82,second],
 ]
 
 function displayNumeric(raw) {
@@ -68,7 +68,7 @@ const pages = pageSpecs.map(([page,sheetName,firstRow,lastRow,selected]) => {
   }
   return { page, sheet:sheetName, sourceRowRange:[firstRow,lastRow],
     printedColumnCount:1+selected.length, printedColumns:[{source:"A:E",text:"Steuerart"},...header],
-    rows, expectedFootnotes:page===7||page===11 ? [84,85] : [],
+    rows, expectedFootnotes:page===7||page===11 ? [83,84] : [],
     footerIsOutsideTable:true }
 })
 const gold = {schema_version:"zero1-bmf-pdf-gold.v1",pdf_sha256:pdfSha,xlsx_sha256:xlsxSha,

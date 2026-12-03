@@ -11,12 +11,12 @@ const input=join(root,"bench/corpus/office-pdf")
 const pdfBytes=await readFile(join(input,"bmf-tax-tables.pdf"))
 const workbookBytes=await readFile(join(input,"bmf-tax-tables.xlsx"))
 const sha=bytes=>createHash("sha256").update(bytes).digest("hex")
-const pdfSha="1bbaae9366524c2830b52092b9e6a5f9b9bdb5a801402e48dd9e58d32385c4b2"
-const workbookSha="36dd814e82b1066493201069cee7c638f9e753e9ea77fc52fd00a8a7d7f64f80"
+const pdfSha="e50a520a1f711be96e6e2196195339a3f823e3573b0df20726cf8fa2bc77cea6"
+const workbookSha="a60a65b1404bbd0da4c5ed1b9eb4d37575b96426893e9e27e7d1a8b05fa4ff05"
 if(sha(pdfBytes)!==pdfSha||sha(workbookBytes)!==workbookSha)throw new Error("BMF source hash mismatch")
 const sheets=new Map((await xlsxSourceCells(workbookBytes)).map(sheet=>[sheet.name,sheet]))
 const specs=[
-  {page:1,sheet:"1 Steuerarten",tables:[{headerRows:[4,5],sourceRanges:[[6,49],[51,51]]}]},
+  {page:1,sheet:"1 Steuerarten",tables:[{headerRows:[4,5],sourceRanges:[[6,48],[50,50]]}]},
   {page:2,sheet:"2 Aufteilung",tables:[{headerRows:[4,5],sourceRanges:[[6,55]]}]},
   {page:3,sheet:"3u4 weitere Angaben",tables:[
     {headerRows:[5,6],sourceRanges:[[7,24]]},

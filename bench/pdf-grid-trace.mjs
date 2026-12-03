@@ -29,7 +29,7 @@ const pageRange = option("--pages") ?? "4-11"
 if (!/^\d+-\d+$/.test(pageRange)) throw new Error("--pages must be START-END")
 const [start, end] = pageRange.split("-").map(Number)
 if (start < 1 || end < start) throw new Error("Invalid page range")
-const expectedHash = "1bbaae9366524c2830b52092b9e6a5f9b9bdb5a801402e48dd9e58d32385c4b2"
+const expectedHash = "e50a520a1f711be96e6e2196195339a3f823e3573b0df20726cf8fa2bc77cea6"
 const bytes = await readFile(pdfPath)
 const hash = createHash("sha256").update(bytes).digest("hex")
 if (hash !== expectedHash) throw new Error(`BMF PDF SHA-256 mismatch: ${hash}`)

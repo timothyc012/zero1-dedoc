@@ -31,6 +31,8 @@ Two public, text-layer PDFs were parsed with `ocr:false` and `images:false`. The
 | 2026 August tax tables | [German Federal Ministry of Finance PDF](https://www.bundesfinanzministerium.de/Content/DE/Standardartikel/Themen/Steuern/Steuerschaetzungen_und_Steuereinnahmen/2026-09-22-steuereinnahmen-august-2026.pdf?__blob=publicationFile&v=2), SHA-256 `1bbaae9366524c2830b52092b9e6a5f9b9bdb5a801402e48dd9e58d32385c4b2` | Pages 1–3 remain separate 47×7, 50×7, and 44×7 tables. Page 1's `Lohnsteuer`, `Zölle`, and final `Steuern insgesamt ohne Gemeindesteuern` rows retain all six values in their correct columns; values were compared with the official [XLSX](https://www.bundesfinanzministerium.de/Content/DE/Standardartikel/Themen/Steuern/Steuerschaetzungen_und_Steuereinnahmen/2026-09-22-steuereinnahmen-august-2026-xlxs.xlsx?__blob=publicationFile&v=2). |
 | Solvency forms | [German Ministry of Justice PDF](https://www.gesetze-im-internet.de/normengrafiken/bgbl1_2024/j0414-172_0010.pdf), SHA-256 `9fb138c73c0d7065203e1ed30a90d2febb3a2ab94a980cb31e679ce49f1ddda6` | Full 29-page parse retains each `Formular F.701.01` through `F.705.01` exactly once and a six-column table from page 2. |
 
+2026-12-03 re-pin: the Ministry of Finance republished the tax PDF and its XLSX on 2026-10-15. The smoke now pins the republished PDF (SHA-256 `e50a520a1f711be96e6e2196195339a3f823e3573b0df20726cf8fa2bc77cea6`, page 1 is 46×7) and gold rebuilt from the republished XLSX (`a60a65b1404bbd0da4c5ed1b9eb4d37575b96426893e9e27e7d1a8b05fa4ff05`); see `docs/UPSTREAM.md`. The table above records the original run.
+
 Command after `npm run build`:
 
 ```sh

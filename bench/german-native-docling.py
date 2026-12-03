@@ -7,7 +7,7 @@ from docling.datamodel.accelerator_options import AcceleratorOptions,Accelerator
 from docling.document_converter import DocumentConverter,PdfFormatOption
 
 root=Path(__file__).resolve().parent.parent;path=root/'bench/corpus/office-pdf/bmf-tax-tables.pdf'
-assert hashlib.sha256(path.read_bytes()).hexdigest()=='1bbaae9366524c2830b52092b9e6a5f9b9bdb5a801402e48dd9e58d32385c4b2'
+assert hashlib.sha256(path.read_bytes()).hexdigest()=='e50a520a1f711be96e6e2196195339a3f823e3573b0df20726cf8fa2bc77cea6'
 opts=PdfPipelineOptions(do_ocr=True,do_table_structure=True,ocr_options=RapidOcrOptions(lang=['de']))
 opts.layout_options.model_spec.revision='8f39ad3c0b4c58e9c2d2c84a38465abf757272d8'
 opts.accelerator_options=AcceleratorOptions(num_threads=4,device=AcceleratorDevice.CPU)
