@@ -15,9 +15,9 @@ import { CELL_LINES, CLIP_TABLES, EMPTY_PARTS, FILLER_CELLS, IMAGE_CELLS, PART_C
 import { matchesCompleteSiblingRow, matchesCompleteRubricRow, matchesIndependentRowPair, matchesCompleteContextRow, matchesCompleteAlignedLabelListRow, partialAlignedLabelCells, itemMark, hasNumberedRowSequence } from "./split-row-pattern.js"
 import { CONTACT_HEAD, CONTACT_ROLE } from "./contact-table.js"
 import { markJoinedPages } from "./table-pages.js"
-import { startsNewItem, wrapJoiner, type WrapLexicon } from "./line-wrap.js"
+import { softWrapPair, startsNewItem, wrapJoiner, type WrapLexicon } from "./line-wrap.js"
 import { NO_EDGES, hasOpenCellSeam, joinCellEdges } from "./cell-edges.js"
-import { CELL_EDGES } from "../table/layout-frames.js"
+import { CELL_EDGES, CELL_SOFT_WRAPS, carrySoftWraps, cellParagraphs } from "../table/layout-frames.js"
 
 /** 글 이어짐은 표시 서식이 아니라 실제 글로 판정한다. 출력 칸의 밑줄·취소선은 그대로 둔다. */
 const flowText = (text: string): string => text.replace(/<\/?u>|~~/g, "")
@@ -140,6 +140,7 @@ export function joinSplitParts(prev: IRTable, pcx: number[], curr: IRTable, ccx:
     const lines = CELL_LINES.get(a.cell)
     if (lines) CELL_LINES.set(grid[r][c1], shift ? lines.map(l => ({ ...l, l: l.l + shift, r: l.r + shift })) : lines)
     if (IMAGE_CELLS.has(a.cell)) IMAGE_CELLS.add(grid[r][c1])
+    carrySoftWraps(a.cell, grid[r][c1])
     const edges = CELL_EDGES.get(a.cell)
     if (edges) { CELL_EDGES.set(grid[r][c1], edges); edged = true }
     return true
@@ -491,10 +492,16 @@ function appendCell(a: IRCell, b: IRCell, flows = false, lex?: WrapLexicon): voi
   if (IMAGE_CELLS.has(b)) IMAGE_CELLS.add(a)
   if (a.blocks?.length || b.blocks?.length) {
     const asBlocks = (c: IRCell): IRBlock[] => c.blocks?.length ? c.blocks
-      : c.text.split("\n").map(l => l.trim()).filter(Boolean).map((text): IRBlock => ({ type: "paragraph", text }))
+      : cellParagraphs(c).map((text): IRBlock => ({ type: "paragraph", text }))
     a.blocks = [...asBlocks(a), ...asBlocks(b)]
   }
+  if (b.text.trim() && a.text.trim() && flows && !midWordAcross(a.text, b.text, lex)) {
+    // 칸을 채우고 쪽을 넘은 어절 경계 — 틀을 풀 때 한 문단으로 (CELL_SOFT_WRAPS)
+    const prev = a.text.slice(a.text.lastIndexOf("\n") + 1).trim(), next = b.text.split("\n", 1)[0].trim()
+    if (prev && next && softWrapPair(prev, next)) CELL_SOFT_WRAPS.set(a, new Set([...(CELL_SOFT_WRAPS.get(a) ?? []), prev + "\n" + next]))
+  }
   if (b.text.trim()) a.text = a.text.trim() ? a.text + (flows && midWordAcross(a.text, b.text, lex) ? "" : "\n") + b.text : b.text
+  carrySoftWraps(b, a)
   joinCellEdges(a, b)
 }
 
@@ -643,7 +650,7 @@ function mergeSplitRow(table: IRTable, owner: (Anchor | null)[][], first: number
   // 보였다(허용물질 "12 | 사람의 배설물(오줌만인 경우는 제외한다)" 다음 쪽 "13 | 벌레 등 자연적으로 생긴 유기체")
   const serial = (c: IRCell): number | null => { const t = flowText(c.text).trim(); return /^\d{1,3}$/.test(t) ? +t : null }
   if (pairs.some(([u, d]) => { const a = serial(cell(u)), b = serial(cell(d)); return a !== null && b === a + 1 })) return false
-  if (cut.ruled && hasNumberedRowSequence(table, owner, first)) return false
+  if ((cut.ruled || cut.open) && hasNumberedRowSequence(table, owner, first, cut.open)) return false
   if (cut.ruled && matchesIndependentRowPair(table, owner, first)) return false
   // 글 있는 열 쌍이 둘 이상이면 세로 병합 칸만 넘어가고 행은 새로 시작하는 표(규제영향분석서 "10.영향평가 여부" 옆 "기술영향평가 |
   // 경쟁영향평가 | …" / 다음 쪽 "해당없음 | 해당없음 | …")와 가려야 한다. 쪼개진 행 증거로 쓰는 경우 —

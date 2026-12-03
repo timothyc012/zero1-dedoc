@@ -265,6 +265,7 @@ await parse(buffer, {                   // external OCR (Claude Vision, Tesserac
 - An external OCR function gets the whole page for pages that need OCR, and only the cropped image region for text-free images (charts and the like) on pages whose text layer is intact. The result goes where that image sits, or inside the table cell when the image sits in one (#225).
 - Full external OCR example: [`examples/minicpm-ocr`](../examples/minicpm-ocr) — wires a self-hosted MiniCPM-OCR server (vLLM, SGLang, llama.cpp, Ollama) into `OcrProvider`. The example code owns the network call; kordoc itself never talks to the endpoint. It also ships a timing / page-level CER script.
 - Runs on local CPU with no API key (PP-OCRv5 korean ONNX — all 11,172 precomposed Hangul syllables).
+  To use a GPU, set `KORDOC_ORT_PROVIDERS=auto` (shared by the OCR, formula and PII models; default `cpu`). It tries the platform's GPU EPs in order and falls back to CPU — Windows `dml`→`webgpu`, macOS `webgpu`, Linux x64 `cuda`→`webgpu`, Linux arm64 `cuda`. To pick EPs yourself, list them comma-separated, e.g. `cuda,cpu`. Linux x64 CUDA needs `npm install onnxruntime-node --onnxruntime-node-install=cuda12`; the official Linux arm64 binary has no GPU EP. Results can differ slightly between EPs due to numerical differences.
 - Only pages without a text layer or with a broken one are OCR'd, and table structure is recovered from scans.
 - Model management: `kordoc models --status` (`--export`/`--import` for air-gapped networks).
 - Text in images embedded in HWP/HWPX bodies is read only with `ocr: true`, `"force"` or a function, and is inserted as paragraphs or tables right after that image block
@@ -487,6 +488,27 @@ With `-o`/`-d`, images go to a per-document folder `images/<document name>/` wit
 - Images are stored as-is (only PDF images are re-encoded to PNG) — trust `mimeType` over the extension.
 
 ---
+
+## HTTP API
+
+Run `kordoc serve` with Node.js 24.15 or later. The server listens on `127.0.0.1:8787` by default.
+
+```sh
+kordoc serve
+```
+
+Send one document per request.
+
+```sh
+curl --fail-with-body \
+  -H 'Content-Type: application/octet-stream' \
+  --data-binary @document.hwpx \
+  http://127.0.0.1:8787/v1/parse
+```
+
+The response includes `fileType`, `markdown`, and `warnings`. Add `?blocks=true` to include structured blocks. For background processing, post the same body to `/v1/jobs`. The response includes HTTP 202 and a `Location` header. Send a GET request to that location to check the job and retrieve its result.
+
+Keep the server's SQLite queue and files in a persistent `--data-dir`. When binding to a non-loopback address, set `KORDOC_SERVE_TOKEN` and send it as a bearer token. For limits, retry behavior, and proxy settings, see the [HTTP API reference in Korean](http-api.md).
 
 ## 🤖 MCP Server
 

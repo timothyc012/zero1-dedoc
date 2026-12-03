@@ -32,11 +32,12 @@ import {
 } from "./patcher.js"
 import { previewTextFromBlocks, PREVIEW_IMAGE_NOTE } from "./preview-text.js"
 import { stageCellLines, fixTopLevelLastMark } from "./hwp5-cell-lines.js"
-import { anchorAfter, anchorAfterHost, plainNewText, deleteBodyPara, addBodyPara, type BodyAnchor } from "./hwp5-body-paras.js"
+import { stageTableRows, stageRowOps, rowOpsFromPairs } from "./hwp5-table-rows.js"
+import { anchorAfter, anchorAfterHost, newBlockText, deleteBodyPara, addBodyPara, type BodyAnchor } from "./hwp5-body-paras.js"
 import { findRuns, planRunEdits, prepareFallback } from "./text-fallback.js"
 import { detectFormat } from "../detect.js"
 import {
-  splitMarkdownUnits, alignUnitsEx, alignImageNames, normForMatch, sanitizeText, parseGfmTable, unescapeGfmCell, unescapeGfm, escapeGfm, summarize, isInlineColumnTable, replicateColumnTable,
+  splitMarkdownUnits, alignUnits, alignUnitsEx, alignImageNames, normForMatch, sanitizeText, parseGfmTable, unescapeGfmCell, unescapeGfm, escapeGfm, summarize, isInlineColumnTable, replicateColumnTable,
   replicateTableToHtml, replicateHtmlTable, parseHtmlTable, htmlCellInnerToLines, extractTopLevelTables,
   stripHeadMarker, stripShownHeadMarker, noScriptTags, editedFromVisual, editedFromWideCols, LAYOUT_MODE_MISMATCH,
   removeNoteMarks, noteMarksOf, splitCellNote, planNoteEdits, noteParaEdit, NOTE_TEXT_UNSUPPORTED, type MdUnit,
@@ -166,6 +167,8 @@ export interface ScanTable5 {
   sectionIndex: number
   /** 표 컨트롤을 담은 문단(PARA_HEADER) 레코드 — 표 뒤에 문단을 끼울 자리 */
   hostIdx: number
+  /** HWPTAG_TABLE 레코드 — 행 수·행별 칸 수 */
+  tableIdx: number
   rows: number
   cols: number
   /** "row,col" → 셀 (앵커 좌표 기준) */
@@ -316,7 +319,7 @@ function scanSection(stream: Buffer, sectionIndex: number, compressed: boolean):
       }
       j = k
     }
-    return { sectionIndex, hostIdx: parent[i], rows, cols, cells }
+    return { sectionIndex, hostIdx: parent[i], tableIdx, rows, cols, cells }
   }
 
   // 최상위 표 수집 (다른 tbl 내부에 중첩된 표 제외 — IR 최상위 표 서수와 정렬). 중첩 표는 칸의 tables 로
@@ -450,10 +453,25 @@ export async function patchHwp(
     const b = origBlocks[i], p = paraMap.get(i)?.para
     return b?.type === "paragraph" && b.text && !b.style?.bold && p && p.kind === "body" && scans[p.sectionIndex].records[p.headerIdx].level === 0 ? p : undefined
   }
-  const plainTemplateNear = (i: number): ScanPara5 | undefined => {
+  /** 같은 수준 제목 문단(컨트롤 없는 본문 맨 위) — 가까운 것부터 */
+  const headingTemplateNear = (i: number, level: number): ScanPara5 | undefined => {
+    const ok = (k: number): ScanPara5 | undefined => {
+      const b = origBlocks[k], p = paraMap.get(k)?.para
+      return b?.type === "heading" && (b.level ?? 2) === level && p && p.kind === "body" && scans[p.sectionIndex].records[p.headerIdx].level === 0 && p.ctrlMask === 0 ? p : undefined
+    }
+    for (let d = 0; d < origBlocks.length; d++) {
+      const p = (i - d >= 0 ? ok(i - d) : undefined) ?? ok(i + d + 1)
+      if (p) return p
+      if (i - d < 0 && i + d + 1 >= origBlocks.length) break
+    }
+    return undefined
+  }
+  /** 같은 구역의 가까운 평문 문단. 다른 구역 문단의 레코드 번호로 새 문단 머리·글자 모양을 읽으면 엉뚱한 레코드를 복사한다 */
+  const plainTemplateNear = (i: number, section: number): ScanPara5 | undefined => {
     if (i < 0 || plainBlock(i)) return undefined  // 앞 블록이 평문 문단이면 그 모양 그대로
+    const near = (k: number) => { const p = plainBlock(k); return p?.sectionIndex === section ? p : undefined }
     for (let d = 1; d <= 30; d++) {
-      const p = plainBlock(i + d) ?? plainBlock(i - d)
+      const p = near(i + d) ?? near(i - d)
       if (p) return p
     }
     return undefined
@@ -480,13 +498,24 @@ export async function patchHwp(
       if (p && !coarse && deleteBodyPara(scans[p.sectionIndex], p)) { applied++; bodyEdited.add(scans[p.sectionIndex]); continue }
       skipped.push({ reason: "블록 삭제는 미지원 (v1), 원본 유지", before: summarize(u.raw) })
     } else if (ei !== null) {
-      const text = editedUnits[ei].kind === "text" ? plainNewText(editedUnits[ei].raw) : null
+      // 새 제목 "## 절" — 같은 수준 원문 제목 문단(글자 크기·문단 모양)을 본뜬다. 같은 수준 제목이 없으면 건너뜀
+      const hm = editedUnits[ei].kind === "text" ? /^(#{1,6})\s+(.+)$/.exec(editedUnits[ei].raw.trim()) : null
+      if (hm && anchor && anchor.scan.safe && !coarse) {
+        const nt = newBlockText(hm[2]), tpl = headingTemplateNear(anchorBlock, hm[1].length)
+        if (nt && tpl && tpl.sectionIndex === scans.indexOf(anchor.scan)) {
+          const missed = addBodyPara({ ...anchor, tpl }, nt, charBook)
+          if (missed) skipped.push({ reason: EMPHASIS_NOTE, after: summarize(editedUnits[ei].raw), partial: true })
+          applied++; bodyEdited.add(anchor.scan); continue
+        }
+      }
+      const text = editedUnits[ei].kind === "text" && !hm ? newBlockText(editedUnits[ei].raw) : null
       if (text && anchor && anchor.scan.safe && !coarse) {
-        // 새 평문 문단이 앞 제목·굵은 문단 모양을 물려받으면 제목·굵은 글로 읽힌다 — 가까운 평문 문단 모양으로
-        addBodyPara({ ...anchor, tpl: plainTemplateNear(anchorBlock) ?? anchor.tpl }, text)
+        // 새 문단이 앞 제목·굵은 문단 모양을 물려받으면 제목·굵은 글로 읽힌다 — 가까운 평문 문단 모양으로. 강조 조각은 서식만 다른 글자 모양
+        const missed = addBodyPara({ ...anchor, tpl: plainTemplateNear(anchorBlock, scans.indexOf(anchor.scan)) ?? anchor.tpl }, text, charBook)
+        if (missed) skipped.push({ reason: EMPHASIS_NOTE, after: summarize(editedUnits[ei].raw), partial: true })
         applied++; bodyEdited.add(anchor.scan); continue
       }
-      skipped.push({ reason: text ? "블록 추가: 앞 원문 블록을 못 찾아 미지원" : "블록 추가는 서식 없는 한 줄 글 문단만 지원 (제목·목록·표·강조는 미지원)", after: summarize(editedUnits[ei].raw) })
+      skipped.push({ reason: text ? "블록 추가: 앞 원문 블록을 못 찾아 미지원" : "블록 추가는 한 줄 글 문단만 지원 (제목·목록·표·코드·수식·링크는 미지원)", after: summarize(editedUnits[ei].raw) })
     }
   }
   for (const scan of bodyEdited) fixTopLevelLastMark(scan)
@@ -655,11 +684,13 @@ function resolveTableMappings(blocks: IRBlock[], scanTables: ScanTable5[]): Map<
   for (let i = 0; i < blocks.length; i++) {
     const table = blocks[i].table
     if (blocks[i].type !== "table" || !table) continue
+    // IR 은 후행 빈 열을 자른다(#47 기본 계약) — 넘는 열이 모두 빈 칸인 더 넓은 스캔 표도 같은 줄의 후보. 잘린 열은 항상 뒤쪽이라
+    // (행, 열) 좌표가 그대로다. 같은 크기 표를 먼저 찾으면 앞의 빈 열 잘린 짝을 건너뛰어 뒤 표들이 줄줄이 짝을 잃는다
     const cands: number[] = []
     for (let k = si; k < scanTables.length; k++) {
-      if (scanTables[k].rows === table.rows && scanTables[k].cols === table.cols) cands.push(k)
+      const t = scanTables[k]
+      if (t.rows === table.rows && (t.cols === table.cols || (t.cols > table.cols && trailingColsEmpty(t, table.cols)))) cands.push(k)
     }
-    // IR 은 후행 빈 열을 자른다(#47 기본 계약) — 열이 더 많은 스캔 표도 후보. 잘린 열은 항상 뒤쪽이라 (행, 열) 좌표가 그대로다
     if (cands.length === 0) {
       for (let k = si; k < scanTables.length; k++) {
         if (scanTables[k].rows === table.rows && scanTables[k].cols > table.cols) cands.push(k)
@@ -678,6 +709,14 @@ function resolveTableMappings(blocks: IRBlock[], scanTables: ScanTable5[]): Map<
     si = pick + 1
   }
   return result
+}
+
+/** 열 from 이상에서 시작하는 셀이 모두 빈 글인가 */
+function trailingColsEmpty(t: ScanTable5, from: number): boolean {
+  for (const [key, cell] of t.cells) {
+    if (Number(key.slice(key.indexOf(",") + 1)) >= from && normForMatch(cell.paras.map(p => p.rawText).join(" "))) return false
+  }
+  return true
 }
 
 /** 앵커 셀 좌표가 겹치는 셀들의 정규화 텍스트 일치 개수 (표 디스앰비규에이션용) */
@@ -934,13 +973,20 @@ function patchGfmCells(
   scanTable: ScanTable5, orig: OrigUnit, edited: MdUnit, ctx: PatchCtx5,
   skip: (reason: string) => number,
 ): number {
-  const origRows = parseGfmTable(orig.lines)
-  const editedRows = parseGfmTable(edited.lines)
+  let origRows = parseGfmTable(orig.lines)
+  let editedRows = parseGfmTable(edited.lines)
+  // 행 번호(소스맵 행) — 행 더하기·빼기 뒤에는 짝지어진 행만 칸 글을 고친다
+  let rowOf = origRows.map((_, r) => r)
+  let applied = 0
   if (origRows.length !== editedRows.length || origRows.some((r, i) => r.length !== editedRows[i].length)) {
-    return skip("표 구조 변경(행/열 수)은 미지원 (v1)")
+    const rows = origRows.length !== editedRows.length ? stageTableRows(ctx.scans[scanTable.sectionIndex], scanTable, origRows, editedRows, gfmCellToPlain) : null
+    if (!rows) return skip("표 구조 변경(행/열 수)은 미지원 (v1)")
+    applied += rows.applied
+    rowOf = rows.pairs.map(([o]) => o)
+    editedRows = rows.pairs.map(([, e]) => editedRows[e])
+    origRows = rows.pairs.map(([o]) => origRows[o])
   }
 
-  let applied = 0
   for (let r = 0; r < origRows.length; r++) {
     for (let c = 0; c < origRows[r].length; c++) {
       if (origRows[r][c] === editedRows[r][c]) continue
@@ -948,7 +994,7 @@ function patchGfmCells(
         ctx.skipped.push({ reason, before: summarize(origRows[r][c]), after: summarize(editedRows[r][c]) })
         return 0
       }
-      const cell = scanTable.cells.get(`${r},${c}`)
+      const cell = scanTable.cells.get(`${rowOf[r]},${c}`)
       if (!cell) { cellSkip("병합 영역 셀 — 앵커 셀이 아니므로 미지원"); continue }
 
       // 셀 내 여러 문단은 GFM에서 <br>로 이어진다 — 분할해 각 문단과 1:1 매핑한다.
@@ -1033,7 +1079,7 @@ function patchHtmlCells5Raw(
   if (depth > 8) return skip("중첩표 깊이 초과")
   // 자기검증 — builder 렌더와 동일해야 좌표 신뢰 가능
   if (replicateTableToHtml(table) !== origRaw) return skip("표 좌표 재현 불일치 — 매핑 신뢰 불가")
-  const replica = replicateHtmlTable(table)
+  let replica = replicateHtmlTable(table)
   // 되읽기 대칭 검증 — 셀 텍스트에 리터럴 '</td>' 등이 있으면 셀 경계가 어긋나 미편집 셀이
   // 잘려 저장될 수 있음. 원문을 되읽어 replica와 대조한다.
   const origRows = parseHtmlTable(origRaw)
@@ -1042,11 +1088,29 @@ function patchHtmlCells5Raw(
       || r.cells.some((c, j) => c.inner !== replica[i].cells[j].inner))) {
     return skip("셀 경계 모호 (리터럴 태그 의심) — 매핑 신뢰 불가")
   }
-  const editedRows = parseHtmlTable(editedRaw)
+  let editedRows = parseHtmlTable(editedRaw)
   if (!editedRows) return skip("편집된 HTML 표 파싱 실패")
-  if (editedRows.length !== replica.length) return skip("표 행 추가/삭제는 미지원 (표 구조 변경)")
-
   let applied = 0
+  if (editedRows.length !== replica.length) {
+    // 행 더하기·빼기 — 사본 행 번호가 소스맵 행 번호와 같은 표만. 새 행은 합친 칸 없이 열 수만큼 글 칸
+    const eds = editedRows
+    const sameRows = replica.length === scanTable.rows && replica.every((row, r) => row.cells.every(c => c.gridR === r))
+    const key = (cells: Array<{ inner: string }>) => cells.map(c => c.inner).join("\u0001")
+    const plan = sameRows ? rowOpsFromPairs(alignUnits(replica.map(r => key(r.cells)), eds.map(r => key(r.cells))), e => {
+      const row = eds[e].cells
+      if (row.length !== scanTable.cols || row.some(c => c.colSpan !== 1 || c.rowSpan !== 1)) return null
+      const lines = row.map(c => htmlCellInnerToLines(c.inner))
+      if (lines.some(l => l.hadNonText || l.lines.some(t => /!\[|\]\(/.test(t)))) return null
+      // 강조 표지는 걷는다 (새 행 PARA_TEXT 에 "**합계**" 가 글자로 들어갔다). 링크는 GFM 새 행과 같이 건너뛴다
+      return lines.map(l => l.lines.map(t => styledInline(t).plain))
+    }) : null
+    const n = plan ? stageRowOps(ctx.scans[scanTable.sectionIndex], scanTable, plan.ops) : null
+    if (n === null || !plan) return skip("표 행 추가/삭제는 미지원 (표 구조 변경)")
+    applied += n
+    replica = plan.matched.map(([o]) => replica[o])
+    editedRows = plan.matched.map(([, e]) => eds[e])
+  }
+
   for (let r = 0; r < replica.length; r++) {
     if (editedRows[r].cells.length !== replica[r].cells.length) {
       skip(`표 ${r + 1}행 셀 수 변경은 미지원`)

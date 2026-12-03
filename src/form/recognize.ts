@@ -30,10 +30,20 @@ const NUMERIC_VALUE_RE = /^제?\d+(?:[.,]\d+)*[십백천만억조]*(?:원|명|�
 /** 서술형 문장 어미 — 셀에 든 안내 문구를 라벨로 오인하지 않기 위한 컷 */
 const SENTENCE_ENDING_RE = /(?:입니다|합니다|습니다|하세요|십시오|시오|바랍니다|바람|할 것|할것|하며|하고|한다|된다|됨|음|임)$/
 
+/** 서식 항목 번호(원문자 ①~⑳·㉠·㉮): 이름·값 글은 이것으로 시작하지 않는다 */
+const LEADING_ITEM_NO_RE = /^[\u2460-\u2473\u3260-\u326d\u326e-\u327b]\s*/
+
+/** 원문자 번호 항목명 머리 칸("④ 업무비중(%)"). "② ∼ ⑥ (생 략)"·"②ㆍ③" 같은 대비표 범위 표기는 아니다 */
+export function isItemHead(text: string): boolean {
+  const h = text.trim()
+  return LEADING_ITEM_NO_RE.test(h) && h.length <= 30 && !/^\S\s*[∼~ㆍ·,]/.test(h)
+}
+
 /** 라벨처럼 보이는 셀인지 판별 */
 export function isLabelCell(text: string): boolean {
   // 각주 번호/특수문자 제거 후 판별 (예: "등록기준지²" → "등록기준지")
-  const trimmed = text.trim().replace(/[¹²³⁴⁵⁶⁷⁸⁹⁰*※]+$/g, "").trim()
+  // 서식 항목 번호("③ 국 적"·"①성명")도 걷는다
+  const trimmed = text.trim().replace(/[¹²³⁴⁵⁶⁷⁸⁹⁰*※]+$/g, "").replace(LEADING_ITEM_NO_RE, "").trim()
   if (!trimmed || trimmed.length > 30) return false
   // 키워드 매칭
   for (const kw of LABEL_KEYWORDS) {
@@ -87,6 +97,12 @@ export function isBlankValue(text: string): boolean {
  * 바뀌지 않는다 (#145). 다시 채우는 "성명 | 김철수 | 빈칸" 은 행 머리(여러 행에 걸침)도 키워드 라벨도 아니라 값 자리로 둔다
  */
 export function isSubLabelBeside(labelRowSpan: number, text: string, after: string | undefined): boolean {
+  // 여러 행에 걸친 행 머리 옆 번호 붙은 항목명·키워드 라벨("신청인 | ① 성 명 | (남ㆍ여)", "신청인 (개인) | 성명 (서명 또는 인) | 주민등록번호")은
+  // 옆 칸에 인쇄 글·다음 라벨이 있어도 하위 라벨이다 (#263)
+  if (labelRowSpan > 1 && after !== undefined && isLabelCell(text)) {
+    const c = text.replace(/\s/g, "")
+    if (LEADING_ITEM_NO_RE.test(text.trim()) || (!isBlankValue(after) && c.length <= 15 && [...LABEL_KEYWORDS].some(kw => kw.length > 1 && c.includes(kw)) && isLabelCell(after))) return true // 한 글자 "계"·"반" 은 "도시계획국" 에도 든다
+  }
   if (after === undefined || isBlankValue(text) || !isBlankValue(after) || !isLabelCell(text)) return false
   const compact = text.replace(/\s/g, "")
   return labelRowSpan > 1 || (compact.length <= 15 && [...LABEL_KEYWORDS].some(kw => compact.includes(kw)))
@@ -105,6 +121,13 @@ export function isColumnHeaderRow(heads: string[], below: Array<string | undefin
   if (hs.some(h => !h || h.length > 40 || SENTENCE_ENDING_RE.test(h))) return false
   const blanks = below.filter(b => isBlankValue(b!) || isDatePlaceholder(b!)).length // 날짜 자리표시도 빈 값 칸 (#146)
   if (blanks === below.length) return true
+  // 머리 칸 과반이 원문자 번호 항목명이고 나머지가 짧은 라벨(묶음 머리 "목표 달성도 평가")이면 아래 칸이 채워져 있어도 머리 행이다
+  // ("① 업무명 | ② 성과목표 | ③ 추진일정"). 아래 칸도 번호 항목명이면 칸 안에 적는 서식을 쌓은 것이라 머리 행이 아니다
+  // ("③ 사업자등록번호 | ④ 사업장 소재지" 위아래). 아래 칸이 라벨·빈칸뿐이면 하위 머리("⑪ 폐기물 | ⑮ 운반" 아래 "종류 | 운반자")
+  const items = hs.filter(isItemHead).length
+  if (items >= 2 && items * 2 > hs.length && hs.every(h => isItemHead(h) || (h.length <= 20 && isLabelCell(h)))
+    && below.every(b => !LEADING_ITEM_NO_RE.test(b!.trim()))
+    && !below.every(b => isBlankValue(b!) || isLabelCell(b!))) return true
   return hs.length >= 3 && blanks >= hs.length - 1 && hs.every(h => h.length <= 20 && isLabelCell(h))
 }
 
@@ -127,10 +150,10 @@ export function extractFormFields(blocks: IRBlock[]): FormResult {
     }
   }
 
-  // 인라인 "라벨: 값" 패턴도 검사 (paragraph만 — heading/list는 양식 필드가 아님)
+  // 인라인 "라벨: 값" 패턴도 검사: 문단과, 입력란 줄 꼴의 제목(isFormLabelHeading). 목록은 양식 필드가 아님
   for (const block of blocks) {
-    if (block.type === "paragraph" && block.text) {
-      const inlineFields = extractInlineFields(block.text)
+    if (isInlineFieldBlock(block)) {
+      const inlineFields = extractInlineFields(block.text!)
       fields.push(...inlineFields)
     }
   }
@@ -210,7 +233,7 @@ export function columnHeaderMap(table: IRTable): { heads: Map<number, Map<number
       if (cell && !covered[r - 1][c]) above.push([c, cell])
     }
     if (above.length && above.some(([, a]) => a.rowSpan === 2)
-      && above.every(([, a]) => isLabelCell(a.text) && (a.rowSpan === 2 || (a.rowSpan === 1 && a.colSpan > 1)))) {
+      && above.every(([, a]) => (isLabelCell(a.text) || isItemHead(a.text)) && (a.rowSpan === 2 || (a.rowSpan === 1 && a.colSpan > 1)))) {
       for (const [c, a] of above) if (a.rowSpan === 2) cols.set(c, r - 1)
       tops.add(r - 1)
     }
@@ -218,6 +241,15 @@ export function columnHeaderMap(table: IRTable): { heads: Map<number, Map<number
   }
   return { heads, tops }
 }
+
+/** 번호 하나 붙은 항목명 칸("② 결론 카드"): 값 자리가 아니다. 번호가 여럿이면 고르는 선택지("①필 ②미필 ③면제")라 값이다.
+ *  괄호 안 번호는 계산식이 가리키는 다른 항목이라 세지 않는다("⑦ 공단부담 총액 (②+⑤)") */
+function isLoneItemHead(text: string): boolean {
+  return isItemHead(text) && (text.replace(/[(（][^)）]*[)）]/g, "").match(/[\u2460-\u2473\u3260-\u327b]/g)?.length ?? 0) === 1
+}
+
+/** 그림만 든 칸 글("![image](image_006.jpg)") */
+const IMAGE_ONLY_RE = /^(?:!\[[^\]]*\]\([^)]*\)\s*)+$/
 
 function extractFromTable(table: IRTable): FormField[] {
   const fields: FormField[] = []
@@ -229,6 +261,9 @@ function extractFromTable(table: IRTable): FormField[] {
       const head = heads.get(r)
       if (head) {
         for (const [c, hr] of head) {
+          const below = table.cells[r + 1]?.[c]?.text ?? ""
+          if (isLoneItemHead(below)) continue // 아래 칸이 또 다른 번호 항목명("⑦ 공단부담 총액")이면 값 자리가 아니다
+          if (IMAGE_ONLY_RE.test(below.trim())) continue // 그림만 든 칸은 적는 자리가 아니다(채우면 그림 옆에 글이 들어간다)
           fields.push({ label: table.cells[hr]![c].text.trim().replace(/[:：]\s*$/, ""), value: (table.cells[r + 1]?.[c]?.text ?? "").trim(), row: r + 1, col: c })
         }
         continue
@@ -240,6 +275,9 @@ function extractFromTable(table: IRTable): FormField[] {
         if (!labelCell || !valueCell) continue
         // 행 머리 옆 하위 라벨 칸("신청인 | 상호 또는 법인명칭 | 빈칸")은 값이 아니다 — 채우기도 그 칸에 쓰지 않는다 (#145)
         if (isSubLabelBeside(labelCell.rowSpan, valueCell.text, table.cells[r]?.[c + 1 + valueCell.colSpan]?.text)) continue
+        // 번호 항목명 옆 칸이 또 번호 항목명("① 다발 구역 지도 | ② 결론 카드" 그림 설명 줄)이면 값이 아니다. 채우기도 그 칸을 남의 라벨로 본다(isForeignLabel)
+        if (LEADING_ITEM_NO_RE.test(labelCell.text.trim()) && isLoneItemHead(valueCell.text)) continue
+        if (IMAGE_ONLY_RE.test(valueCell.text.trim())) continue
         if (isLabelCell(labelCell.text)) {
           fields.push({
             label: labelCell.text.trim().replace(/[:：]\s*$/, ""),
@@ -264,7 +302,8 @@ function extractFromTable(table: IRTable): FormField[] {
         for (let c = 0; c < table.cols; c++) {
           const label = headerRow[c]?.text.trim() ?? ""
           const value = table.cells[r]?.[c]?.text.trim() ?? ""
-          if (label && value) {
+          // 아래 칸이 또 번호 항목명이거나 그림뿐이면 값이 아니다(전략 1과 같은 규칙, 칸 안에 적는 번호 항목을 쌓은 서식)
+          if (label && value && !(LEADING_ITEM_NO_RE.test(label) && isLoneItemHead(value)) && !IMAGE_ONLY_RE.test(value)) {
             fields.push({ label, value, row: r, col: c })
           }
         }
@@ -273,6 +312,24 @@ function extractFromTable(table: IRTable): FormField[] {
   }
 
   return fields
+}
+
+/**
+ * 제목으로 나온 입력란 줄: 문단 스타일("개요 3")로 정한 제목은 글자 크기 판정(isFormLabelLine)을 거치지 않아
+ * " 발주기관: 서울특별시 광진구청"·"□ 게재목록 : 10건" 도 제목이 된다. 글머리 기호를 걷고 번호 없이 8자 이하 한글 라벨과
+ * 쌍점으로 시작하는 40자 이하 줄만 받는다("1. 목적: …"·"Ⅲ. 정책 현황:"·"References:" 는 제목 그대로)
+ */
+export function isFormLabelHeading(text: string): boolean {
+  // 기호 글꼴 글머리는 사용자 정의 영역 글자로 온다(U+F06D 등)
+  // 대괄호로 싼 줄("[부서명: 스마트정보과]")도 입력란 줄이다. 닫는 괄호는 값에서 뺀다(scanInlineSegments)
+  const t = text.trim().replace(/^[□■○●◦•▪▸※\-\uE000-\uF8FF\u{F0000}-\u{10FFFF}[【〔]\s*/u, "")
+  const m = /^([가-힣][가-힣 ]{0,10}?)\s*[:：](?!\/\/)/.exec(t)
+  return t.length <= 40 && !!m && m[1].replace(/ /g, "").length <= 8
+}
+
+function isInlineFieldBlock(block: IRBlock): boolean {
+  if (!block.text) return false
+  return block.type === "paragraph" || (block.type === "heading" && isFormLabelHeading(block.text))
 }
 
 function extractInlineFields(text: string): FormField[] {
@@ -318,7 +375,7 @@ const LABEL_TYPE_RULES: Array<[RegExp, FormFieldType]> = [
 
 /** 필드 타입 추론 — 기존 값의 패턴 우선, 없으면 라벨 키워드 */
 export function inferFieldType(label: string, value: string): FormFieldType {
-  if (/[□☑✓✔]/.test(value) || /[□☑✓✔]/.test(label)) return "checkbox"
+  if (/[□☑✓✔]|\[\s*[VvXx✓✔]?\s*\]/.test(value) || /[□☑✓✔]|\[\s*[VvXx✓✔]?\s*\]/.test(label)) return "checkbox" // 인쇄된 "[ ]" 도 네모 칸 (#263)
 
   const v = value.trim()
   if (v) {
@@ -346,7 +403,8 @@ function isRequiredLabel(label: string): boolean {
 
 /** 값이 비어 있거나 플레이스홀더(밑줄·괄호 빈칸·대시)뿐인지 */
 function isEmptyValue(value: string): boolean {
-  const v = value.trim()
+  // 인쇄된 성별 고르기 표지 "(남ㆍ여)" 는 작성된 값이 아니다 (#263)
+  const v = value.replace(/[(（]\s*남\s*[ㆍ·・,/]\s*여\s*[)）]/g, "").trim()
   if (!v) return true
   return /^[\s_()（）\-—–~.·,]*$/.test(v)
 }
@@ -368,8 +426,8 @@ export function extractFormSchema(blocks: IRBlock[]): FormSchemaResult {
   // extractFormFields는 값 있는 필드만 수집하므로 여기서 보충한다
   const seen = new Set(schemaFields.map(f => normalizeLabel(f.label)))
   for (const block of blocks) {
-    if (block.type !== "paragraph" || !block.text) continue
-    for (const seg of scanInlineSegments(block.text)) {
+    if (!isInlineFieldBlock(block)) continue
+    for (const seg of scanInlineSegments(block.text!)) {
       if (seg.value) continue
       const key = normalizeLabel(seg.label)
       if (seen.has(key)) continue

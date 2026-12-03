@@ -311,6 +311,18 @@ export function startsNewItem(prevText: string, nextText: string): boolean {
 }
 
 /**
+ * 어절 경계 꺾임으로 이어 볼 수 있는 줄쌍인가 — 새 항목 머리·글머리 기호·식 줄이 아니고, "다. " 로 열지 않고(startsNewItem 은 "…하였⏎다."
+ * 때문에 한글 뒤 "다." 를 항목으로 안 보지만, 어절 경계로 꺾였다면 "다." 는 항목 번호다), 앞 줄이 여덟 글자 이상이다
+ */
+export function softWrapPair(prevText: string, nextText: string): boolean {
+  const next = nextText.replace(MARKUP, "").trimStart(), prev = prevText.replace(MARKUP, "").trim()
+  // 글머리 기호·더하기·등호로 여는 줄은 새 항목·식, 수식($…$)이 든 줄쌍은 식 조각(분수 위아래 줄), 앞 줄이 여덟 글자 안 되면 좁은 머리 칸에서 끊어 쓴 낱말("주요⏎경력")일 수 있다
+  // 문장 중간에서 꺾여 "제31조제1항…" 으로 여는 줄은 조문 인용이다 — 조 제목 "제3조(목적)" 은 새 조항
+  const lawRef = /^제\d+(?:조(?:의\d+)?|항|호)(?!\s*\()/.test(next) && !SENTENCE_END.test(prev)
+  return (lawRef || !startsNewItem(prevText, nextText)) && !/^다\.\s/.test(next) && !/^[ㆍ·•∙․○●◦◎□■▪▫◆◇◈▸▹►▻▶▷❍❏❑✓✔➢➤☞※*\-–—+＋=]/.test(next) && !/\$/.test(next + prev) && [...prev].length >= 8
+}
+
+/**
  * 꺾인 자리의 이음 — "" (어절 중간, 붙임) | " " (어절 경계). prevText 는 꺾인 줄, nextText 는 이어지는 줄.
  * 판정 순서와 근거는 머리 주석. 어휘 사전이 없으면(단독 호출) 형태 규칙만 쓴다.
  */

@@ -56,10 +56,28 @@ describe("차트 XML", () => {
     assert.deepEqual(c.series[0].values, ["2.7", "3.2"])
   })
 
+  it("분산형 계열마다 x 가 다르면 x 값마다 한 행에 맞춰 놓는다", () => {
+    const xy = (name: string, xs: string[], ys: string[]) => `<c:ser><c:tx><c:v>${name}</c:v></c:tx>`
+      + `<c:xVal><c:numRef><c:numCache>${pts(xs)}</c:numCache></c:numRef></c:xVal>`
+      + `<c:yVal><c:numRef><c:numCache>${pts(ys)}</c:numCache></c:numRef></c:yVal></c:ser>`
+    const c = parseChartXml(chartXml("", `<c:scatterChart>${xy("가", ["1", "2"], ["10", "20"])}${xy("나", ["2", "3", "3"], ["5", "6", "7"])}</c:scatterChart>`))!
+    assert.deepEqual(c.categories, ["1", "2", "3", "3"])
+    assert.deepEqual(c.series, [{ name: "가", values: ["10", "20", "", ""] }, { name: "나", values: ["", "5", "6", "7"] }])
+  })
+
   it("글 없는 c:title 은 자동 제목: 계열이 하나면 계열 이름", () => {
     const auto = `<c:title><c:overlay val="0"/></c:title>`
     assert.equal(parseChartXml(chartXml(auto, `<c:pieChart>${ser("비율", ["가"], ["1"])}</c:pieChart>`))!.title, "비율")
     assert.equal(parseChartXml(chartXml(auto, `<c:pieChart>${ser("A", ["가"], ["1"])}${ser("B", ["가"], ["2"])}</c:pieChart>`))!.title, undefined)
+  })
+
+  it("파일이 적은 ptCount·idx 가 터무니없이 커도 배열을 그만큼 잡지 않는다", () => {
+    const huge = chartXml("", `<c:barChart><c:barDir val="col"/><c:ser><c:val><c:numRef><c:numCache><c:ptCount val="50000000"/>`
+      + `<c:pt idx="0"><c:v>7</c:v></c:pt><c:pt idx="4294967294"><c:v>9</c:v></c:pt><c:pt idx="1.5"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart>`)
+    const c = parseChartXml(huge)!
+    assert.ok(c.series[0].values.length <= 10_000)
+    assert.equal(c.series[0].values[0], "7")
+    assert.match(blocksToMarkdown([chartBlock(c)]), /\| 1 \| 7 \|/)
   })
 
   it("계열이 없거나 깨진 XML 은 null", () => {

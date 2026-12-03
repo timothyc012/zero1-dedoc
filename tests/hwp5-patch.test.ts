@@ -106,9 +106,12 @@ function table2x2(cells: (string | string[] | null)[][]): Buffer {
   anchorHeader.writeUInt16LE(1, 12)
   anchorHeader.writeUInt16LE(1, 16)
 
-  const tableData = Buffer.alloc(8)
+  // HWP 5.0 명세 TABLE: 속성(4)·행 수·열 수·칸 간격·안 여백(4×2)·행별 칸 수(행×2)·테두리(2)·영역 수(2)
+  const tableData = Buffer.alloc(18 + 2 * 2 + 4)
   tableData.writeUInt16LE(2, 4)
   tableData.writeUInt16LE(2, 6)
+  tableData.writeUInt16LE(2, 18)
+  tableData.writeUInt16LE(2, 20)
 
   const parts = [
     rec(0x42, 0, anchorHeader),
@@ -148,9 +151,12 @@ function tableMerged(headerText: string, leftText: string | null, rightText: str
   anchorHeader.writeUInt16LE(1, 12)
   anchorHeader.writeUInt16LE(1, 16)
 
-  const tableData = Buffer.alloc(8)
+  // HWP 5.0 명세 TABLE: 행별 칸 수(첫 행 병합 1칸, 둘째 행 2칸)·테두리·영역 수 0
+  const tableData = Buffer.alloc(18 + 2 * 2 + 4)
   tableData.writeUInt16LE(2, 4) // rows
   tableData.writeUInt16LE(2, 6) // cols
+  tableData.writeUInt16LE(1, 18)
+  tableData.writeUInt16LE(2, 20)
 
   const parts = [
     rec(0x42, 0, anchorHeader),
@@ -566,6 +572,22 @@ describe("patchHwp — 1열 표 여러 줄 칸(실문서)", { skip: !licDoc }, (
     const r = await patchHwp(hwp, edited)
     assert.equal(r.applied, 1, JSON.stringify(r.skipped))
     assert.deepEqual(r.skipped.filter(s => !s.partial), [])
+  })
+})
+
+const KKP2 = join(dirname(fileURLToPath(import.meta.url)), "..", "bench", "corpus", "korea-kr-pairs2")
+const kkpDoc = existsSync(KKP2) ? readdirSync(KKP2).find(f => f.startsWith("156775878_") && f.endsWith(".hwp")) : undefined
+describe("patchHwp — 끝 빈 열 잘린 표 짝짓기(실문서)", { skip: !kkpDoc }, () => {
+  it("앞 표가 끝 빈 열이 잘려 같은 크기 표를 건너뛰지 않아 뒤 표들 칸도 고친다", async () => {
+    // 3x3(끝 열 비어 IR 3x2) 두 개 뒤에 진짜 3x2 두 개 — 같은 크기 표부터 찾으면 앞 3x2 가 뒤 짝을 가져가 뒤 표 12개가 짝을 잃었다
+    const hwp = new Uint8Array(readFileSync(join(KKP2, kkpDoc!)))
+    const md = parseHwp5Document(Buffer.from(hwp), { layoutTables: "keep" }).markdown
+    assert.ok(md.includes("87,891") && md.includes("(국내 계약액)"), md.slice(0, 400))
+    const edited = md.replace("87,891", "87,892").replace("(국내 계약액)", "(국내 계약 금액)")
+    const r = await patchHwp(hwp, edited)
+    assert.equal(r.applied, 2, JSON.stringify(r.skipped))
+    const out = parseHwp5Document(Buffer.from(r.data!), { layoutTables: "keep" }).markdown
+    assert.ok(out.includes("87,892") && out.includes("(국내 계약 금액)"), out.slice(0, 400))
   })
 })
 
@@ -1108,6 +1130,50 @@ describe("patchHwp — 안전 게이트", () => {
     assert.equal(noop.warnings, undefined)
   })
 
+  it("표 행 더하기·빼기 — 앞 행 칸을 본떠 끼우고, 행 주소·TABLE 행 수를 맞춘다, 짝지어진 행의 칸 고침도 함께", async () => {
+    const hwp = buildHwp([table2x2([["항목", "값"], ["점수", "80"]])])
+    const md = parseHwp5Document(Buffer.from(hwp), { layoutTables: "keep" }).markdown
+    const tableInfo = (data: Uint8Array) => {
+      const recs = readRecords(Buffer.from(CFB.find(CFB.parse(Buffer.from(data)), "/BodyText/Section0").content))
+      const t = recs.find(x => x.tagId === 0x4d)!
+      return { rows: t.data.readUInt16LE(4), rowAddrs: recs.filter(x => x.tagId === 0x48).map(x => x.data.readUInt16LE(10)) }
+    }
+    for (const [edited, want, rows, label] of [
+      [md.replace("| 점수 | 80 |", "| 점수 | 80 |\n| 등급 | 우수 |"), "| 점수 | 80 |\n| 등급 | 우수 |", 3, "끝에 행 더하기"],
+      [md.replace("| 점수 | 80 |", "| 등급 | 우수 |\n| 점수 | 80 |"), "| 등급 | 우수 |\n| 점수 | 80 |", 3, "가운데 행 넣기"],
+      [md.replace("| 점수 | 80 |", "| 점수 | 90 |\n| 등급 | 우수 |"), "| 점수 | 90 |\n| 등급 | 우수 |", 3, "더하며 칸 고치기"],
+    ] as const) {
+      const r = await patchHwp(hwp, edited)
+      assert.ok(r.applied >= 1, `${label}: ${r.applied} ${JSON.stringify(r.skipped)}`)
+      assert.deepEqual(r.skipped, [], label)
+      const out = parseHwp5Document(Buffer.from(r.data!), { layoutTables: "keep" }).markdown
+      assert.ok(out.includes(want), `${label}: ${JSON.stringify(md)} → ${JSON.stringify(out)}`)
+      const t = tableInfo(r.data!)
+      assert.equal(t.rows, rows, `${label}: TABLE 행 수`)
+      assert.deepEqual(t.rowAddrs, Array.from({ length: rows * 2 }, (_, k) => Math.floor(k / 2)), `${label}: 행 주소`)
+    }
+    const three = await patchHwp(hwp, md.replace("| 점수 | 80 |", "| 점수 | 80 |\n| 등급 | 우수 |"))
+    const md3 = parseHwp5Document(Buffer.from(three.data!), { layoutTables: "keep" }).markdown
+    const del = await patchHwp(three.data!, md3.replace("| 점수 | 80 |\n", ""))
+    assert.equal(del.applied, 1)
+    assert.doesNotMatch(parseHwp5Document(Buffer.from(del.data!), { layoutTables: "keep" }).markdown, /점수/)
+    assert.equal(tableInfo(del.data!).rows, 2)
+  })
+
+  it("병합 표(HTML) 행 더하기·빼기 — 머리 행 병합은 그대로, 합친 칸 없는 행을 본뜬다", async () => {
+    const hwp = buildHwp([tableMerged("머리글", "왼쪽", "오른쪽")])
+    const md = parseHwp5Document(Buffer.from(hwp), { layoutTables: "keep" }).markdown
+    assert.match(md, /<tr><td>왼쪽<\/td><td>오른쪽<\/td><\/tr>/)
+    const add = await patchHwp(hwp, md.replace("<tr><td>왼쪽</td><td>오른쪽</td></tr>", "<tr><td>왼쪽</td><td>오른쪽</td></tr>\n<tr><td>새 왼쪽</td><td>새 오른쪽</td></tr>"))
+    assert.equal(add.applied, 1, JSON.stringify(add.skipped))
+    const out = parseHwp5Document(Buffer.from(add.data!), { layoutTables: "keep" }).markdown
+    assert.match(out, /<th colspan="2">머리글<\/th>/)
+    assert.match(out, /<tr><td>왼쪽<\/td><td>오른쪽<\/td><\/tr>\n<tr><td>새 왼쪽<\/td><td>새 오른쪽<\/td><\/tr>/)
+    const del = await patchHwp(add.data!, out.replace("<tr><td>왼쪽</td><td>오른쪽</td></tr>\n", ""))
+    assert.equal(del.applied, 1, JSON.stringify(del.skipped))
+    assert.doesNotMatch(parseHwp5Document(Buffer.from(del.data!), { layoutTables: "keep" }).markdown, /<td>왼쪽<\/td>/)
+  })
+
   it("강제 줄바꿈 든 칸 문단 — 문단 안 두 줄 사이는 그 문단 줄로, 문단 사이는 새 문단, 줄이 다 빠진 문단은 지운다 (#249)", async () => {
     const hwp = buildHwp([table2x2([["항목", "경과"], ["기록", ["첫 줄\n둘째 줄", "셋째 줄"]]])])
     const md = parseHwp5Document(Buffer.from(hwp), { layoutTables: "keep" }).markdown
@@ -1144,11 +1210,13 @@ describe("patchHwp — 안전 게이트", () => {
       [md.replace("\n\n둘째 문단입니다", ""), "가운데 빼기"],
       [md.replace("\n\n셋째 문단입니다", ""), "끝 빼기"],
       [md.replace("둘째 문단입니다", "둘째 문단입니다\n\n[붙임 1] 사업 계획서"), "대괄호 든 평문 더하기"],
+      [md.replace("둘째 문단입니다", "둘째 문단입니다\n\n**굵은** 새 문단입니다"), "굵은 조각 든 새 문단"],
     ] as const) {
       const r = await patchHwp(hwp, edited)
       assert.ok(r.applied >= 1, label)
-      assert.deepEqual(r.skipped, [], label)
-      assert.equal(parseHwp5Document(Buffer.from(r.data!)).markdown.trim(), edited.trim(), label)
+      // 합성 문서는 DocInfo 글자 모양이 없어 굵은 짝을 못 만든다 — 글만 넣고 부분 적용으로 알린다(서식은 실제 문서 시험에서)
+      assert.deepEqual(r.skipped.filter(x => !x.partial), [], label)
+      assert.equal(parseHwp5Document(Buffer.from(r.data!)).markdown.trim().replace(/\*\*/g, ""), edited.trim().replace(/\*\*/g, ""), label)
       const heads = topHeads(r.data!)
       assert.deepEqual(heads.map(h => h.data.readUInt32LE(0) >>> 31), heads.map((_, k) => (k === heads.length - 1 ? 1 : 0)), `${label}: 마지막 문단 표시`)
     }

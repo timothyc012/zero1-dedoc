@@ -13,7 +13,10 @@ import { normForMatch } from "./markdown-units.js"
 import { stageParaPatch } from "./hwp5-para-stage.js"
 import type { ScanCell5, ScanPara5, SectionScan5 } from "./hwp5-patch.js"
 
-const TAG_PARA_HEADER = 0x42, TAG_CHAR_SHAPE = 0x44, TAG_CTRL_HEADER = 0x47
+const TAG_PARA_HEADER = 0x42, TAG_CHAR_SHAPE = 0x44, TAG_CTRL_HEADER = 0x47, TAG_LIST_HEADER = 0x48
+/** newParagraph 가 못 쓰는 글자 — HWP 는 탭(0x09) 등을 8 WCHAR 인라인 컨트롤로 적는데 newParagraph 는 글자를 그대로 쓴다
+ *  (탭 뒤 7글자가 컨트롤 정보로 먹혔다). 고친 문단 경로(stageParaPatch)와 같은 범위 */
+export const NEW_TEXT_CTRL = /[\u0000-\u0009\u000b-\u001f]/
 const LAST = 0x80000000
 
 /** 문단 레코드 묶음 끝(다음 문단·칸 경계) — header 다음부터 레벨이 더 깊은 레코드까지 */
@@ -30,18 +33,25 @@ export interface NewPara { header: Buffer; recs: Array<{ tagId: number; level: n
  * 새 문단 레코드 — tpl 문단의 문단 모양·스타일·첫 글자 모양으로(한글에서 Enter 와 같다). 컨트롤·범위 태그 없음, 줄 나눔 정보 없음
  * (한글이 다시 짠다). 빈 글은 PARA_TEXT 없이 글자 수 1(한글 빈 문단 저장형). 마지막 문단 표시는 호출자가 맞춘다
  */
-export function newParagraph(scan: SectionScan5, tpl: ScanPara5, text: string, level: number): NewPara {
+/** tpl 문단 첫 글자 모양 id */
+export function firstCharShape(scan: SectionScan5, tpl: ScanPara5): number {
+  const d = tpl.charShapeIdx >= 0 ? scan.records[tpl.charShapeIdx].data : null
+  return d && d.length >= 8 ? d.readUInt32LE(4) : 0
+}
+
+export function newParagraph(scan: SectionScan5, tpl: ScanPara5, text: string, level: number, runs?: Array<[number, number]>): NewPara {
   const records = scan.records
-  const shapeId = tpl.charShapeIdx >= 0 && records[tpl.charShapeIdx].data.length >= 8 ? records[tpl.charShapeIdx].data.readUInt32LE(4) : 0
+  const shapeId = firstCharShape(scan, tpl)
   const header = Buffer.from(records[tpl.headerIdx].data)
   header.writeUInt32LE((text ? text.length + 1 : 1) >>> 0, 0)  // 글 + 문단 끝(0x0d)
   header.writeUInt32LE(0, 4)                                    // 컨트롤 없음
   header.writeUInt8(0, 11)                                      // 구역·단·쪽 나누기 없음(앞 문단의 쪽 나누기를 물려받지 않는다)
-  header.writeUInt16LE(1, 12)                                   // 글자 모양 구간 1
+  const pairs = runs?.length ? runs : [[0, shapeId] as [number, number]]
+  header.writeUInt16LE(pairs.length, 12)                        // 글자 모양 구간 수
   header.writeUInt16LE(0, 14)                                   // 범위 태그 없음
   header.writeUInt16LE(0, 16)                                   // 줄 나눔 정보 없음
-  const cs = Buffer.alloc(8)
-  cs.writeUInt32LE(shapeId >>> 0, 4)
+  const cs = Buffer.alloc(pairs.length * 8)
+  pairs.forEach(([pos, id], k) => { cs.writeUInt32LE(pos >>> 0, k * 8); cs.writeUInt32LE(id >>> 0, k * 8 + 4) })
   return {
     header,
     recs: [
@@ -51,10 +61,13 @@ export function newParagraph(scan: SectionScan5, tpl: ScanPara5, text: string, l
   }
 }
 
-/** 문단을 records 의 at 자리 앞에 끼운다(같은 자리에 여럿이면 넣은 차례대로) */
+/** 문단을 records 의 at 자리 앞에 끼운다(같은 자리에 여럿이면 넣은 차례대로, 단 먼저 들어 있는 새 표 행보다는 앞) */
 export function insertParagraph(scan: SectionScan5, at: number, level: number, p: NewPara): void {
   const list = scan.inserts.get(at) ?? []
-  list.push({ tagId: TAG_PARA_HEADER, level, data: p.header }, ...p.recs)
+  // 같은 자리에 새 표 행(같은 수준 LIST_HEADER 부터)이 먼저 들어 있으면 이 문단은 그 앞 칸의 끝 문단이다.
+  // 뒤에 붙이면 새 행 첫 칸 문단이 되어 칸 문단 수가 어긋난다(행 더하기 + 마지막 칸 줄 더하기)
+  const row = level > 0 ? list.findIndex(r => r.tagId === TAG_LIST_HEADER && r.level === level) : -1
+  list.splice(row >= 0 ? row : list.length, 0, { tagId: TAG_PARA_HEADER, level, data: p.header }, ...p.recs)
   scan.inserts.set(at, list)
 }
 
@@ -154,6 +167,7 @@ export function stageCellLines(
     newAfter.set(cur, [...(newAfter.get(cur) ?? []), after[op.j]])
   })
   for (const k of touched) if (!lines[k].length && (hasCtrl(cell.paras[k].headerIdx) || cell.paras[k].guides.length)) return skip("지울 칸 줄에 개체·누름틀이 있어 미지원")
+  for (const texts of newAfter.values()) if (texts.some(t => NEW_TEXT_CTRL.test(t))) return skip("새 칸 줄에 제어문자(탭 등)가 있어 미지원")
 
   // 1) 고친 문단 — 줄은 강제 줄바꿈으로 잇는다
   for (const k of touched) {

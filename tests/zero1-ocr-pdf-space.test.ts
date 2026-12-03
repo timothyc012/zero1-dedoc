@@ -107,6 +107,17 @@ describe("ocrLinesInPdfSpace — 그린 방향(회전 적용) → 회전 전 사
     assert.equal(line.angle, -90)
   })
 
+  it("undoes a half turn (upside-down photo): same raster size, point mirrored through the centre, angle flipped", () => {
+    const [line] = ocrLinesInPdfSpace([page({
+      width: 200, height: 100, scale: 1, pageRotation: 180,
+      lines: [{ text: "line", box: { x: 20, y: 10, w: 40, h: 10 }, confidence: 0.9 }],
+    })])
+    // 돌린 래스터 중심 (40, 15) → 원래 래스터 (160, 85) → 아래 원점 y = 100 − 85
+    assert.deepEqual(center(line), [160, 15])
+    assert.deepEqual([line.bbox.width, line.bbox.height], [40, 10])
+    assert.equal(line.angle, 180)
+  })
+
   it("retains detected page rotation in OCR line metadata", async () => {
     const pageMock = {
       getOriginalSize: () => ({ originalWidth: 40, originalHeight: 60 }),
@@ -133,7 +144,7 @@ describe("ocrLinesInPdfSpace — 그린 방향(회전 적용) → 회전 전 사
   })
 
   it("restores nested block and table geometry without changing order or transforming shared boxes twice", () => {
-    for (const rotation of [90, 270] as const) {
+    for (const rotation of [90, 180, 270] as const) {
       const shared = { page: 1, x: 10, y: 20, width: 30, height: 40 }
       const nested: IRBlock = { type: "paragraph", text: "nested", bbox: shared }
       const blocks: IRBlock[] = [
@@ -145,6 +156,7 @@ describe("ocrLinesInPdfSpace — 그린 방향(회전 적용) → 회전 전 사
       restoreOcrPageOrientation(blocks, rotation, 200, 100)
       const expected = rotation === 90
         ? { page: 1, x: 20, y: 160, width: 40, height: 30 }
+        : rotation === 180 ? { page: 1, x: 160, y: 40, width: 30, height: 40 }
         : { page: 1, x: 40, y: 10, width: 40, height: 30 }
       assert.deepEqual(blocks[0].bbox, expected)
       assert.deepEqual(nested.bbox, expected)

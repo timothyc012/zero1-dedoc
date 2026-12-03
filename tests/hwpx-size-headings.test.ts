@@ -46,3 +46,43 @@ test("본문 크기는 문단 수가 아니라 글자 수로 정한다. 짧은 �
   assert.ok(r.success)
   assert.equal(r.blocks.filter(b => b.type === "heading").length, 3)
 })
+
+test("큰 글자라도 라벨 쌍점 줄(서식 입력란)은 제목으로 올리지 않는다", async () => {
+  const { extractFormSchema } = await import("../src/form/recognize.js")
+  const lines = [p("자문위원 성명:                    작성일자:", 1), p("Ⅲ. 정책 현황:", 1), p("Ⅳ. 추진 계획", 1)]
+  const r = await parse(await hwpx([...lines, ...body].join("")))
+  assert.ok(r.success)
+  assert.deepEqual(r.blocks.filter(b => b.type === "heading").map(b => b.text), ["Ⅲ. 정책 현황:", "Ⅳ. 추진 계획"])
+  const labels = extractFormSchema(r.blocks).fields.map(f => f.label.replace(/\s/g, ""))
+  for (const l of ["성명", "작성일자"]) assert.ok(labels.includes(l), `${l} 없음: ${labels.join(",")}`)
+})
+
+test("값을 채운 입력란 줄(라벨: 값 라벨: 값)도 빈 양식과 같이 문단이다. 괄호 뒤 쌍점 제목은 그대로", async () => {
+  const lines = [
+    p("자문위원 성명: 홍길동          작성일자: 2026. 6. 12.", 1),
+    p("SQL TIPS( 5): DECODE이용사례 (1) : 월별로 집계하는 방법", 1),
+    p("Ⅳ. 추진 계획", 1),
+  ]
+  const r = await parse(await hwpx([...lines, ...body, ...body, ...body].join("")))
+  assert.ok(r.success)
+  assert.deepEqual(r.blocks.filter(b => b.type === "heading").map(b => b.text), ["SQL TIPS( 5): DECODE이용사례 (1) : 월별로 집계하는 방법", "Ⅳ. 추진 계획"])
+})
+
+test("라벨 하나짜리 입력란 줄(성명: · 작성일자: · 성명: 홍길동)도 문단이다. 번호 붙은 쌍점 제목·긴 값은 그대로", async () => {
+  const { extractFormSchema } = await import("../src/form/recognize.js")
+  const lines = [
+    p("성명:", 1),
+    p("작성일자 :", 1),
+    p("연락처: 010-1234-5678", 1),
+    p("1. 목적: 사업 추진", 1),
+    p("Ⅲ. 정책 현황:", 1),
+    p("References:", 1),
+    p("추진 배경: 지역 주민의 생활 불편을 줄이고 행정 서비스 접근성을 높이기 위한 사업", 1),
+  ]
+  const r = await parse(await hwpx([...lines, ...body, ...body, ...body, ...body].join("")))
+  assert.ok(r.success)
+  assert.deepEqual(r.blocks.filter(b => b.type === "heading").map(b => b.text),
+    ["1. 목적: 사업 추진", "Ⅲ. 정책 현황:", "References:", "추진 배경: 지역 주민의 생활 불편을 줄이고 행정 서비스 접근성을 높이기 위한 사업"])
+  const labels = extractFormSchema(r.blocks).fields.map(f => f.label.replace(/\s/g, ""))
+  for (const l of ["성명", "작성일자"]) assert.ok(labels.includes(l), `${l} 없음: ${labels.join(",")}`)
+})

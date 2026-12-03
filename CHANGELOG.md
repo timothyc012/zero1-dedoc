@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Zero1 fork
 
+- Merged upstream Kordoc v4.25.24 → v4.25.31 (2026-11-28) and v4.25.31 → v4.25.40 (2026-12-03): HWP 5.x body/cell-line patch with Myers alignment, charts and SmartArt as tables and lists, embedded Excel in HWP/HWPX, DOCX comments and endnotes, XLS/XLSX memos, shape text and links, PPTX links, then (4.25.32–4.25.40) large-angle photo straightening for image OCR, `KORDOC_ORT_PROVIDERS`, `kordoc serve`, PDF cell line joins and nested one-cell boxes, form-field recognition for circled-number labels, redact of split numbers, HWP patch fixes and dependency security updates. The fork's German v6 crop keeps its oriented-quad path next to upstream's new 180° line crop.
 - German OCR (`ocrLanguage: "de"`, v6 engine) now returns `ocrLineCandidates` and `ocrChars` (character boxes only on boxes within 2° of level), and reads form checkboxes with its own rule: the v6 detector reads a box inside a line box as a space, leaves it outside to the left, or boxes a check mark alone, so the engine looks for box frames (`checkboxFrames`) left of and inside each level line and inserts ☑/□ before a word head. Two synthetic German forms: 19 of 19 boxes and their checked state. 20 other scans and dense tables unchanged. Upstream's touching-line split was not ported: on a table with 23 px line pitch and 30 px glyphs the German engine already reads 0.978 of the cell words (Korean engine 0.733).
 - Merged upstream Kordoc v4.25.5 → v4.25.24 (73 commits: OCR `ocrChars`, perspective dewarp, checkbox reading, split touching multi-line boxes, per-mille; PDF nested-table continuation, cell boxes, cross-page cell word joins, merged header-cell tables, page-border frames, statute word-joining dictionaries; HWPX tracked deletions and print settings; footnote patching). `ocrLinesInPdfSpace()` now also undoes the row dewarp (`dewarp`), so text layers on flattened photo pages stay in place.
 - Merged upstream Kordoc v4.25.0 → v4.25.5 (25 commits: `ocrLineCandidates`, `pageImages`, OcrProvider figure-region OCR and table-cell figures, handwriting rec v1.2.0, `fill -o x.hwp` writing HWP 5, parse-worker async reads, `--layout` guard, opt-in redact person/address model). `ocrLanguage` validation and the German v6 handwriting-fallback rule are kept on top of upstream's new OCR options.
@@ -25,6 +26,112 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Adopted the upstream v4.16.3 image-path confinement fix with Unicode image-name support.
 - Adopted upstream script-tag support for superscript/subscript and PDF two-column author affiliations.
 - Fixed DOCX inline OMML equations so they stay in their original position relative to surrounding runs.
+
+## [4.25.40] - 2026-12-03
+
+### Fixed
+
+- PDF 표: 쪽 경계에 괘선이 없으면 첫 쪽 마지막 행 "9) first obligation" 과 다음 쪽 첫 행 "10) different obligation" 처럼 번호가 다른 독립 행을 한 행으로 합쳤다. 경계 양쪽 두 행씩의 항목 번호가 이어지고 옆 값 열 둘이 행마다 다른 한 줄 값이면 새 행으로 둔다. 실제로 다음 쪽에서 이어지는 행은 전처럼 합친다. 코퍼스 PDF 1,911문서 출력 변화 0 (#264, #265, @lawcroach-afk, @Golden007-prog)
+- DOCX: `w:lvlRestart="0"` 인 하위 목록 수준이 상위 항목이 나올 때마다 처음부터 다시 셌다(다음 상위 항목 아래에서 다시 "a)"). 이 수준은 상위 항목을 지나도 번호를 잇고, 그 수준에 건 `startOverride` 는 그 목록이 그 수준이나 더 깊은 수준을 처음 쓸 때 적용한다. 코퍼스 DOCX 88문서 출력 변화 0 (#262, @LimePencil)
+- 양식 필드 인식: 원문자 번호 머리 칸 사이에 "목표 달성도 평가" 같은 번호 없는 묶음 머리가 섞인 행, 머리가 두 줄인 표(근무평정 서식)도 열 머리로 보고 아래 칸을 값으로 잡는다("③ 추진일정=매월"). 머리 아래 칸이 또 번호 항목명이면 값으로 보지 않는다("⑥ 진료비 총액=⑦ 공단부담 총액" 막음). 기호 글꼴 글머리(사용자 정의 영역 글자)로 시작하는 제목 입력란 줄도 필드로 잡는다. 코퍼스 HWP·HWPX 4,161문서 4.25.39 대비 13문서: 빠진 필드 18(라벨끼리 짝), 새 필드 25
+
+## [4.25.39] - 2026-12-02
+
+### Fixed
+
+- 양식 필드 인식·채우기: 4.25.38 부터 "① 업무명 | ② 성과목표 | ③ 추진일정" 처럼 원문자 번호 머리 칸만 나란한 행에서 옆 머리 칸을 값으로 짝지었다(채우기가 옆 머리 칸 글을 덮을 수 있음). 머리 칸이 모두 원문자 번호 항목명이고 아래 칸이 번호 항목명이 아니며 라벨·빈칸만은 아니면 열 머리 행으로 보고 아래 칸을 값으로 잡는다("② ∼ ⑥ (생 략)" 같은 대비표 표기는 제외). 청구 및 출급증 "⑥ 품명=경유"·"⑨ 청구량=30" 등
+- extractFormSchema: 문단 스타일("개요 N")로 정한 제목은 글자 크기 판정을 거치지 않아 " 발주기관: 서울특별시 광진구청", "□ 게재목록 : 10건" 같은 입력란 줄이 제목이 되면 필드로 잡히지 않았다. 글머리 기호를 걷고 번호 없는 8자 이하 한글 라벨과 쌍점으로 시작하는 40자 이하 제목은 문단처럼 필드로 본다("1. 목적: …"·"Ⅲ. 정책 현황:" 은 아님)
+- 코퍼스 HWP·HWPX 4,161문서 4.25.38 대비 29문서: 빠진 필드 38(전부 번호 머리 = 옆 번호 머리), 새 필드 130
+
+## [4.25.38] - 2026-12-02
+
+### Fixed
+
+- 양식 필드 인식(extractFormSchema)·채우기: "③ 국 적"·"① 성 명" 처럼 원문자 번호가 붙은 항목명을 라벨로 보지 않아 필드가 빠졌다. 여러 행에 걸친 행 머리("신청인") 옆 칸이 번호 붙은 항목명이거나, 두 글자 이상 키워드 라벨이고 그 다음 칸도 라벨이면("신청인 (개인) | 성명 (서명 또는 인) | 주민등록번호") 하위 라벨로 보고 행 머리의 값으로 잡지 않는다. 인쇄된 "(남ㆍ여)" 만 든 값은 빈 값, 인쇄된 "[ ]"·"[V]" 선택지는 checkbox 다. 코퍼스 HWP·HWPX 4,161문서: 타입만 checkbox 로 바뀐 필드 194, 빠진 필드 475(행 머리 = 옆 항목명, 라벨 = 라벨 짝), 새 필드 623(원문자 번호 항목명) (#263)
+- HWPX·HWP 5.x: 큰 글자로 쓴 라벨 하나짜리 서식 입력란 줄("성명:", "성   명 : (인)", "연락처: 010-…")이 글자 크기만으로 제목이 되어 양식 필드 인식이 칸을 잃던 것. 번호·글머리 없이 8자 이하 한글 라벨로 시작하고 값이 비었거나 20자 이하인 줄은 크기만으로 제목이 되지 않는다. "1. 목적: …", "Ⅲ. 정책 현황:", "References:", 값이 긴 줄은 그대로 제목. 코퍼스 HWP·HWPX 4,165문서에서 제목 15줄이 문단으로(서식 입력란과 "붙임: … 1부. 끝."), 새 제목 0
+
+### Security
+
+- 개발 의존성 ws 8.22.0 → 8.23.1 (puppeteer-core 하위, GHSA-37g9-w4hg-h9qr, 자동 pong 응답 무제한으로 메모리 고갈). 배포 패키지에는 들지 않는다
+
+## [4.25.37] - 2026-12-01
+
+### Fixed
+
+- HWPX·HWP 5.x: 값을 채운 서식 입력란 줄("성명: 홍길동   작성일자: 2026. 12. 1.")도 큰 글자면 글자 크기만으로 제목이 되어 양식 필드 인식(extractFormSchema)이 칸을 잃던 것. 라벨 쌍점이 둘 이상인 60자 이하 줄은 크기만으로 제목이 되지 않는다(시각 "14:30", 주소 "https://" 쌍점은 세지 않음). 코퍼스 HWP·HWPX 4,165문서 제목 줄 변화 0
+- 양식 채우기(fillHwpx·CLI·MCP): 값 이름 "주소" 가 "주소" 칸과 앞부분만 같은 "주소지" 칸 두 곳에 들어가면 한 값 여러 칸 막기가 "주소" 를 통째로 거부해 꼭 맞는 칸까지 비었다. 이름이 꼭 맞는 칸이 하나면 그 칸만 채우고 앞부분만 같은 칸은 비워 둔다. 꼭 맞는 칸이 둘 이상이면 예전처럼 거부
+
+### Security
+
+- MCP SDK 하위 의존성 cross-spawn 7.0.6 → 7.1.2 (GHSA-ghv9-86vm-4v8m, Windows 에서 배치 파일 실행 시 명령 주입)
+
+## [4.25.36] - 2026-12-01
+
+### Fixed
+
+- redact: 표 칸에 나눠 적은 번호("| 주민등록번호 | 900101 | - | 1234567 |", 전화 국번·번호 칸 나눔)가 HWPX·HWP 본문과 결과 마크다운에 그대로 남던 것(미리보기 텍스트만 가려 fileHits 는 나왔다). 표 한 행의 칸 글을 이어 칸 경계를 넘는 번호를 찾아 각 칸 글자 자리로 되돌려 가린다. HWPX 는 칸 문단 위치, HWP 5.x 는 칸 주소(행·열)로 칸을 모으고, 결과 마크다운 표 행과 재검사(residual)도 같은 기준이다. 번호 종류 라벨(주민·외국인등록·전화·휴대폰·계좌 등)이 번호 밖의 짧은 칸이거나 번호 첫 칸 앞 글일 때만 받는다(예산서 "○ 휴대용무전기 | 1600 | 1600" 은 그대로). 코퍼스 4,307문서 본문 새 탐지 0
+- redact: @ 양옆을 한 칸씩 띄어 쓴 이메일(hong @ example.com), 빈칸으로 나눈 계좌번호(신한 110 123 456789, 은행 이름·계좌 라벨 바로 뒤일 때만)
+- HWPX·HWP 5.x: 큰 글자로 쓴 서식 입력란 줄("자문위원 성명:      작성일자:")이 글자 크기만으로 제목이 되어, 문단만 보는 양식 필드 인식(extractFormSchema)이 칸을 잃던 것(4.25.23 부터 HWPX). 라벨 쌍점이 둘 이상이고 빈 "라벨:" 로 끝나는 줄은 크기만으로 제목이 되지 않는다. 쌍점으로 끝나는 제목 하나("Ⅲ. 정책 현황:")는 그대로. 코퍼스 HWP·HWPX 4,165문서 제목 줄 변화 0
+
+## [4.25.35] - 2026-12-01
+
+### Fixed
+
+- patch(HWP 5.x): 성공으로 보고하면서 손상된 파일을 쓰던 경우들. 탭 등 제어 문자가 든 새 문단·표 행·칸 줄은 글자를 그대로 써서 탭 뒤 7글자가 인라인 컨트롤로 사라졌다(이제 건너뛰고 알림). 새 본문 문단이 다른 구역 문단의 레코드 번호로 문단 머리·글자 모양을 읽었다(같은 구역 문단만 본뜸). 행 더하기와 그 위 행 마지막 칸 줄 더하기를 함께 하면 줄이 새 행 칸으로 들어가 칸 문단 수가 어긋났다. HTML 표 새 행에 `**합계**` 표지가 글자로 들어갔다(표지를 걷고 링크 행은 건너뜀). 구분선(`---`)이 글 문단으로 들어갔다. 위 행 합친 칸이 모두 덮은 행 뒤에 행을 넣으면 TypeError 가 났다 (#260)
+- 차트(DOCX·XLSX·PPTX): 값 캐시의 `ptCount`·`idx` 를 그대로 배열 길이로 써서 400바이트 차트가 수 GB 를 잡거나 Node 를 강제 종료시켰다. 계열당 1만 점까지 읽는다. PPTX 깨진 차트 파트 하나가 문서 전체를 실패로 만들지 않고 경고만 남긴다(DOCX·XLSX 와 같음). 분산형 차트 계열마다 x 값이 다르면 가장 긴 계열의 x 아래에 다른 계열 값이 들어갔다. x 값마다 한 행에 맞춘다 (#260)
+- XLSX `mc:Fallback` 도형(옛 Excel 용 안내문 "This shape represents a table slicer…")을 본문 글로 내던 것. DOCX 한 문단의 각주와 미주가 서로 덮어쓰던 것, 메모 위치가 런 안 탭을 세지 않고 `w:tabs` 탭 위치 정의를 글자로 세던 것 (#260)
+- redact `--model`: 학습 모델 스팬과 같은 룰의 사전 매치가 겹치면 사전 매치를 버려, 모델 스팬이 짧을 때 동·호수와 이름 끝 글자가 남았다. 두 범위를 합쳐 가린다. `kordoc redact --model a.hwpx b.hwpx` 가 첫 파일을 모델 이름으로 받아 "알 수 없는 모델" 로 끝나던 것 (#260)
+- `kordoc serve`: 요청 하나가 열린 파일 수 한도(EMFILE·ENFILE)에 걸리면 500 을 내고 서버 전체가 멈췄다. 디스크 부족과 같이 503 `CAPACITY` 로 답하고 계속 돈다
+- PDF·OCR: 표 칸 안에 뜬 한 칸 상자(머리 칸 음영, 서식의 한 글자 네모 칸)의 글이 표 뒤 문단으로 빠지던 것. OCR 서식의 한 글자 네모 칸 격자를 차트로 읽지 않고, 가운데가 격자 안인 OCR 글줄은 글자 높이 절반까지 바깥 세로선을 넘어도 칸에 넣으며, 바탕이 어두운 사진은 칸별 바탕 밝기로 괘선을 찾는다. OCR robust 2건 상승(web047 흐림 CER .258 → .204, web068 스캔 .236 → .228), 텍스트층·HWP·표·별표·왕복·OCR·odlocr 문서별 하락 0 (#257, @VerifiedIdiot)
+
+### Changed
+
+- PDF 글리프 정규화가 치환할 문자가 없는 단일 코드 단위는 정규식을 건너뛴다. FCC 512쪽 6.99초 → 6.58초(−5.9%), IPCC 186쪽 4.93초 → 4.12초 (#259, @LimePencil)
+
+### Docs
+
+- 터키어 README(README-TR.md) (#258, @Burakceliks)
+
+## [4.25.34] - 2026-11-30
+
+### Added
+
+- `KORDOC_ORT_PROVIDERS` 환경 변수로 OCR·수식·PII 모델의 onnxruntime 실행 장치(EP)를 고른다. `auto` 는 플랫폼별 GPU EP(Windows `dml`→`webgpu`, macOS `webgpu`, Linux x64 `cuda`→`webgpu`, Linux arm64 `cuda`)를 차례로 시도하고 안 되면 CPU 로 돈다. `cuda,cpu` 처럼 직접 줄 수도 있다. 설정하지 않으면 종전과 같은 CPU 다. 지정한 EP 로 세션을 못 만들면 EP 설정과 원인을 오류에 적는다. CUDA(GB10) 쪽당 12.4초 → 4.3초, CPU 최대 18코어 → 2코어. macOS `auto` 영수증 사진 출력은 CPU 와 같다 (#256, @VerifiedIdiot)
+- 이미지 OCR 이 크게 기울거나 돌려 찍은 사진(영수증 등)을 바로 세운다. 종전 기울기 보정은 ±5° 만 보고 전역 문턱(휘도 128)이라 8° 부터 오른쪽 금액이 다른 줄로 붙었고, 어두운 책상 위 사진은 배경을 글자로 세어 5° 도 못 바로잡았으며, 거꾸로(180°) 찍은 사진은 판정이 없었다. 축소 회색조의 국소 문턱 잉크에서 긴 덩어리(종이 테두리·배경 무늬)를 빼고 글줄 방향을 −90°~90° 전부에서 찾아 넓힌 캔버스로 돌리고, 배경 위 사진이면 글자 영역만 잘라 읽는다. 위아래는 가로로 긴 글상자 몇 개를 그대로·180° 로 읽어 확신도로 가린다(이미지 입력만). 흰 바탕 스캔의 ±5° 안 기울기·눕힌 쪽(90°) 판정은 종전 그대로다
+- 영수증 사진 벤치 `bench/ocr-receipt.mjs`: 합성 영수증 12장(`bench/receipt/make-receipts.mjs`, 가짜 가게·틀린 검증 숫자 사업자번호)을 20가지 사진 조건(4~45° 기울기, 90·180·270° 회전, 어두운·나무 책상 배경, 원근, 조명 얼룩, 흐림, 저해상도, 작게 찍힘)으로 바꿔 CER·글자 재현율·값 적중률(날짜·합계·부가세·사업자번호·승인번호)을 잰다. 처음 15개 조건 평균: 값 적중 49.1% → 100%, CER .5022 → .0660. 뒤에 더한 어려운 조건 5개를 합친 20개 조건 모두 값 60/60. OCR 강건성 11조건 54쪽은 기준선과 같고(사진 처리가 걸린 이미지 0/594), KoOCR 869장도 걸린 이미지 0, 거꾸로 판정 0/833
+
+## [4.25.33] - 2026-11-29
+
+### Fixed
+
+- PDF 칸 꺾인 줄 잇기(4.25.32)의 잘못 이음 두 꼴: 「▸」·「▶」·「◈」·「☞」 등 글머리로 여는 줄을 앞 줄에 이었고, 글자 크기나 글꼴이 바뀌는 줄쌍(굵은 제목 줄 뒤 부제 줄 「…기능 강화⏎지역사회, 인구집단…」)도 이었다. 글머리 목록을 넓히고 앞 줄 끝·뒤 줄 머리의 글자 크기·글꼴이 같을 때만 꺾임으로 본다. 같은 모양 칸 47,076개 대조: 원문 줄바꿈을 띄운 곳 682 → 663, 원문에 없는 줄바꿈 1,627 → 1,686. PDF 글·표·별표·score 는 칸 꺾임 전 기준 대비 하락 0
+
+### Added
+
+- PDF `imagePlacement: "flow"`: 표 칸 상자 안에 놓인 그림은 표 뒤가 아니라 그 칸에 넣는다. 칸 글에 `![image](이름)` 줄, 칸 `blocks` 에 그림 블록을 두어 같은 문서 HWPX 와 같은 꼴이다(감염병 보도자료 모기 그림 표, 카드뉴스 표). 기본값 `"page-end"` 출력은 그대로다
+- `kordoc serve`: HTTP로 문서를 업로드하고 Markdown을 받는다. 단건 파싱과 SQLite에 접수 기록을 남기는 비동기 작업을 지원한다. 서버 재시작 뒤에도 대기 작업을 이어서 처리한다. Node.js 24.15 이상이 필요하다. [사용법](docs/http-api.md)
+
+### Fixed
+
+- PDF 선 격자 칸 병합이 칸을 겹치게 만들던 것: 넓어지는 칸이 위 행에서 세로로 내려온 칸 자리까지 colSpan 을 늘려, 같은 자리 글을 두 칸이 나눠 가지거나 좁은 칸이 문장 가운데 낱말을 가져갔다(수소정책 연구 "인공플랫폼을 건설⏎, 대규" → "건설, 대규 재생에너지" 한 칸). 사이에 세로선이 없으면 내려온 칸을 그 행 앞에서 끊고 넓은 칸이 자리를 가진다. PDF 커버리지 .99803 → .99806(6문서 상승), 글 재현율·정밀도·순서 각 +0.00001(web056 순서 .968 → .979), ODL 055 .98339 → .98383. kats UML 개념도(LibreOffice 가 도형 글을 겹쳐 찍은 영역) 재현율 .99169 → .99167("부분적외선" 이 정답처럼 "부분"·"적외선" 으로 갈림, 같은 문서 띄어쓰기 F1 상승)
+- HWPX·HWP 5.x: 칸 영역(HWPX `hp:cellzone`, HWP 5.x TABLE 레코드 영역 목록) 테두리를 읽는다. 한/글은 영역 테두리를 영역 둘레 변에 긋는데(같은 문서 한/글 PDF 의 점선 바깥 틀, rhwp 렌더와 같은 규칙) 칸 테두리만 봐서, 바깥 틀 안의 행을 보이지 않는 틀로 보고 문단으로 풀었다(감염병 보도자료 모기 그림 표 첫 행, 정책연구 보고서 MELD 점수 표, 일러두기·목차 상자). HWP 5.x 칸 글의 탭·공백 연속은 HWPX 처럼 공백 하나로 접는다. 채점: HWPX 보이는 표 정답(bench/ref)도 같은 정의로 고쳤다(채점 기준 변경, 2026-11-29 승인). PDF 표 exact 2문서 +1, HWPX 표 exact 2문서 +1. 156775701 일러두기 상자는 PDF 가 쪽 테두리 틀로 빼서 PDF 표 cellF1 .956 → .861(받은 하락)
+- patch(HWP 5.x): 끝 열이 빈 표(IR 은 그 열을 자른다)가 크기가 같은 뒤 표보다 앞에 있으면, 같은 크기 표부터 찾느라 앞 짝을 건너뛰어 뒤 표들이 줄줄이 짝을 잃고 칸 고침을 "표 소스맵 매핑 실패"로 건너뛰었다. 넘는 열이 모두 빈 더 넓은 표도 같은 줄의 후보로 놓고 순서대로 맞춘다. 코퍼스 HWP 5.x 200문서 칸·문단 1,058곳 고치기: 반영 872 → 912, 표 매핑 실패 12 → 0(건설업조사 보도자료 표 52개 1:1). roundtrip 벤치 같음
+- `kordoc watch`: 변환·webhook 이 끝나기 전에 같은 파일을 다시 저장하면 새 변경이 로그 없이 버려져 출력이 옛 내용으로 남던 것. 처리 중 들어온 같은 파일은 한 번으로 합쳐 끝난 뒤 다시 처리하고, 그때 디바운스가 남아 있으면 저장이 끝날 때까지 기다린다(webhook 응답 3초 재현 10회 중 10회 → 0회) (#252, @jaewon0502)
+- PDF: `pageImages` 와 사용자 OCR 프로바이더에 넘기는 쪽 그림의 빨강·파랑이 뒤바뀌던 것(PDFium 은 RGBA 를 넘기는데 BGRA 로 보고 바꿨다). 내장 OCR 은 종전 채널 순서를 그대로 받아 인식 결과가 같다(OCR 56문서 현행 main 과 같음). 렌더 버퍼를 복사하지 않고 다시 써 24MP 스캔 내보내기 최대 RSS 640 → 541 MiB (#251, @LimePencil)
+
+## [4.25.32] - 2026-11-28
+
+### Added
+
+- patch(HWP 5.x): 새 본문 문단에 굵게·기울임·취소선·밑줄·첨자 조각을 그대로 넣는다. 조각마다 앞 문단 글자 모양에서 서식 비트만 다른 글자 모양을 고르거나 만든다(DocInfo 를 다시 쓸 수 있을 때). 맞는 모양을 못 구하면 글만 넣고 부분 적용으로 알린다. 종전에는 강조가 든 새 블록을 건너뛰었다. 코퍼스 HWP 5.x 100문서에 굵은 조각 든 문단 넣기: 반영 87·재파싱 굵게 유지 87·rhwp 로 열림 87
+- patch(HWP 5.x): 새 제목("## 절")을 넣는다. 같은 수준의 원문 제목 문단(글자 크기·문단 모양)을 가까운 것부터 본떠, 다시 읽어도 같은 수준 제목이다. 같은 수준 제목이 문서에 없으면 종전대로 건너뛴다. 2,254유닛 보고서에 수준 2·3 새 절 넣기 반영
+- patch(HWP 5.x): 표 행 더하기·빼기. 고치기 전·뒤 행을 맞대어 새 행은 앞 행(없으면 첫 행) 칸을 본떠(칸 머리 사본과 새 문단) 끼우고, 뺀 행은 칸 레코드를 지운다. 행 주소와 TABLE 레코드의 행 수·행별 칸 수를 다시 맞추고, 짝지어진 행의 칸 글 고침은 종전 경로가 같이 한다. 병합 표(HTML 표)도 한다: 머리 행 등 다른 곳의 합친 칸은 그대로 두고, 본뜨는 행·지우는 행에 합친 칸이 없고 위에서 내려오는 행 합치기가 그 경계를 걸치지 않을 때만(병합 머리 행 바로 뒤에 넣으면 뒤 행을 본뜬다). 영역이 든 표는 종전대로 건너뛴다. 종전에는 "표 구조 변경(행/열 수)은 미지원"으로 건너뛰었다. 코퍼스 HWP 5.x 150문서 표: 행 더하기 138 반영(재파싱 일치 137·rhwp 로 열림 138), 행 빼기 138 반영(일치 136·열림 138, 어긋난 셋은 글머리 문단 모양이 새 칸에 따라온 것·지운 행 그림 번호가 당겨진 것), 병합 표 150문서 끝 행 더하기 99 반영(재파싱 일치 99·열림 99, 나머지는 위 행 합치기가 끝 행까지 내려와 새 행 칸 수가 열 수와 달라 건너뜀)
+- PDF: 함초롬바탕(Haansoft Batang) 굵은 가로줄 ━(사설 코드 F080F, ToUnicode 없음)을 글꼴 윤곽 지문으로 되살린다. 별표 계산식의 분수 가로줄이 빠졌다(가축분뇨법 시행령 [별표 1] 글 재현율 0.914 → 1). 60자 넘게 이어진 ━ 는 본문 폭 장식 줄이라 종전대로 지운다(hwp3-sample11 장 머리·쪽 꼬리 줄, 지문만 넣으면 정밀도 0.9995 → 0.970). PDF 글 744문서·표 730·별표 544·score 하락 0, 글 재현율 상승 3문서
+- PDF: 틀 칸을 본문으로 풀 때 칸 폭에 밀려 어절 경계로 꺾인 줄을 한 문단으로 띄어 잇는다. 종전엔 칸 글이 어절 중간 꺾임만 붙이고 어절 경계 꺾임은 줄바꿈으로 남겨, 틀을 풀면 줄마다 문단이 됐다(법령 별표 비고 "…그 중⏎⏎금액이 큰…", 별표 PDF 273문서 중 142문서 636곳). 칸 글은 줄 그대로 두고(쌓인 값 칸 "사무관⏎주무관"과 기하로 못 가른다) 꺾인 줄쌍만 곁정보로 넘겨, 표로 남는 칸은 바뀌지 않는다. 칸을 복제하거나 쪽 넘김으로 잇는 자리(쪽마다 칸 쪼개기·쪽 넘김 표 잇기·칸 이어짐)도 곁정보를 넘기고, 칸을 채우고 쪽을 넘은 어절 경계도 꺾임으로 기록한다. 한글 뒤 "다. " 로 여는 줄은 항목 번호라 잇지 않는다. HWP·HWPX 원문 문단 대조 1,102문서(별표·보도자료): 잘못 끊은 곳 612 → 113, 잘못 이은 곳 127 → 129(가운데 정렬 제목 두 줄). 공백·문단을 걷어 채점하는 벤치(PDF 글·표·별표·score·ODL)는 변화 0
+- PDF: 표로 남는 칸도 칸 폭에 밀려 어절 경계로 꺾인 줄을 마크다운에서 띄어 쓴다(종전엔 꺾일 때마다 `<br>`, 별표 "…웨이퍼 위에 실제 반도체<br>회로를…"). IR 칸 글은 줄 그대로라 칸 판정(쌓인 값 칸·연락처 칸)은 바뀌지 않는다. 앞 줄이 여덟 글자 안 되는 꺾임(좁은 머리 칸 "주요⏎경력"), 글머리 기호(ㆍ·․·○ 등)·더하기·등호로 여는 줄, 수식이 든 줄쌍은 꺾임으로 보지 않는다. 문장 중간에서 꺾여 "제31조제1항…" 으로 여는 줄은 조문 인용이라 잇는다(조 제목 "제3조(목적)" 은 새 조항). HWP·HWPX 원문과 모양이 같은 칸 47,076개 대조: 원문에 없는 줄바꿈 4,866 → 1,682, 원문 줄바꿈을 띄운 곳 513 → 682. PDF 글 벤치 정밀도 상승 4문서·하락 0
+- HWP 3.x: 표 칸 이웃 탐색을 시작 좌표 묶음 단위로 바꿨다. 종전엔 시작 좌표로 정렬한 셀을 2,048개까지만 훑어, 행이 2,048개를 넘는 표의 아래쪽 칸이 같은 열 위쪽 셀에 막혀 오른쪽 이웃을 못 찾고 표 끝까지 합쳐졌다. 손상 파일의 계단형 셀을 막는 상한은 묶음 수로 둔다 (rhwp 4fabb47ae 와 같은 결함, 구현은 따로)
+- HWP 3.x: 사적 기호 7코드(0x2051 ±·0x2053 ×·0x048A ˚·0x223C ∼·0x3151 ‧·0x2F66 ▶·0x2191 ↑)를 버리지 않는다 (rhwp #8912). 괘선 77코드(0x3013~0x305F)는 한컴 변환본이 사적 코드(F0806~F0849·F0308~F0310)로 저장하는데, 아직 표시 문자를 정하지 않은 코드를 새로 내려면 채점 정규화의 PUA 미러도 바꿔야 해 종전대로 둔다
+- HWPX: `<hp:tr>` 이 하나뿐인데 칸 주소가 모두 같은 뒤쪽 행(rowCnt−1 등)을 가리키고 그 행의 열을 빈틈없이 채우는 표는 0행으로 읽는다. 종전엔 저장되지 않은 앞 행이 빈 행으로 생겼다 (rhwp #9451 과 같은 꼴)
 
 ## [4.25.31] - 2026-11-28
 

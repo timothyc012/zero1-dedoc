@@ -149,3 +149,25 @@ Kept from the fork:
 The upstream charts, SmartArt, links, memos, comments, endnotes, HWP patch and OCR updates are included. The superseded `@xmldom/xmldom` dependency was removed with upstream's Rust XML reader.
 
 Not run after this merge: typecheck, unit tests, the fixed German inputs, the public ODL 200-document benchmark, and the Korean regression corpus. Those results remain unverified for this sync.
+
+## Full merge: upstream v4.25.40 (2026-12-03)
+
+Branch `codex/upstream-sync-2026-12-03` starts from the unpushed v4.25.31 merge (`0aa21639`) and merges `upstream/main` `7c74e1b0` (v4.25.40) on top. Fifty-two upstream commits landed: large-angle photo straightening and upside-down detection for image OCR (`pageRotation: 180`), `KORDOC_ORT_PROVIDERS`, `kordoc serve`, PDF cell line joins and one-cell boxes inside table cells, form-field recognition for circled-number labels, redact of numbers split across cells, HWP 5.x patch fixes, chart cache bounds, and dependency security updates.
+
+Seven files conflicted (`CHANGELOG.md`, `README.md`, `package.json`, `package-lock.json`, `src/ocr/{crop,image-ocr,pdf-ocr}.ts`). The policy was unchanged.
+
+Kept from the fork:
+
+- `lineCrop` keeps the German v6 oriented-quad crop for `rot` 0 next to upstream's new 180° crop.
+- `pageRotation` on OCR lines (image and PDF), now also `180`: `OcrPageLines.pageRotation` is `90 | 180 | 270`, `restoreOcrPageOrientation()` and `imageOcrItemsToBlocks()` accept a half turn, and `ocrLinesInPdfSpace()` mirrors line centres through the page centre (new cases in `tests/zero1-ocr-pdf-space.test.ts`).
+- The fork README; the inherited `plugins/kordoc` snapshot reads v4.25.40 (`tests/release-metadata.test.ts` follows it).
+
+Measured on this merge (Node 26.12.0, macOS arm64). These runs also verify the v4.25.31 merge underneath, whose own record lists them as not run:
+
+- The v4.25.31 merge alone: `npm run typecheck` and `npm run build` pass; `npm test` 5,595 tests, 1 failure (the plugin snapshot version expectation).
+- This merge: `npm run typecheck` and `npm run build` pass; `npm test` 5,697 tests, 5,670 pass, 0 fail, 26 skipped, 1 todo (hayro#1810).
+- Public ODL 200-document benchmark against the app's current `dist` (`714c3463`, v4.25.24 base): overall 0.96504 → 0.96504, one document better (`01030000000055` 0.9834 → 0.9838), none worse.
+- German official PDFs (current files; the tax PDF hash is still the republished `e50a520a…`): identical Markdown and identical cells in all 33 tables.
+- Zero1 Office's OCR bridge: five image-only scans and 14 text-layer PDFs identical; the 8% keystone German page changes only heading marks in Markdown (word recall 0.947 → 0.944, line-centre error 0.14 → 0.17 pt median). Upside-down photos (Korean and English engines): detected as `pageRotation: 180`, text identical to the upright photo, text-layer line centres within 0.00 pt. The German v6 engine does not detect upside-down pages (upstream's half-turn probe lives in `engine.ts` only).
+
+Not run: the pinned-hash German smoke (original tax PDF unavailable), the Korean regression corpus (`bench/corpus` absent), and the Python/Java SDK contract tests.

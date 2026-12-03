@@ -10,16 +10,18 @@
 
 > *Korea's document hell is second to none. Built by a civil servant who survived seven years in it.*
 
-kordoc lets AI read and write Korean government documents. It converts HWP 3.x/5.x, HWPX, HWPML, PDF, XLS/XLSX, DOCX, PPTX and images (PNG/JPG/WebP/TIFF/GIF/BMP/AVIF/HEIC/PCX) to Markdown and structured data, and writes HWPX or HWP government documents from Markdown. Use it as a library, CLI or MCP server.
+kordoc lets AI read and write Korean government documents. It converts HWP 3.x/5.x, HWPX, HWPML, PDF, XLS/XLSX, DOCX, PPTX and images (PNG/JPG/WebP/TIFF/GIF/BMP/AVIF/HEIC/PCX) to Markdown and structured data, and writes HWPX or HWP government documents from Markdown. Use it as a library, CLI, HTTP API, or MCP server.
 
-[한국어](README.md) · [Usage guide](docs/usage-en.md) · [Benchmarks](docs/benchmarks-en.md) · [Changelog](CHANGELOG.md)
+[한국어](README.md) · [Türkçe](README-TR.md) · [Usage guide](docs/usage-en.md) · [Benchmarks](docs/benchmarks-en.md) · [Changelog](CHANGELOG.md)
+
+
 
 ![kordoc output for the same statute annex given as HWP, HWPX, PDF and a scanned image](docs/readme-hero.gif)
 
 <sub>Actual output for one statute annex given as HWP, HWPX, PDF and a scanned image. All four read the merged cells (`rowspan`, `colspan`) into the same table structure. OCR turns on automatically for images.</sub>
 
 - 📊 **0.965 overall on the public PDF benchmark**: opendataloader-bench, 200 documents, higher than the 12 parsers on the public leaderboard (as recorded on 2026-09-29; measured on 4.24.50). [Measurement details](docs/benchmarks-en.md#pdf--markdown--opendataloader-bench)
-- 🇰🇷 **100% Korean document table structure match**: all **10,342 visible tables** from 2,424 original HWPX documents. [Validation](#validation)
+- 🇰🇷 **100% Korean document table structure match**: all **10,344 visible tables** from 2,424 original HWPX documents. [Validation](#validation)
 - 🧩 **Published in the Claude plugin directory**: **1,700+ installs** (as of 2026-11-14). Also listed on the official MCP Registry.
 
 If this saves you time, a GitHub ⭐ helps others find it.
@@ -112,13 +114,8 @@ Results use fixed corpora and reference criteria. Measured on: default 4.22.14 (
 
 | Target | Population | Result |
 | --- | --- | --- |
-| 4.25.31 | HWP 5.x patch also adds and removes body paragraphs and lines in cells with forced line breaks. Large-document patch alignment is exact now (Myers). Reads DOCX comments and endnotes, XLSX and XLS cell notes, XLSX and PPTX links, and XLS/XLSX text boxes. Feeding `parse()` output back no longer skips image cells | HWP body paragraphs: 158 added, 145 removed (200 docs) · cell line edits 92 → **98** · notes 0 → **89** (XLSX 20, XLS 69, XLS 69/69 against the converted reference) · links 0 → **185** · skips on an unedited report 68 → **0** · score, formats, roundtrip, annex, gen: 0 drops |
-| 4.25.30 | HWP 5.x patch adds and removes table cell lines (paragraphs) (#249). New lines become new paragraphs with the previous paragraph's shape, and the cell paragraph count and last-paragraph mark are kept in sync | Adding lines to HWP cells: skipped → **applied in place** · 92 corpus HWP 5.x edits: reparse matches 92, opens in rhwp 92 · 5,418 tests, 0 failures |
-| 4.25.29 | patch no longer pushes a value typed into a blank bracket placeholder behind its spaces (#247) and rewrites the preview text from the edited body (#248, fill and sessions too). HWP 5.x cell edits that change the line count are reported as skipped instead of being glued onto the previous line (#249). `<br>` in body paragraphs of generate becomes a line break (#250). DOCX `--charts` also reads charts in table cells and text boxes | Blank bracket: 27 leftover spaces → **0** · deleted lines left in the preview → **gone** · `<br>` in 9 presets: literal → **line break** · roundtrip 75 and gen 5 docs, 0 drops · 5,418 tests, 0 failures |
-| 4.25.28 | `--charts` also reads Excel objects (OLE) in HWP/HWPX as sheet tables. The `charts` option is available in MCP `parse_document` and the Python and Java SDKs. Empty picture frames no longer raise a skipped-image warning | Excel objects in 2 HWP docs: 0 → **3** tables · option on vs off over 4,353 docs: 0 errors, 0 changes outside chart/Excel blocks · default output: score 5,465, formats 146, annex 544 docs, 0 drops · false warnings in 199 HWPX docs → **0** |
-| 4.25.27 | `--charts` (`charts: true`) reads chart data as tables and SmartArt as lists in HWP, HWPX, DOCX, PPTX and XLSX. Chart text used to be dropped. Off by default, so default output is unchanged | 161 docs with chart parts: chart text recall 0.172 → **1**, numbers 0.058 → **1** · 28 HWP/HWPX chart pairs give identical output · default output: score 5,465, formats 146, annex 544 docs, 0 drops |
-| HWPX | 2,424 documents · 10,342 tables | Table structure match **10,342/10,342 · 100%** |
-| HWP 5.x ↔ HWPX | 1,130 pairs · 4,315 tables | Paired-document table structure match **100%** |
+| HWPX | 2,424 documents · 10,344 tables | Table structure match **10,344/10,344 · 100%** |
+| HWP 5.x ↔ HWPX | 1,130 pairs · 4,314 tables | Paired-document table structure match **100%** |
 | HWP 5.x → HWPX conversion | 264 pairs saved by Hangul (232 compared attribute by attribute) | Attribute match **99.21%** · exact **69/232** · text **264/264** · 80 documents checked side by side in Hangul |
 | PDF text | 744 pairs | Character recall **99.887%** · precision **99.685%** · reading order **99.398%** · word-boundary F1 **99.131%** |
 | PDF tables | 708 pairs · 2,331 tables | Detection **99.83%** · structure match **98.24%** · cell F1 **0.9919** |
@@ -135,10 +132,15 @@ Table structure, cell content and visual fidelity are separate metrics. The nest
 
 ## Recent updates
 
-Latest release: **[4.25.31](https://github.com/chrisryugj/kordoc/releases/tag/v4.25.31)** · 2026-11-28
+Latest release: **[4.25.40](https://github.com/chrisryugj/kordoc/releases/tag/v4.25.40)** · 2026-12-03
 
 | Version | What changed | Measured change |
 | --- | --- | --- |
+| 4.25.40 | Fixes PDF tables that merged two different numbered items across a page break, and DOCX sublists that restarted under every parent item despite `w:lvlRestart=0`. Form fields now also cover mixed or two-row circled-number header rows and input lines that start with a symbol-font bullet | Numbered rows across a page break: 4 became 3 → **4** · 1,911 corpus PDFs and 88 DOCX unchanged · 5,530 tests, 0 failures |
+| 4.25.39 | Fixes a 4.25.38 regression where a header row of circled-number labels ("① 업무명 | ② 성과목표") paired each header with the next header; the cell below is now the value. Input lines that come out as style headings ("발주기관: …") are also form fields | Requisition form "⑥ 품명=⑦ 규격" → **"⑥ 품명=경유"** · 29 corpus docs changed (38 wrong pairs removed) · 5,522 tests, 0 failures |
+| 4.25.38 | Form field recognition finds item labels with circled numbers ("③ 국 적"), no longer takes the label beside a group header ("신청인") as its value, and treats printed "[ ]" as a checkbox (#263). Large single-label input lines ("성명:") no longer become headings | Nationality and name fields in the medical permit form **found** (4 HWP/PDF runs) · 15 corpus heading lines changed (all input lines), 0 new headings · 5,520 tests, 0 failures |
+| 4.25.37 | Filled form input lines in large type no longer become headings that hid fields from form recognition. Form filling no longer rejects a value such as "주소" (address) because it also matched a prefix cell "주소지"; only the exactly named cell is filled | Rejected "주소" value → **filled** ("주소지" cell left empty) · 0 heading-line changes across corpus HWP/HWPX docs · 5,515 tests, 0 failures |
+| 4.25.36 | redact masks resident/alien registration and phone numbers split across table cells in each cell (HWPX/HWP body and output markdown), plus spaced emails and space-separated account numbers. Large-font form input lines no longer become headings that hid fields from form recognition | Split-cell numbers left in body → **0** (residual 0) · 0 new detections across 4,307 corpus docs · 0 heading-line changes across 4,165 HWP/HWPX docs · redact gate passed |
 
 See the [changelog](CHANGELOG.md) for earlier releases and details.
 
@@ -161,6 +163,7 @@ Yes. `KORDOC_OFFLINE=1` blocks all outbound traffic, and OCR runs on the local C
 
 ## Documentation and security
 
+- Run `kordoc serve` on Node.js 24.15 or later for single-file parsing and queued jobs. [HTTP API quick start](docs/usage-en.md#http-api)
 - [Usage guide](docs/usage-en.md): complete CLI, MCP tools, APIs and format support
 - [Java SDK](sdk/java/README.md) · [Python SDK](sdk/python/README.md): parse from Java and Python systems through a resident engine worker ([worker protocol](docs/parse-worker-protocol.md), Korean)
 - [Government-document generation](docs/gongmunseo-engine-spec.md) · [Architecture](docs/architecture.md)

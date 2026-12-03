@@ -307,3 +307,20 @@ export function classifyError(err: unknown): ErrorCode {
 export function partExtension(path: string): string {
   return (/\.([A-Za-z0-9]{1,5})$/.exec(path.slice(path.lastIndexOf("/") + 1))?.[1] ?? "bin").toLowerCase()
 }
+
+/**
+ * 서식 입력란 줄: 빈 양식("자문위원 성명:      작성일자:", 라벨 쌍점이 둘 이상이고 빈 「라벨:」로 끝남)과 값을 채운
+ * 양식("자문위원 성명: 홍길동  작성일자: 2026. 6. 12.", 60자 이하 줄에 한글 라벨 바로 뒤 쌍점이 둘 이상).
+ * 양식은 입력란 줄을 큰 글자로 쓰기도 해 글자 크기만으로 제목이 되면 양식 필드 인식(paragraph 만 봄)이 칸을 잃고,
+ * 채우기 전·후 구조도 달라진다. 쌍점으로 끝나는 제목 하나("Ⅲ. 정책 현황:", "References:"), 괄호 뒤 쌍점이 든 제목
+ * ("SQL TIPS( 5): DECODE이용사례 (1) : 월별로")은 그대로 제목이다. 시각(14:30)·주소(https://)의 쌍점은 세지 않는다.
+ */
+export function isFormLabelLine(text: string): boolean {
+  const t = text.trim()
+  const count = (re: RegExp): number => t.match(re)?.length ?? 0
+  if (/[가-힣A-Za-z)\]]\s*[:：]$/.test(t) && count(/[가-힣A-Za-z)\]]\s*[:：](?!\d|\/\/)/g) >= 2) return true
+  if (t.length <= 60 && count(/[가-힣]\s?[:：](?!\d|\/\/)/g) >= 2) return true
+  // 라벨 하나: 번호·글머리 없이 한글 라벨(8자 이하)로 시작해 값이 비었거나 짧은 줄("성명:", "성   명 : (인)", "성명: 홍길동")
+  const one = /^([가-힣][가-힣 ]{0,10}?)\s*[:：](?!\d|\/\/)\s*(.*)$/.exec(t)
+  return !!one && one[1].replace(/ /g, "").length <= 8 && one[2].length <= 20 && !/[:：]/.test(one[2])
+}
