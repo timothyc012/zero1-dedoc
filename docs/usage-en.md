@@ -291,7 +291,7 @@ await parse("printed-scan.pdf", { ocr: true, ocrRec: "printed" })               
   `x₀ = cx + (x−cx)·cosθ − (y−cy)·sinθ`, `y₀ = cy + (x−cx)·sinθ + (y−cy)·cosθ` (apply to the four box corners).
   Pages whose text-line skew differs top to bottom (perspective, e.g. phone photos) are flattened by shearing each row vertically instead of rotating; they carry `dewarp: { cx, knots }`. A perspective page that is also rotated is first rotated by `deskewAngle` and then flattened, so it carries both.
   `knots` are [row y (px), that row's skew θ (degrees, same sign as `deskewAngle`)] pairs, θ(y) is linear between knots and constant beyond the ends. Map back with `x₀ = x`, `y₀ = y + (x − cx)·tan θ(y)` (apply to the four box corners). When both are present, undo this flattening first, then apply the rotation formula above.
-  Pages turned a further 90° (a landscape table photographed sideways) have no `dewarp`.
+  On pages turned further (`pageRotation`: a landscape table photographed sideways, or an upside-down photo) `dewarp` refers to the raster before that turn: undo the turn first, then the row warp (Zero1).
   Orientation correction also sets `pageRotation` (90 or 270 degrees counter-clockwise); dimensions and boxes use the corrected raster (Zero1).
   To undo deskew, row flattening, orientation correction and PDF rotation in one step, use `ocrLinesInPdfSpace(result.ocrLines)` (Zero1).
 - Table cells found from ruling lines or cell clips (scanned and text-layer PDF) carry their box in `cells[r][c].bbox`, in the same units as the table block's `bbox`;

@@ -612,7 +612,7 @@ export interface OcrPageLines {
   /** 글줄 기울기가 위아래로 달라(휴대폰으로 비스듬히 찍은 쪽) 행마다 세로로 밀어 편 쪽.
    *  원근에 회전이 겹치면 deskewAngle 만큼 먼저 돌린 뒤 폅니다. 입력 좌표로는 이 펴기를 먼저 되돌리고 deskewAngle 회전을 나중에 되돌립니다.
    *  knots 는 [행 y(px), 그 행의 기울기 θ(°, deskewAngle 과 같은 뜻)] 이고 θ(y) 는 기준점 사이를 잇는 구간 직선(바깥은 끝 기준점 각)이다.
-   *  입력 좌표로는 x₀ = x, y₀ = y + (x − cx)·tan θ(y) */
+   *  입력 좌표로는 x₀ = x, y₀ = y + (x − cx)·tan θ(y). (Zero1) `pageRotation` 이 있으면 기준점은 그 회전 전 래스터 기준이다 — 회전을 먼저 되돌린 뒤 편다 */
   dewarp?: { cx: number; knots: Array<[number, number]> }
   /** 텍스트층이 있는 쪽이라 그림 영역만 읽었다 — 원본 PDF 좌표를 유지하고 deskewAngle은 0, 그 영역 안 줄만 담긴다 */
   regionsOnly?: true

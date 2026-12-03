@@ -328,8 +328,7 @@ export async function ocrOnePage(
       ({ rgba: upright, width: rw, height: rh } = rotateQuarter(upright, rw, rh, stats.pageRotation));
       [pdfW, pdfH] = [pdfH, pdfW]
       delete stats.pageRotation
-      // 편 기준점은 세우기 전 행 기준이라 세운 래스터 좌표에 맞지 않는다 — 싣지 않는다
-      dewarp = undefined
+      // (Zero1) 편 기준점은 돌리기 전 래스터 기준 그대로 싣는다 — ocrLinesInPdfSpace 가 pageRotation 을 먼저 되돌린 뒤 펴기를 되돌린다
       ruling = detectRulingLines(upright, rw, rh, rh / pdfH)
       items = await recognizeOcrPage(engine!, config, { ...tuning, orientPage: false }, upright, rw, rh, stats,
         [...(ruling.cellDividers ?? []), ...cellEdgeVerticals(ruling)], cellEdgeHorizontals(ruling))

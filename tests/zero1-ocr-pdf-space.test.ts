@@ -118,6 +118,18 @@ describe("ocrLinesInPdfSpace — 그린 방향(회전 적용) → 회전 전 사
     assert.equal(line.angle, 180)
   })
 
+  it("undoes a half turn before the row dewarp, whose knots refer to the raster before the turn (Zero1)", () => {
+    const dewarp = { cx: 100, knots: [[0, 10], [200, 10]] as Array<[number, number]> }
+    const [line] = ocrLinesInPdfSpace([page({
+      width: 201, height: 201, scale: 1, pageRotation: 180, dewarp, view: [0, 0, 201, 201],
+      lines: [{ text: "line", box: { x: 40, y: 95, w: 20, h: 10 }, confidence: 0.9 }],
+    })])
+    // 돌린 래스터 중심 (50, 100) → 돌리기 전 (151, 101) → 펴기 되돌림 y = 101 + 51·tan10° → 아래 원점
+    const oy = 101 + 51 * Math.tan((10 * Math.PI) / 180)
+    assert.deepEqual(center(line), [151, Math.round((201 - oy - 5) * 100) / 100 + 5])
+    assert.equal(line.angle, 170)
+  })
+
   it("retains detected page rotation in OCR line metadata", async () => {
     const pageMock = {
       getOriginalSize: () => ({ originalWidth: 40, originalHeight: 60 }),

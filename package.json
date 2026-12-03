@@ -127,6 +127,7 @@
     "@rhwp/core": "^0.9.0",
     "@types/markdown-it": "^14.1.2",
     "@types/node": "^18.19.130",
+    "@xmldom/xmldom": "0.9.12",
     "libheif-js": "^1.23.5",
     "onnxruntime-node": "^1.24.0",
     "pdfjs-dist": "^4.10.38",

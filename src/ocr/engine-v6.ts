@@ -46,6 +46,9 @@ const ORIENT_TALL_SHARE = 0.6
 const ORIENT_SAMPLE = 12
 const ORIENT_MIN_CONF = 0.7
 const ORIENT_GAIN = 0.1
+/** 거꾸로 판정 — 가로로 긴(폭이 높이의 이 배수 이상) 상자가 이만큼 이상일 때만 본다 (engine.ts 와 같은 값) */
+const FLIP_MIN_BOXES = 4
+const FLIP_WIDE_RATIO = 2
 
 /** 두 줄을 덮은 상자 갈라 다시 읽기 — engine.ts TALL_LINE_RATIO·TALL_LINE_SCORE 와 같은 값 */
 const SPLIT_LINE_RATIO = 1.1
@@ -139,6 +142,20 @@ export class GermanOcrEngine {
         const best = Math.max(m90, m270)
         if (best >= ORIENT_MIN_CONF && best >= m0 + ORIENT_GAIN) {
           stats.pageRotation = m90 >= m270 ? 90 : 270
+          return []
+        }
+      }
+    }
+    // 거꾸로 찍은 사진(이미지 입력, tuning.flipProbe) — engine.ts 와 같은 판정: 가로로 긴 상자 몇 개를 그대로·180° 로 읽어
+    // 뒤집은 쪽이 확실히 더 잘 읽히면 그 각을 적고 돌아간다. 호출측(image-ocr)이 래스터를 뒤집어 다시 부른다
+    if (tuning.flipProbe && stats && detected.length >= FLIP_MIN_BOXES) {
+      const wide = detected.filter(b => b.w >= b.h * FLIP_WIDE_RATIO)
+      if (wide.length >= FLIP_MIN_BOXES) {
+        const sample = [...wide].sort((a, b) => b.w - a.w).slice(0, ORIENT_SAMPLE)
+        const probe = await this.recognizeBoxes(rgba, width, sample.flatMap(box => ([0, 180] as const).map(rot => ({ box, rot }))), t.recBatch, signal)
+        const mean = (k: number) => sample.reduce((sum, _, i) => sum + (probe[i * 2 + k]?.confidence ?? 0), 0) / sample.length
+        if (mean(1) >= ORIENT_MIN_CONF && mean(1) >= mean(0) + ORIENT_GAIN) {
+          stats.pageRotation = 180
           return []
         }
       }
@@ -242,7 +259,7 @@ export class GermanOcrEngine {
   /** 상자마다 펴서 읽는다 — 폭 오름차순으로 묶어 배치(기본 1). DirectML 은 같은 폭끼리만 묶는다(ZERO1_OCR_REC_BATCH).
    *  작업은 {box, rot} — orientPage 판정은 같은 상자를 0·90·270 으로 넘긴다 */
   private async recognizeBoxes(
-    rgba: Uint8Array, pageW: number, jobs: Array<Box | { box: Box; rot: 0 | 90 | 270 }>, batchSize: number, signal?: AbortSignal,
+    rgba: Uint8Array, pageW: number, jobs: Array<Box | { box: Box; rot: 0 | 90 | 180 | 270 }>, batchSize: number, signal?: AbortSignal,
     nBest = 0, alternatives?: number,
   ): Promise<Array<V6Read | null>> {
     const crops = jobs.map(j => "rot" in j ? lineCrop(rgba, pageW, j.box, j.rot) : lineCrop(rgba, pageW, j, 0))

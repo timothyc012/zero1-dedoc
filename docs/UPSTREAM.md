@@ -171,3 +171,9 @@ Measured on this merge (Node 26.12.0, macOS arm64). These runs also verify the v
 - Zero1 Office's OCR bridge: five image-only scans and 14 text-layer PDFs identical; the 8% keystone German page changes only heading marks in Markdown (word recall 0.947 → 0.944, line-centre error 0.14 → 0.17 pt median). Upside-down photos (Korean and English engines): detected as `pageRotation: 180`, text identical to the upright photo, text-layer line centres within 0.00 pt. The German v6 engine does not detect upside-down pages (upstream's half-turn probe lives in `engine.ts` only).
 
 Not run: the pinned-hash German smoke (original tax PDF unavailable), the Korean regression corpus (`bench/corpus` absent), and the Python/Java SDK contract tests.
+
+### After the v4.25.40 merge (2026-12-03)
+
+- The German v6 engine now runs upstream's upside-down probe for image input (`flipProbe`), so German photos report `pageRotation: 180` too.
+- `dewarp` is kept when a page is turned, with its knots in the raster before the turn. Upstream drops it there; the fork's `ocrLinesInPdfSpace()` undoes the turn first and then the row warp, so it needs the knots.
+- The v4.25.31 merge removed `@xmldom/xmldom` with upstream's XML reader, but the fork's source-side Office gold still uses it on purpose (independent of the parser). It is back as a dev dependency. The earlier runs passed only because Node found the package in the main checkout's `node_modules` above the worktree.

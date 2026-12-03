@@ -112,12 +112,11 @@ export async function parseImageDocument(
     [...(ruling.cellDividers ?? []), ...cellEdgeVerticals(ruling)], cellEdgeHorizontals(ruling))
   // 가로 표를 눕혀 찍은 쪽 — 래스터를 세워 괘선부터 다시 읽는다. 블록 좌표는 원본 이미지 방향으로 되돌린다(Zero1)
   const pageRotation = stats.pageRotation
-  let dewarp = deskewed.dewarp
+  const dewarp = deskewed.dewarp
   if (stats.pageRotation) {
     ({ rgba: data, width, height } = rotateQuarter(data, width, height, stats.pageRotation))
     delete stats.pageRotation
-    // 편 기준점은 세우기 전 행 기준이라 세운 래스터 좌표에 맞지 않는다 — 싣지 않는다
-    dewarp = undefined
+    // (Zero1) 편 기준점은 돌리기 전 래스터 기준 그대로 싣는다 — ocrLinesInPdfSpace 가 pageRotation 을 먼저 되돌린 뒤 펴기를 되돌린다
     ruling = detectRulingLines(data, width, height, scale)
     items = await recognizeOcrPage(engine, config, { ...config.tuning, orientPage: false, flipProbe: false }, data, width, height, stats,
       [...(ruling.cellDividers ?? []), ...cellEdgeVerticals(ruling)], cellEdgeHorizontals(ruling))

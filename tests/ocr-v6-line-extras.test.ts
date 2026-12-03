@@ -153,3 +153,56 @@ test("v6 — 서식 체크 칸: 칸 꼴이 없는 x 상자는 글자 그대로",
   markOnlyBoxes(formPage(), W, H, items, new Map([[x, x], [word, word]]))
   assert.deepEqual(items.map(i => i.text), ["x", "AB"])
 })
+
+// 거꾸로 찍은 사진(flipProbe) — 가짜 rec 는 crop 오른쪽 절반에 잉크가 몰리면(= 그대로 읽은 crop 이 거꾸로) 확실하게, 아니면 흐리게 읽는다.
+// 쪽에는 가로로 긴 상자 다섯 개, 잉크는 각 상자 오른쪽 끝에 있다(바로 세우면 왼쪽 = 글 머리)
+function flipEngine(boxes: Array<{ x: number; y: number; w: number; h: number }>) {
+  const dict = ["A", "B"], C = dict.length + 2, T = 4
+  class Tensor { constructor(public type: string, public data: Float32Array, public dims: number[]) {} }
+  return Object.assign(Object.create(GermanOcrEngine.prototype), {
+    sameWidthRecBatch: 1, dict, ort: { Tensor },
+    detect: async () => boxes,
+    rec: {
+      provider: "cpu", inputNames: ["in"], outputNames: ["out"],
+      run: async (feeds: { in: InstanceType<typeof Tensor> }) => {
+        const { data, dims } = feeds.in
+        const [n, , h, w] = dims, p = h * w
+        const probs = new Float32Array(n * T * C)
+        for (let i = 0; i < n; i++) {
+          let left = 0, right = 0
+          for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (data[i * 3 * p + 2 * p + y * w + x] < -0.5) { if (x < w / 4) left++; else right++ }
+          const sure = left > right
+          for (let t = 0; t < T; t++) {
+            for (let c = 0; c < C; c++) probs[(i * T + t) * C + c] = sure ? 0.01 : 0.3
+            probs[(i * T + t) * C + (t % 2 ? 0 : 1)] = sure ? 0.97 : 0.4
+          }
+        }
+        return { out: { data: probs, dims: [n, T, C] } }
+      },
+    },
+  })
+}
+
+function flippedPage(boxes: Array<{ x: number; y: number; w: number; h: number }>) {
+  const rgba = page()
+  for (const b of boxes) for (let y = b.y + 8; y < b.y + b.h - 8; y++) for (let x = b.x + b.w - 40; x < b.x + b.w - 6; x++) {
+    const o = (y * W + x) * 4
+    rgba[o] = rgba[o + 1] = rgba[o + 2] = 0
+  }
+  return rgba
+}
+
+const wideBoxes = [0, 1, 2, 3, 4].map(i => ({ x: 20, y: 4 + i * 22, w: 200, h: 20 }))
+
+test("v6 — 거꾸로 찍은 사진: 180° 로 읽은 쪽이 확실히 나으면 pageRotation 180 을 적고 돌아간다", async () => {
+  const stats = { droppedLowConf: 0 } as { droppedLowConf: number; pageRotation?: number }
+  const items = await flipEngine(wideBoxes).recognizePage(flippedPage(wideBoxes), W, H, stats, { ...DEFAULT_OCR_TUNING, orientPage: false, flipProbe: true })
+  assert.equal(stats.pageRotation, 180)
+  assert.deepEqual(items, [])
+})
+
+test("v6 — 거꾸로 찍은 사진: flipProbe 가 꺼져 있으면(PDF 경로) 돌리지 않는다", async () => {
+  const stats = { droppedLowConf: 0 } as { droppedLowConf: number; pageRotation?: number }
+  await flipEngine(wideBoxes).recognizePage(flippedPage(wideBoxes), W, H, stats, { ...DEFAULT_OCR_TUNING, orientPage: false })
+  assert.equal(stats.pageRotation, undefined)
+})
