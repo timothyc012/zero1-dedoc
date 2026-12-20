@@ -283,11 +283,11 @@ function continuesNumberedRows(prev: IRTable, curr: IRTable): boolean {
   if (!last || !first || last.colSpan !== 1 || first.colSpan !== 1) return false
   const a = last.text.trim(), b = first.text.trim()
   if (!/^\d{1,6}$/.test(a) || !/^\d{1,6}$/.test(b) || Number(b) !== Number(a) + 1) return false
-  // Require a sequence inside a fragment too, not just two adjacent totals.
+  // Require numbering within both fragments to avoid joining unrelated tables.
   const before = prev.cells.at(-2)?.[0]?.text.trim() ?? ""
   const after = curr.cells[1]?.[0]?.text.trim() ?? ""
   return (/^\d{1,6}$/.test(before) && Number(before) + 1 === Number(a))
-    || (/^\d{1,6}$/.test(after) && Number(after) === Number(b) + 1)
+    && (/^\d{1,6}$/.test(after) && Number(after) === Number(b) + 1)
 }
 
 /** 뒤 조각 첫 행에 앞 조각 끝 행까지 걸친 병합 원점과 같은 열·폭의 빈 병합 칸이 있나 */
