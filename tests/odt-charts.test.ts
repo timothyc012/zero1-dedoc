@@ -2,6 +2,9 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import JSZip from "jszip"
 import { parse } from "../src/index.js"
+import { readOdfChart, type OdtChartRangeWork } from "../src/odt/objects.js"
+import { MAX_CHART_SERIES } from "../src/shared/chart-xml.js"
+import { DOMParser } from "../src/xml/dom.js"
 
 const NS = "urn:oasis:names:tc:opendocument:xmlns:"
 const ns = `xmlns:o="${NS}office:1.0" xmlns:t="${NS}text:1.0" xmlns:g="${NS}table:1.0" xmlns:d="${NS}drawing:1.0" xmlns:c="${NS}chart:1.0" xmlns:l="http://www.w3.org/1999/xlink"`
@@ -109,13 +112,20 @@ describe("ODT 차트 (charts)", () => {
   it("계열 상한 밖 계열은 범위를 펼치지 않는다 (계열 20만 개 × 1만 점이 20억 칸을 훑지 않게)", async () => {
     // 압축하면 50KB 남짓인 개체 하나
     const series = `<c:series c:values-cell-range-address="local-table.$B$1:.$B$10000"/>`.repeat(200_000)
-    const file = await archive(frame(), { "Object 1/content.xml": chartXml({ plot: series, rows: row("x", 1) }) })
-    const started = performance.now()
+    const xml = chartXml({ plot: series, rows: row("x", 1) })
+    const file = await archive(frame(), { "Object 1/content.xml": xml })
     const parsed = await ok(file, { charts: true })
-    const elapsed = performance.now() - started
     assert.ok(parsed.warnings?.some(w => w.code === "TRUNCATED_TABLE" && w.message.includes("계열 200000개 가운데 앞 199개")))
-    // 고치기 전 이 맥에서 8초 남짓, 고친 뒤 0.5초 안팎(CI 여유 포함 상한)
-    assert.ok(elapsed < 3000, `${Math.round(elapsed)}ms`)
+    // 경계 바로 다음 계열만 긴 범위로 두어, 상한 밖에서 한 번이라도 펼치면 검출한다.
+    const short = `<c:series c:values-cell-range-address="local-table.$B$1"/>`
+    const extra = `<c:series c:values-cell-range-address="local-table.$B$1:.$B$10000"/>`
+    const probe = chartXml({ plot: short.repeat(MAX_CHART_SERIES) + extra, rows: row("x", 1) })
+    const root = new DOMParser().parseFromString(probe, "text/xml").documentElement
+    assert.ok(root)
+    const work: OdtChartRangeWork = { ranges: 0, cells: 0 }
+    const chart = readOdfChart(root, [], work)
+    assert.equal(chart?.series.length, MAX_CHART_SERIES)
+    assert.deepEqual(work, { ranges: MAX_CHART_SERIES, cells: MAX_CHART_SERIES })
   })
 
   it("차트 글의 $·태그 모양 글자는 본문처럼 이스케이프하고, 행 반복은 점 상한에서 멈춘다", async () => {
