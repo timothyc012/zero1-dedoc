@@ -20,16 +20,18 @@ import JSZip from "jszip"
 import { type GongmunOptions, needsGaejosikAssets, resolveGongmun, usesReportFonts } from "./gongmun.js"
 import { gaejosikBodyWidth, gaejosikSizes } from "./gaejosik.js"
 import { type HwpxTheme, resolveTheme, charVariantBase, charPr } from "./gen-ids.js"
-import { buildPrvText, parseMarkdownToBlocks, beginInlineDoc, endInlineDoc, extractFootnoteDefs } from "./md-runs.js"
+import { buildPrvText, parseMarkdownToBlocks, beginInlineDoc, endInlineDoc, extractFootnoteDefs, resolveScriptRuns, setInlinePics } from "./md-runs.js"
 import { type PageOptions, resolvePage } from "./gen-page.js"
 import { generateContainerXml, generateVersionXml, generateManifest, generateHeaderXml, staticBorderFillNext, staticFontNext } from "./gen-header.js"
 import { computeGongmunFitPlan, precomputeGongmunList } from "./gen-gongmun-fit.js"
-import { blocksToSectionXml, type ChartPart } from "./gen-section.js"
+import { blocksToSectionXml, pageBodyBox, type ChartPart } from "./gen-section.js"
 import { TableBfRegistry } from "./gen-table-bf.js"
+import { takeTableFoldWarning } from "./gen-table-budget.js"
 import { buildProfileRemap, type FormatProfile } from "./gen-profile.js"
 import { docframeActive, docframeCharPrXmls, docframeIds } from "./gen-docframe.js"
 import { levelCharIds, levelFontFaces, levelCharPrXmls } from "./gen-levels.js"
 import { ImageRegistry } from "./gen-image.js"
+import { MD_IMAGE_REF_RE } from "../shared/image-ref.js"
 import { GJ_SUMMARY_FONT, planGaejosikSummary, gaejosikNeedsExtraChars } from "./gen-gaejosik.js"
 import { StyleRegistry } from "./style-registry.js"
 import { buildGongmunSectionV5, usesV5Engine } from "./gen-gongmun.js"
@@ -67,7 +69,7 @@ export interface MarkdownToHwpxOptions {
   page?: PageOptions
   /**
    * 이미지 실데이터 (v4.5.0) — `![alt](url)`의 url을 키로 바이트를 넘기면 BinData에
-   * 실제로 임베드한다 (PNG/JPEG/GIF/BMP, 크기는 96dpi 환산·본문폭 캡). `data:image/...`
+   * 실제로 임베드한다 (PNG/JPEG/GIF/BMP, 크기는 96dpi 환산, 표 칸·본문 폭과 쪽 높이를 넘으면 비례 축소). `data:image/...`
    * URI는 이 맵 없이도 임베드. 바이트가 없는 url은 종전 placeholder 참조 보존.
    */
   images?: Record<string, Uint8Array | ArrayBuffer>
@@ -120,7 +122,7 @@ export async function markdownToHwpx(
   const pasted = cleanPastedMarkdown(markdown)
   if (pasted.removed > 0) options?.warnings?.push(`붙여넣기 흔적 ${pasted.removed}개 정리 (보이지 않는 글자·인용 표시·이스케이프된 굵게)`)
   const { md, defs } = extractFootnoteDefs(pasted.md)
-  beginInlineDoc(defs, options?.inlineMath === true)
+  beginInlineDoc(defs, options?.inlineMath === true, true)
   try {
   // ─── v5 엔진 (기안문·보고서·계획서·통지·회의록) — outline + scheme + StyleRegistry ───
   if (gongmun && usesV5Engine(gongmun.preset)) {
@@ -135,9 +137,14 @@ export async function markdownToHwpx(
     const supplied = options?.images
       ? new Map(Object.entries(options.images).map(([k, v]) => [k, v instanceof Uint8Array ? v : new Uint8Array(v)] as const))
       : undefined
-    const images = new ImageRegistry(supplied)
+    const images = new ImageRegistry(supplied, pageBodyBox(gongmun, page))
+    setInlinePics((url, w) => images.inlineInText(url, w))
     const res = buildGongmunSectionV5(blocks, gongmun, { reg, bfReg, remap, images, page, chartParts }, theme)
     if (options?.warnings) options.warnings.push(...res.warnings)
+    const unplaced = images.unplacedWarning(md)
+    if (unplaced) options?.warnings?.push(unplaced)
+    const tableFold = takeTableFoldWarning()
+    if (tableFold) options?.warnings?.push(tableFold)
     if (remap && remap.tables.length > 0 && remap.tables.every(t => !t.used)) {
       // eslint-disable-next-line no-console
       console.warn(`[kordoc] format profile: 프로필 표 ${remap.tables.length}개가 문서 표와 매칭되지 않아 미적용 (행·열/첫 셀 텍스트 불일치)`)
@@ -154,11 +161,13 @@ export async function markdownToHwpx(
       zip.file("META-INF/container.xml", generateContainerXml())
       zip.file("Contents/content.hpf", generateManifest(chartParts, images.manifestItems(), "gongmun"))
       for (const part of images.parts) zip.file(part.name, part.data)
-      zip.file("Contents/header.xml", headerXml)
-      zip.file("Contents/section0.xml", sectionXml)
-      for (const part of chartParts) zip.file(part.name, part.xml)
-      zip.file("Preview/PrvText.txt", buildPrvText(blocks))
-      return zip.generateAsync({ type: "arraybuffer" })
+      // 글은 바이트로 넘긴다: JSZip 은 문자열을 16KB 조각마다 따로 UTF-8 로 바꿔 경계에 걸린 대리 쌍(이모지·확장 한자)이 U+FFFD 로 깨졌다
+      const scripted = resolveScriptRuns(headerXml, sectionXml)
+      zip.file("Contents/header.xml", Buffer.from(scripted.headerXml, "utf8"))
+      zip.file("Contents/section0.xml", Buffer.from(scripted.sectionXml, "utf8"))
+      for (const part of chartParts) zip.file(part.name, Buffer.from(part.xml, "utf8"))
+      zip.file("Preview/PrvText.txt", Buffer.from(buildPrvText(blocks), "utf8"))
+      return zip.generateAsync({ type: "arraybuffer", compression: "DEFLATE" })
     }
     // 목차 쪽 칸 — 한 번 조판해 장 머리가 그려진 쪽을 넣는다
     return await pack(await fillTocPages(res.xml, pack, options?.warnings))
@@ -168,6 +177,8 @@ export async function markdownToHwpx(
   const richAssets = !!gongmun && needsGaejosikAssets(gongmun)
   // 공문서(개조식·보도자료)는 날짜·금액 묶음 빈칸과 ‘’“” 로 다듬는다 — v5 는 gen-gongmun 이 아웃라인에서 같은 처리
   const blocks = gongmun ? parseMarkdownToBlocks(md).map(polishGongmunBlock) : parseMarkdownToBlocks(md)
+  // 개조식 장 제목 상자·목차·표지는 글자만 담는다: 제목 안 그림은 대체 글로(원문 "![로고](a.png)" 이 찍히던 것)
+  if (gongmun?.preset === "gaejosik") for (const b of blocks) if (b.type === "heading") b.text = b.text?.replace(MD_IMAGE_REF_RE, "$1")
   const gongmunList = gongmun ? precomputeGongmunList(blocks, gongmun) : null
   // 문단식(기호 없는 기사체)이 주된 기관의 보도자료에 □ 항목 원고 — 서식은 그대로 그리고 관행만 알린다
   if (gongmun?.agency?.pressStyle === "para" && gongmunList && [...gongmunList.items.values()].some(it => it.depth === 0)) {
@@ -219,8 +230,13 @@ export async function markdownToHwpx(
     ? new Map(Object.entries(options.images).map(([k, v]) =>
         [k, v instanceof Uint8Array ? v : new Uint8Array(v)] as const))
     : undefined
-  const images = new ImageRegistry(supplied)
+  const images = new ImageRegistry(supplied, pageBodyBox(gongmun, page))
+  setInlinePics((url, w) => images.inlineInText(url, w))
   const sectionXml = blocksToSectionXml(blocks, theme, gongmun, gongmunList, fit, chartParts, bfReg, remap, dfIds, images, page, lvIds, gjSummary, gjChars)
+  const unplaced = images.unplacedWarning(md)
+  if (unplaced) options?.warnings?.push(unplaced)
+  const tableFold = takeTableFoldWarning()
+  if (tableFold) options?.warnings?.push(tableFold)
 
   // 프로필이 있었는데 한 표에도 못 붙었으면 진단 경고 — 매칭은 보수적(불일치=미적용)이라
   // 마크다운을 크게 고쳐 쓴 경우 전멸할 수 있는데, 그걸 조용히 삼키지 않는다. 1회만.
@@ -241,15 +257,18 @@ export async function markdownToHwpx(
   zip.file("META-INF/container.xml", generateContainerXml())
   zip.file("Contents/content.hpf", generateManifest(chartParts, images.manifestItems(), gongmun ? "gongmun" : "default"))
   for (const part of images.parts) zip.file(part.name, part.data)
-  zip.file("Contents/header.xml", generateHeaderXml(theme, gongmun, fit?.variants ?? [], extraBorderFills,
+  // 글은 바이트로 넘긴다: JSZip 은 문자열을 16KB 조각마다 따로 UTF-8 로 바꿔 경계에 걸린 대리 쌍이 U+FFFD 로 깨졌다
+  const scripted = resolveScriptRuns(generateHeaderXml(theme, gongmun, fit?.variants ?? [], extraBorderFills,
     [...(remap?.charPrXmls ?? []), ...dfXmls, ...lvXmls, ...sumXmls, ...gjExtraXmls],
-    gongmunList?.indentVariants ?? [], [...(remap?.fontFaces ?? []), ...lvFonts, ...sumFonts]))
-  zip.file("Contents/section0.xml", sectionXml)
-  for (const part of chartParts) zip.file(part.name, part.xml)
+    gongmunList?.indentVariants ?? [], [...(remap?.fontFaces ?? []), ...lvFonts, ...sumFonts]), sectionXml)
+  zip.file("Contents/header.xml", Buffer.from(scripted.headerXml, "utf8"))
+  zip.file("Contents/section0.xml", Buffer.from(scripted.sectionXml, "utf8"))
+  for (const part of chartParts) zip.file(part.name, Buffer.from(part.xml, "utf8"))
   // Preview/ — 한글 프로그램의 일부 버전(특히 macOS)이 존재 여부를 확인함
-  zip.file("Preview/PrvText.txt", buildPrvText(blocks))
+  zip.file("Preview/PrvText.txt", Buffer.from(buildPrvText(blocks), "utf8"))
 
-  return await zip.generateAsync({ type: "arraybuffer" })
+  // 압축해 싼다(mimetype·version.xml 만 STORE): 압축 없이 싸면 큰 표 문서가 XML 그대로 커졌다(엑셀 873KB → HWPX 115MB, 압축하면 1.6MB)
+  return await zip.generateAsync({ type: "arraybuffer", compression: "DEFLATE" })
   } finally {
     endInlineDoc()
   }

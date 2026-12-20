@@ -14,14 +14,15 @@ Buffer → detectFormat() [매직바이트] → 포맷별 파서 → IRBlock[] �
 
 | 모듈 | 역할 |
 |------|------|
-| `src/index.ts` | 메인 API (`parse`, `parseHwpx`, `parseHwp`, `parseHwp3`, `parsePdf`, `parseXlsx`, `parseDocx`) |
+| `src/index.ts` | 라이브러리 공개 API |
+| `src/parse.ts` | 포맷 판별, 파서 분기, Markdown 후처리. 후처리 옵션(images: false·classifyTables·rowPages·plain·htmlTables·htmlCellLinks·쪽별 pages·signal)은 `parse()` 전용이고 형식별 함수는 파서 옵션만 쓴다. 충돌·틀린 옵션은 둘 다 `rejectedOptions` 로 거절. `signal` 은 파서가 쪽·구역·시트마다 부르는 진행률 콜백 자리(`abortable`)와 파서 앞뒤에서 본다 |
 | `src/types.ts` | IR 타입 (`IRBlock`, `IRTable`, `IRCell`, `ParseResult`), 공통 상수 |
-| `src/utils.ts` | 공용 유틸 (`toArrayBuffer`, `sanitizeError`, `precheckZipSize`, `sanitizeHref`, `classifyError`, `stripDtd`, `safeMin/Max`, `unescapeHtml`, `routeConsoleToStderr`) |
-| `src/detect.ts` | 매직바이트 기반 포맷 감지, `detectZipFormat()`으로 HWPX/XLSX/DOCX/PPTX 구분 |
+| `src/utils.ts` | 공용 유틸 (`toArrayBuffer`, `sanitizeError`, `precheckZipSize`, `sanitizeHref`, `classifyError`, `stripDtd`, `safeMin/Max`, `unescapeHtml`, `routeConsoleToStderr`, `stopFinder`·`charStop`: 앞에서 뒤로 부르는 "다음 멈춤 자리" 찾기, 앞 답을 이어 써 한 번만 훑는다) |
+| `src/detect.ts` | 매직바이트 기반 포맷 감지, `detectZipFormat()`으로 HWPX/XLSX/DOCX/PPTX/ODT 구분. PDF 는 0번 자리 "%PDF" 또는 첫 1024바이트 안 "%PDF-"(`pdfHeaderOffset`, parsePdf 가 그 자리부터 읽는다, HWPML·그림 판별 뒤). `inspectOle2Format` 은 OLE2 를 hwp·xls·ppt 로 갈라 parse 가 그 파서로 보내고, 그 스트림들이 없으면 doc·other-ole2 로 갈라 UNSUPPORTED_FORMAT 으로 돌려보내며, CLI 진행 줄·MCP `detect_format` 은 `UNSUPPORTED_OLE2_LABEL`("지원하지 않는 형식(워드 .doc)" 등)로 보인다(공개 `detectOle2Format` 은 unknown). HWP3 는 서명 30바이트(뒤 7바이트는 표준 값 또는 NUL) |
 | `src/hwpx/parser.ts` | HWPX 파싱 엔트리 (구현은 8모듈로 분리 — 재수출 허브) |
 | `src/hwpx/section-walker.ts` | 섹션 XML 워커 (문단/표/도형 상호재귀 클러스터) |
 | `src/hwpx/styles.ts` | head.xml 스타일/번호매기기 파싱 + 스타일 기반 헤딩 감지 |
-| `src/hwpx/para-heading.ts` | 항목부호 자동번호 포맷 해석 |
+| `src/hwpx/para-heading.ts` | 항목부호 자동번호 포맷 해석. 번호 세기는 `hwp5/numbering.ts` `numberCounts`(처음 쓰는 정의는 앞 정의의 위 수준을 이어받는다, 렌더 `para-number.ts` 도 같이 쓴다) |
 | `src/hwpx/table-build.ts` | TableState → IRTable 구성 |
 | `src/hwpx/images.ts` | 이미지 ref → ZIP 바이너리 해제 (dedupe·ZIP bomb 가드) |
 | `src/hwpx/metadata.ts` | 메타데이터: Dublin Core + `Contents/content.hpf`(제목·지은이·설명·키워드·날짜, HWP5 요약 정보와 같은 필드) |
@@ -51,24 +52,27 @@ Buffer → detectFormat() [매직바이트] → 포맷별 파서 → IRBlock[] �
 | `src/hwpx/md-runs.ts` | 마크다운 블록/인라인 파싱 + run/문단 XML |
 | `src/hwpx/gen-ids.ts` | 생성용 NS/charPr/paraPr id 상수·테마·XML 원자 |
 | `src/hwpx/gen-profile.ts` | 서식 프로필(#41) — 타입·표별 id 리맵(전역 재할당)·borderFill/charPr XML 빌더 + 표 매칭(`takeProfile` — 행·열 필수, anchor_text 우선, 앵커 없으면 table_index=방출순번) |
-| `src/hwpx/extract-profile.ts` | hwpx → FormatProfile 추출 (`hwpxToProfile`) — header/section 원문 파싱, top-level 표만, 첫 셀 anchor_text 포함(스키마 0.2.0) |
-| `src/hwpx/equation.ts` | HWPX 수식 script(HULK) → LaTeX 변환 (hml-equation-parser 포팅) |
+| `src/hwpx/extract-profile.ts` | hwpx → FormatProfile 추출 (`hwpxToProfile`): header/section 원문 파싱, top-level 표만, 첫 셀 anchor_text 포함(스키마 0.2.0). 행·열 수는 선언값(rowCnt·colCnt)을 실제 칸 주소 끝(addr + span)까지로 줄이고 열은 파서 열 상한(MAX_COLS)까지: 열 너비 배열 길이를 선언값 하나가 정하지 않게. ZIP 은 `precheckZipSize` 뒤에 연다 |
+| `src/hwpx/equation.ts` | HWPX 수식 script(HULK) → LaTeX 변환 (hml-equation-parser 포팅). 맨 인자 감싸기는 원자 끝·괄호 짝 표로 세고 감쌀 자리를 개수로 적어 한 번에 편다(`\left…\right` 가 든 5천 토큰 이하 식은 종전 splice 차례) |
+| `src/hwpx/equation-scan.ts` | 수식 뒤 단계(over·root…of·행렬·막대·묶음 괄호) 한 번 훑기: 왼쪽부터 읽으며 열린 괄호 더미의 맨 위를 감싼 묶음으로 쓴다(over 는 결과를 연결 목록으로 쌓는다). 괄호 짝이 어긋나거나 지우는 글에 닫는 괄호·따옴표가 끼면 null, equation.ts 가 종전 단계로(2만 자 넘으면 그 단계를 건너뜀) |
+| `src/math-span.ts` | 수식 스팬 감싸기 공용 `mathSpan`(HWPX·HWP5·HWP3·DOCX·PPTX·PDF 수식 글꼴·분수 막대·수식 OCR·이미지 수식 OCR·틀 표 분수). 아래 구현 주의 |
 | `src/hwpx/equation-generate.ts` | Markdown display math → EqEdit script + `<hp:equation>` XML (equation.ts 토큰맵과 왕복 정합) |
 | `src/hwpx/gongmun.ts` | 공문서 모드 순수 로직 — 항목부호 8단계 시퀀스(가나다·단모음연속·원숫자), 단계별 들여쓰기(`levelIndent`), 단일형제 부호생략, 프리셋 해석(7종 — 기안문·보고서·계획서·통지·회의록·개조식·보도자료), bullet2 ㅇ/○ (v4.0.2) |
 | `src/hwpx/gaejosik.ts` | 개조식(정부 표준 보고서) 순수 로직 — □○-※ 부호·크기 체계·실측 색/기하 상수 (docs/gongmunseo-engine-spec.md (f)장) |
-| `src/hwpx/gongmun-lint.ts` | 공문서 표기법 검수 27룰(편람 — 날짜·시간·금액·붙임·쌍점 등 13 + v4.12.1 금액 한글병기·물결표·두음법칙·외래어·차별표현·"끝." 누락 6 + v4.13.0 하이픈 날짜 1 + v4.20.0 기간 대시·요일·금액 한글 불일치·공공언어·맞춤법·"끝."/붙임 2타 7) + AI 슬롭 2룰(v4.9.0). `parsed: true`(문서를 파싱한 글)는 원고 전용(`rawSource`: 2타·강조 남발) 제외 — generate 경고 채널 + `kordoc lint` (v4.0.1). `END_MARK_MISSING` 은 `{ document: true }`(lint CLI) 에서만. `COLON_SPACE` 는 표 줄 건너뜀(`skipTable` — 법정 서식 라벨 셀 "성 명 :" 은 규칙 대상 아님), `DATE_NO_SPACE` 는 법제처 연혁 표기(`<개정 2012.2.14>`·`[시행일:…]`) 제외 (v4.12.3). 룰을 손대면 `gate-fill*`(실결재 기안문 206) + `licbyl`(서식 595) 파싱 텍스트에 돌려 오탐을 실측할 것(v4.12.2 TILDE·DUEUM 좁힘 근거) |
-| `src/hwpx/budget-lint.ts` | 예산 문서 검수(`lint --budget`, MCP `lint_document` budget) — 산출근거 `단가 × 수량 × 기간 = 금액` 검산(단위 아래 끝수 허용), GFM 표 합계 재계산(소계 있으면 소계 합)·합계 행 위치(머리행 바로 아래), 외화($·USD → 달러, 원화 먼저, 환율 기준), 증감 기준(본예산/최종예산) |
+| `src/hwpx/gongmun-lint.ts` | 공문서 표기법 검수 27룰(편람: 날짜·시간·금액·붙임·쌍점 등 13 + v4.12.1 금액 한글병기·물결표·두음법칙·외래어·차별표현·"끝." 누락 6 + v4.13.0 하이픈 날짜 1 + v4.20.0 기간 대시·요일·금액 한글 불일치·공공언어·맞춤법·"끝."/붙임 2타 7) + AI 슬롭 2룰(v4.9.0). `parsed: true`(문서를 파싱한 글)는 원고 전용(`rawSource`: 2타·강조 남발) 제외. generate 경고 채널 + `kordoc lint` (v4.0.1). `END_MARK_MISSING` 은 `{ document: true }`(lint CLI) 에서만. `COLON_SPACE` 는 표 줄 건너뜀(`skipTable`: 법정 서식 라벨 셀 "성 명 :" 은 규칙 대상 아님), `DATE_NO_SPACE` 는 법제처 연혁 표기(`<개정 2012.2.14>`·`[시행일:…]`) 제외 (v4.12.3). 룰을 손대면 `gate-fill*`(실결재 기안문 206) + `licbyl`(서식 595) 파싱 텍스트에 돌려 오탐을 실측할 것(v4.12.2 TILDE·DUEUM 좁힘 근거). `parsed` 글은 줄마다 마크다운 이스케이프를 풀어(`\~`·목록 머리 `2026\.` 등, 규칙이 문법으로 보는 `* _ \| < >` 는 둠) 원고와 같게 판정하고 column·match 는 원래 줄 자리로 돌려준다(54차 리뷰). 공백 수량자는 맞닿지 않게(`\s*X?\s*` 대신 `\s*(?:X\s*)?`) |
+| `src/hwpx/budget-lint.ts` | 예산 문서 검수(`lint --budget`, MCP `lint_document` budget): 산출근거 `단가 × 수량 × 기간 = 금액` 검산(단위 아래 끝수 허용), GFM 표 합계 재계산(소계 있으면 소계 합, 더할 행이 없는 표는 대조하지 않음)·합계 행 위치(머리행 바로 아래), 외화($·USD → 달러, 원화 먼저, 환율 기준), 증감 기준(본예산/최종예산) |
 | `src/hwpx/lint-suite.ts` | 검수 묶음 `runLintSuite` — CLI `kordoc lint` 와 MCP `lint_document` 가 같은 판정·같은 JSON |
-| `src/hwpx/lint-blocks.ts` | 블록 단위 검수 `lintBlocks` — 문단·표 칸 블록(id·글·표 위치)을 검수 입력 줄로 펼치고 지적을 블록 id·블록 안 위치로 되짚는다. CLI `lint-blocks`, MCP `lint_document` `blocks`, 워커 `lint_blocks`, Python SDK `lint_blocks()` 가 함께 씀 |
-| `src/hwpx/number-lint.ts` | 본문 수치 ↔ 표 수치 대조(`lint --numbers`, v4.20.0) — 표 앞뒤 3블록 본문의 수치 가운데 그 표에 같은 단위가 있는 것만, 기준값(이상·목표 …) 제외. 찾기는 앞뒤 10블록 표, 소수·세 자리 이상 수는 단위 없는 칸과도 같은 수. 확인 목록(exit 코드 무관) |
+| `src/hwpx/lint-blocks.ts` | 블록 단위 검수 `lintBlocks`: 문단·표 칸 블록(id·글·표 위치)을 검수 입력 줄로 펼치고 지적을 블록 id·블록 안 위치로 되짚는다. CLI `lint-blocks`, MCP `lint_document` `blocks`, 워커 `lint_blocks`, Python SDK `lint_blocks()` 가 함께 씀. 펼칠 칸(행 × 열)이 상한(`MAX_DENSE_CELLS` 또는 칸 수의 4배)을 넘는 표는 칸마다 본문 줄로 검수하고, 지적 위치의 칸은 줄 안 칸 시작 자리 이분 탐색으로 찾는다(54차 리뷰). 블록 범위(행 0~1만·열 0~1천·글 10만 자·블록 2만)는 `lint-blocks-schema.ts` 한 곳에 두고 MCP·워커(모르는 키 거절)·CLI·라이브러리 `lintBlocks`(표 칸 자리) 가 같이 검사 |
+| `src/hwpx/number-lint.ts` | 본문 수치 ↔ 표 수치 대조(`lint --numbers`, v4.20.0): 표 앞뒤 3블록 본문의 수치 가운데 그 표에 같은 단위가 있는 것만, 기준값(이상·목표 …) 제외. 찾기는 앞뒤 10블록 표, 소수·세 자리 이상 수는 단위 없는 칸과도 같은 수. 확인 목록(exit 코드 무관). 단위 표기("(억원)")는 단위만 적어 두고 찾을 때 표의 모든 수를 보며, 지적 문맥은 블록마다 한 번 만든 평평한 80자(54차 리뷰) |
 | `src/hwpx/level-styles.ts` | 견본 HWPX 항목부호 단계별 서식 추출(`kordoc levels`·`generate --levels-from`·`lint --styles`, v4.20.0) — 부호는 outline.parseLeadingMarker, 서식은 부호 뒤 첫 글자의 글자 모양(fontRef hangul → 글꼴 목록). 데이터 표(칸 여럿) 안 문단 제외, 대표값은 표본 3개 이상·한 값 60% 이상 |
-| `src/hwpx/agency-pack.ts` | 기관팩(.kpack) — 사용자 기관 문서(HWPX) 몇 건에서 대표 견본(역할별 다수결 후보 → 교차 재현)을 골라 원문 글·작성자·결재선 사람 정보를 비운 판 + 작성 요령을 담는 코드 없는 zip. 생성은 견본 모드(gen-from-template) 그대로. 설명서 docs/agency-pack.md, 재현 벤치 bench/pack-repro.mjs |
+| `src/hwpx/agency-pack.ts` | 기관팩(.kpack): 사용자 기관 문서(HWPX) 몇 건에서 대표 견본(역할별 다수결 후보 → 교차 재현)을 골라 원문 글·작성자·결재선 사람 정보를 비운 판 + 작성 요령을 담는 코드 없는 zip. 생성은 견본 모드(gen-from-template) 그대로. 설명서 docs/agency-pack.md, 재현 벤치 bench/pack-repro.mjs. 읽기(`loadAgencyPack`)는 pack.json·guide.md 를 풀기 전 4MB 상한, pack.json 은 `pack-manifest.ts` zod 로 값 종류·배열 길이(글쓰기 프로필 낱말 목록 포함)를 본 뒤 원래 객체를 쓴다 |
 | `src/hwpx/agency.ts` · `agency-styles.ts` | 기관 서식 `agency` — 중앙행정기관 보도자료 2,670건 실측(UpstageAI/korean-report-hwpx, MIT)을 levels·bullet2·fonts·띠 색 기본값으로 깔고 명시 옵션이 이긴다. 데이터는 scripts/build-agency-styles.mjs 생성물 (gongmunseo-engine-spec.md (m)장) |
 | `src/hwpx/paste-clean.ts` | 생성형 AI 붙여넣기 흔적 정리(generate 입구, v4.20.0) — 보이지 않는 글자·† 인용 표시·양쪽 이스케이프 굵게(별표 런·태그 낀 짝 제외)만. 숫자 각주 [1]·NBSP·【붙임】·일부러 쓴 `\*`·코드 펜스는 그대로(실문서 마크다운 454줄에 [1] 이 정상 내용) |
 | `src/roundtrip/integrity.ts` | HWPX 패치 무결성 검사(v4.20.0) — 교체 안 한 엔트리 압축 바이트 그대로·교체 XML 엄격 파싱(원본부터 오류인 엔트리 제외)·글만 고친 섹션 태그 보존. 깨지면 patchHwpx 가 실패를 돌려준다 |
-| `src/roundtrip/structure-edit.ts` | HWPX 패치 구조 편집(v4.22.15) — 문단 추가는 같은 항목 부호 원본 문단 복제(가장 가까운 것), 부호가 바뀐 수정은 그 부호 견본으로 갈아입힘, 삭제는 개체 없는 최상위 문단만(아니면 글만 비움), 갭 안 같은 꼴 표는 수정으로 짝지음, 첫 구조 편집 뒤 최상위 문단 줄 배치 캐시 제거. 대형 문서 정렬 폴백(m·n>4M)에선 끈다 |
+| `src/roundtrip/session.ts` | HWPX 세션(`HwpxSession.patchBlocks`) 블록 단위 편집. 문단 편집은 원래 블록 글과 편집 글을 같은 규칙(`irInline`: IR 이스케이프 `\$`·`\<` 를 원래 글자로, 첨자 표지는 서식 조각으로 걷음)으로 평문에 맞춰 바뀐 자리만 고치고(조각 수가 같으면 조각마다 제 run), 무변경 판정도 그 평문으로 한다. 칸 편집도 줄마다 같은 규칙이고, 첨자는 `charPrBook` 글자 모양으로 쓴다. 칸 글이 칸 문단 글과 다른 칸(중첩 표·양식 개체·글상자)은 `capability` 가 잠그고 편집은 건너뛴다. 상태를 다시 만든 뒤 고친 블록 글이 의도한 글과 다르면 그 편집을 빼고 다시 적용해 건너뜀으로 알린다. 줄 배치 캐시 고르기(`changedLinesegRemovalSplices`, patchHwpx 공용)는 편집을 시작 순으로 놓고 이분 탐색이라 편집 수에 거의 선형 |
+| `src/roundtrip/structure-edit.ts` | HWPX 패치 구조 편집(v4.22.15) — 문단 추가는 같은 항목 부호 원본 문단 복제(가장 가까운 것), 부호가 바뀐 수정은 그 부호 견본으로 갈아입힘, 삭제는 개체 없는 최상위 문단만(아니면 글만 비움), 갭 안 같은 꼴 표는 수정으로 짝지음, 개체(표·그림·글상자)를 담은 문단의 글 뒤에 넣은 문단은 개체 뒤에 들어가 부분 적용으로 알림(`newParaAfterObject`, HWP 공용), 미리 알 수 없는 밀림은 패치본을 다시 읽은 유닛 차례로 찾아 알림(`noteMovedParas`, verify 를 끄면 안 함), 첫 구조 편집 뒤 최상위 문단 줄 배치 캐시 제거. 대형 문서 정렬 폴백(m·n>4M)에선 끈다 |
 | `src/hwpx/slop-lint.ts` · `logic-lint.ts` · `gongmun-gate.ts` | 윤문(생성형 AI 문체 `SLOP_*` 11룰)·구성(보고서·계획서 논리 구조 `LOGIC_*` 9룰 — 왜→무엇→어떻게, 문제점↔방안 짝, 배경 사실·기대효과 목표치) 검수와 공문서 게이트(표기법·문체 error + 윤문·구성 경고까지 막음). generate 경고 채널 + `kordoc lint --slop/--logic/--gate` + `generate --gate`·MCP `gate`. 등급은 사람 글 838건·AI 초안 24건 실측(`bench/gongmun-gate/calib.mjs`), 근거는 docs/gongmun-logic.md (v4.22.17) |
-| `src/hwpx/munche-lint.ts` | 개조식 **문체** 검수 12룰(서술형 종결·당위·수사·대구·항목/결론 길이·리드문) — 보고서·계획서·개조식 프리셋 generate 경고 + `kordoc lint --munche`. 표기법(gongmun-lint)과 축이 다름, 실측 근거는 docs/gaejosik-munche.md (v4.9.1) |
+| `src/hwpx/munche-lint.ts` | 개조식 **문체** 검수 12룰(서술형 종결·당위·수사·대구·항목/결론 길이·리드문). 보고서·계획서·개조식·업무보고·광진구 보고서 프리셋 generate 경고 + `kordoc lint --munche`. 표기법(gongmun-lint)과 축이 다름, 실측 근거는 docs/gaejosik-munche.md (v4.9.1) |
 | `src/hwpx/gen-docframe.ts` | 공문서 골격(v4.0.2) — 기안문 두문·결문(별지 제1호서식), 보고정보 행, 공고문 공고번호·발신명의, 보도자료 머리박스·담당 표. charPr는 variant·프로필 뒤 동적 id, 미사용 시 미방출 (spec (h)장) |
 | `src/hwpx/gen-levels.ts` | 항목부호 단계별 위계 타이포 `levels`(v4.12.3) — 지정 depth 마다 charPr 쌍(보통·굵게)을 docframe 뒤 id 에, 글꼴은 정적 fontface 뒤 append(한글·라틴만 참조). 실측 근거 docs/gongmunseo-reference.md 2.7(법정 8단계는 본문 동일 90% → 기본값 무변경, □/ㅇ/- 계열은 □ HY견고딕 +2~3pt bold·ㅇ 한컴돋움 bold). 내어쓰기는 `levelIndent` `markerHeight` |
 | `src/hwpx/gen-gaejosik.ts` | 개조식 XML 조립 — 표지(파랑 바)·목차(1×7 스트라이프 배너+테두리 박스)·로마숫자 장 헤더 표·본문 첫 페이지 제목 반복 박스·그 아래 요약 상자(`planGaejosikSummary` — 생성기가 charPr 발급 전에 줄 수·장평을 정한다) (기하는 sizes 비례 스케일) |
@@ -79,20 +83,25 @@ Buffer → detectFormat() [매직바이트] → 포맷별 파서 → IRBlock[] �
 | `src/hwp5/aes.ts` | AES-128 ECB 순수 JS 구현 (배포용 복호화용) |
 | `src/hwp5/crypto.ts` | HWP 배포용 문서 복호화 (MSVC LCG + AES) |
 | `src/hwp5/cfb-lenient.ts` | 손상된 CFB 파일 복구 파서 (rhwp 포팅) |
-| `src/hwp5/to-hwpx/` | HWP 5.x → HWPX 서식 그대로 변환 `hwpToHwpx`(CLI `to-hwpx`, MCP `convert_to_hwpx`) — DocInfo → header.xml(글꼴·글자/문단 모양·번호·스타일·테두리), 섹션 레코드 → sectionN.xml(문단·run·줄 캐시·표·개체·필드·각주), BinData·차트·스크립트. 정답은 한글이 같은 문서를 .hwp·.hwpx 로 함께 저장한 짝(`bench/hwp2hwpx.mjs`, 다른 도구 변환본 제외) |
+| `src/hwp5/cfb-read.ts` | HWP 컨테이너 읽기(`readCfb`): cfb 라이브러리 parse 와 같은 FileIndex·FullPaths·검사·실패를 만들되 스트림 바이트를 미리 잇지 않는다. 항목 바이트는 읽을 때, 섹터가 이어진 스트림은 입력의 보기(읽기만). 찾기는 라이브러리 `CFB.find`. 쓰기가 필요한 패치·가리기 경로는 라이브러리 그대로 |
+| `src/hwp5/to-hwpx/` | HWP 5.x → HWPX 서식 그대로 변환 `hwpToHwpx`(CLI `to-hwpx`, MCP `convert_to_hwpx`): DocInfo → header.xml(글꼴·글자/문단 모양·번호·스타일·테두리), 섹션 레코드 → sectionN.xml(문단·run·줄 캐시·표·개체·필드·각주), BinData·차트·스크립트. 정답은 한글이 같은 문서를 .hwp·.hwpx 로 함께 저장한 짝(`bench/hwp2hwpx.mjs`, 다른 도구 변환본 제외). 레코드에 적힌 개수(그러데이션 색·행렬 쌍)는 레코드에 남은 바이트까지만 쓰고(뒤 필드 자리는 개수대로 민다), 메모 글·연결 글상자 몫은 한 번만 펼친다. CTRL_DATA 매개변수 묶음은 잘린 항목·16겹 넘는 묶음에서 읽기를 멈춘다. 문단은 토큰마다 제 글자 모양 구간을 이분 탐색으로, 영역 태그는 위치마다 첫 영역을 한 번씩 채워 구간·토큰·영역 수에 선형. 구역 읽기 실패·구역 수/레코드 수 상한·BinData 상한은 `convertToHwpx` 의 warnings 와 `partial` 로 알리고(HWP 3.x·HWPML 은 parse 경고, CLI `to-hwpx` 종료 코드는 루트 변환처럼 경고로 바뀌지 않음), DocInfo 를 못 읽으면 오류. 변환본을 쓰는 렌더·patch 대체본·`seal`·`fill`·MCP `place_seal` 은 내부 `hwpToHwpxWithWarnings` 로 받은 변환 경고를 제 경고에 싣는다 |
 | `src/hwp3/parser.ts` | HWP 3.x(1996~2002, 단일 binary stream) 파싱 — header + raw deflate + paragraph_list, 표·문단 IR 은 `hwp5/ir-assemble.ts` 공용 조립 |
-| `src/hwp3/table.ts` | HWP3 표 격자 복원: 셀 정보 기하(x·y·w·h)로 행·열 경계와 병합 (한컴 HWP3→HWP5/HWPX 변환본 표 120개 재현 규칙) |
+| `src/hwp3/table.ts` | HWP3 표 격자 복원: 셀 정보 기하(x·y·w·h)로 행·열 경계와 병합 (한컴 HWP3→HWP5/HWPX 변환본 표 120개 재현 규칙). 격자 칸 수가 셀 수의 64배(`SPARSE_GRID_RATIO`)를 넘으면 이웃 탐색 전에 null, 파서가 칸 글을 문단으로 낸다(계단꼴 셀 표) |
 | `src/hwp3/drawing.ts` | 그리기 개체 트리 워커 — ch=11 확장 블록(pic_type 3)의 도형 트리를 훑어 글상자 문단 리스트 회수 (#73). 확장 블록 슬라이스 안에서만 동작해 실패해도 본문 스트림 동기가 안 깨진다 |
 | `src/hwp3/records.ts` | DocInfo 128B / DocSummary 1008B / 헤더 구조 정의 |
 | `src/hwp3/johab.ts` + `johab-symbols.ts` | 상용조합형 cho/jung/jong → 0xAC00 한글 음절 + 5,893개 한자/기호 lookup (rhwp 포팅) |
 | `src/hwp3/reader.ts` | LE binary cursor (Buffer 기반) |
-| `src/hwpml/parser.ts` | HWPML 2.x(XML 기반 HWP) 파싱, ParaShape HeadingType 기반 헤딩 감지 |
+| `src/hwpml/parser.ts` | HWPML 2.x(XML 기반 HWP) 파싱, ParaShape HeadingType 기반 헤딩 감지. 표 격자는 선언 RowCount·ColCount 가 아니라 실제 ROW 수·칸 주소로 재고, 열 MAX_COLS·칸 예산 밖 칸 글은 마지막 칸에 합쳐 TRUNCATED_TABLE(HWP5 와 같다). 각주·미주는 HWPX 표기(`hwpx/notes.ts`): 본문 자리 "N)", 주석 글은 머리 AUTONUM 째 footnoteText(칸·캡션은 " (주: …)"). 그림·도형 캡션(SHAPEOBJECT > CAPTION)과 글상자(DRAWTEXT)는 개체 자리 문단. 머리말·꼬리말·숨은 설명·바탕쪽은 들어가지 않고 HIDDEN_TEXT_FILTERED |
+| `src/hwpml/heads.ts` · `inline.ts` | 문단 번호·개요 번호·글머리표(NUMBERINGLIST·BULLETLIST, 세기는 `hwpx/para-heading.ts` `nextHeadPrefix`) · 문단 안 개체 글(수식·덧말·글자 겹침·글맵시·양식) |
+| `src/odt/parser.ts` | ODT(OpenDocument Text) 파싱. 머리글·바닥글은 styles.xml 쪽 양식(첫째와 양식이 가리키는 것)의 style:header·footer 를 본문 뒤에 읽어 앞·뒤에 한 번(`chromeBlocks`). 숨김 스타일은 부모 사슬 값을 스타일마다 기억해 선형 시간, 글 담는 도형(rect·ellipse·caption 등)은 앵커 자리 블록, 메모(office:annotation)는 결과 `memos`(마크다운은 `memos` 옵션일 때만), 병합 칸이 겹친 표는 겹친 칸 글을 앞 병합 칸에 잇고 TRUNCATED_TABLE. display 수식은 문단에 다른 글이 없을 때만 `$$…$$` |
+| `src/odt/objects.ts` · `pictures.ts` · `common.ts` | ODT 개체(Object N)는 경로마다 한 번 읽어 수식·차트로 나눔(loadObjects, 차트 계열 상한은 범위를 펼치기 전에) · 그림은 읽기 전에 경로마다 한 번 풀어 두고(loadPictures) 읽는 쪽이 고른 차례대로 번호(OdtImages, 쓸 수 없는 그림은 번호 없이 SKIPPED_IMAGE, office:binary-data 그림도) · 이름공간·readXml·packagePath(패키지 밖·바깥 주소는 읽지 않음) |
 | `src/pdf/parser.ts` | PDF 텍스트 추출, XY-Cut 읽기 순서, 헤딩 감지, 머리글/바닥글 제거 (텍스트+y클러스터링) |
+| `src/pdf/document-info.ts` | PDF 열기(`loadPdf`)와 문서 정보: 메타데이터, 한컴·정밀 공백 제작기 판정, `extractPdfMetadataOnly`(parser.ts 에서 나눔, parser.ts 가 다시 내보냄) |
 | `src/pdf/line-detector.ts` | 선 기반 테이블 감지 엔트리 (구현은 7모듈로 분리 — 재수출 허브) |
 | `src/pdf/line-extract.ts` | 그래픽 ops → 수평/수직 선 추출 + 전처리 (음영 스택 필터, 개방 변 가상 테두리 합성). 행마다 끊어 그은 짧은 획 조각 사슬 잇기 `chainShortSegments`(칸 클립 격자 없는 쪽만, 예산서 세로선 구멍) |
 | `src/pdf/table-grid.ts` | 선 교차점(Vertex) 기반 테이블 그리드 구성. 음영 칸에만 깐 클립 조각 격자 버리기 `dropShadingClipGrids`(cairo·한컴 구버전). 선 격자 중첩표 `splitNestedBoxes`: 끝점이 맞닿는 선(0.5pt)끼리 이은 닫힌 상자가 다른 틀 안쪽에 네 쪽 모두 틈을 두고 떠 있으면 떼어 `lineNested` 격자로(칸 여백 5pt 를 CONNECT_TOL 이 잇던 것), 소비측 page-blocks 가 품는 칸의 blocks 로 넣는다 |
 | `src/pdf/cell-extract.ts` | 그리드 → 병합 셀 구조 (createMatrix) |
-| `src/pdf/cell-text.ts` | 텍스트→셀 매핑 + 셀 텍스트 조립. 괘선 없는 칸 경계를 걸친 글자 단위 낱말은 한 칸(`keepWordsInOneCell`), 칸 안 한글 줄 이음은 칸 상자가 있으면 꺾임 판정(line-wrap), 온전한 숫자 두 줄(천 단위·세 자리 이하)은 잇지 않음 |
+| `src/pdf/cell-text.ts` | 텍스트→셀 매핑 + 셀 텍스트 조립. 괘선 없는 칸 경계를 걸친 글자 단위 낱말은 한 칸(`keepWordsInOneCell`), 공백 글리프 없이 글자 틈으로만 띄운 자리(`gaps`, hayro-text 가 조각에 적음)를 칸 경계가 지나면 조각을 거기서 가름(`splitAcrossCells` 의 `cutAtCellEdges`), 칸 안 한글 줄 이음은 칸 상자가 있으면 꺾임 판정(line-wrap), 온전한 숫자 두 줄은 글자마다 꺾인 좁은 칸의 한 수(`brokenPerCharacter`)일 때만 이음 |
 | `src/pdf/script-items.ts` | PDF 위·아래첨자 판정 `scriptKindsOfLine`(본문보다 작고 왼쪽 글자에 붙어 기준선이 뜨거나 가라앉은 조각)과 사후 태깅 `tagScripts` — 줄 이음·칸 줄 병합 판정(평문)을 다 한 뒤 완성된 글에서 조각을 짚어 `<sup>`·`<sub>` 를 넣고, 조각 사이에 공백 아닌 차이가 있으면 손대지 않는다 |
 | `src/pdf/undersegmented.ts` | 과소분할 표 재구성 (row band 재유도) |
 | `src/pdf/underline.ts` | 밑줄 감지 — baseline 밀착 수평선↔텍스트 상관, `<u>` 보존 (표 괘선·배지 오탐 방어 5겹) |
@@ -102,15 +111,24 @@ Buffer → detectFormat() [매직바이트] → 포맷별 파서 → IRBlock[] �
 | `src/pdf/line-types.ts` | 선 감지 공유 타입/상수 |
 | `src/pdf/clip-cells.ts` | 셀 클립 사각형 → 표 그리드 (v4.12.1) — 한컴 PDF 의 셀별 `W n` 클립을 셀 기하로 확정(`TableGrid.cells`). 포함 관계로 층을 나눠 같은 부모끼리만 이웃 묶음(중첩표는 별도 그리드 + `clipParent`, 틀은 자기 층의 셀), 클립 그리드·틀과 면적 절반 이상 겹치는 line 그리드 제거(`dropGridsInside`). 칸 클립 묶음과 좌표가 같은 바깥 클립은 표 겉 클립(틀 아님), 격자 끝에 맞붙은 좁은(4pt 미만) 채움 사각형은 클립 없는 가장자리 칸, 틀 칸 안 감싸개 클립은 건너뛰고 중첩표를 틀 칸에 넣는다(v4.14.3). 소비측(`page-blocks.ts`)은 클립 그리드를 면적 오름차순으로 먼저 처리하고 `clipParent` 가 있는 표는 틀 셀의 `IRCell.blocks` 에 원문 순서로 넣는다(v4.12.2). 1칸 틀은 **네 변 획**이 있을 때만 1×1 그리드 — 획 없는 큰 컨테이너는 한컴 본문 영역 클립. 표 위에 걸친 덮개(워터마크·덮개 1칸 표, 상대 클립 10~90%)는 부모가 못 되고, 괘선이 칸 클립 변에 그어진 좁은 틈(셀 간격 표·짧게 깐 문서번호 표 칸)은 이웃으로 이어 표 단위로 닫으며, 쪽을 넘는 한 칸의 뒤 쪽 조각(이웃 없는 클립, 좌우 변 0.1pt·쪽 마지막/첫 내용)은 `continues` 로 낸다(v4.14.4) |
 | `src/pdf/table-parts.ts` | 쪽 넘김 표 잇기 `mergeCrossPageTables`: 클립 표 조각은 열 경계 합집합 격자에 다시 놓고(뒤 조각에 클립 없는 열은 세로 병합 이어 늘림), 짝·홀 쪽 대칭 여백·2단 지면으로 옮겨진 조각은 쪼개진 행·글 있는 반복 머리 행 증거가 있을 때만 잇는다. 쪼개진 행은 글 이어짐(끝줄이 칸 글 오른끝까지·내어쓰기 이어짐·내어쓰기 첫 줄 뒤 내어쓴 자리에서 이어짐·목록 번호 다음 차례) 또는 칸 조각 이어짐(한컴은 글 없이 쪽을 넘은 칸 조각에 클립을 안 깖 — 글 쌍 둘 이상이면 뒤 조각 칸이 모두 여러 행이거나 괘선 없는 쪽 경계의 줄 넘침일 때만) 또는 괘선 없는 쪽 경계(칸 밑변마다 괘선을 긋는 표에서 쪽 경계만 안 그음, `ROW_RULES`)일 때 합치고, 한 줄로 끝난 이름표 뒤 다른 글이면 새 행. 뒤 쪽에서 여러 행을 덮는 칸은 앞 쪽 한 행 칸의 세로 병합 나머지로 잇는다(그 칸 글이 스스로 이어지거나 칸 조각 이어짐·괘선 없는 쪽 경계가 있을 때). 쪽 경계에 걸친 세로 병합 칸 글은 다른 열이 경계를 넘을 때만 잇는다. 첫 행 이름표를 되풀이하며 값만 다른 표(서식 되풀이)와 전폭 제목 칸만 다르고 둘째 행 짜임·이름표가 같은 상자(`restartsTitledForm`)는 새 표. 쪽 가장자리 글만 끼면 인접, 첨부 머리표(붙임·별지)·쪽 끝 띠 밖 표는 잇지 않음 |
+| `src/pdf/part-join.ts` · `part-continuation.ts` | table-parts.ts 에서 나눔: 두 조각을 한 표로 잇기(`joinSplitParts`·`joinClipParts`, 쪼개진 행 합치기) · 칸 글 이어짐 판정(끝줄 채움·내어쓰기·번호 차례·절 끝맺음) |
 | `src/pdf/cell-continuation.ts` | 쪽을 넘는 칸 잇기 `mergeContinuedCells`: 이어짐 1칸 조각(clip-cells `continues`)을 앞 쪽 표 마지막 행의 좌우 변 같은 칸에 붙이고 칸 안에서 쪽 경계로 갈린 표를 `mergeCrossPageTables` 로 다시 잇는다. parser 에서 `mergeCrossPageTables` 보다 먼저 |
 | `src/pdf/table-meta.ts` | PDF 표 IR 곁정보(WeakMap/WeakSet): 클립 표·열 경계 x·채움 칸·빈 조각·칸 글줄 상자·이어짐 칸 조각(`CONT_PARTS`)·가로 괘선(`ROW_RULES`: 표 윗변·밑변과 칸 밑변 괘선 유무, 전처리가 합성한 가상 괘선 말고 그어진 획으로). 공개 IR 에 안 나감 |
 | `src/pdf/cell-edges.ts` | 한컴 칸 클립 격자 칸의 보이는 변(v4.17.0): 네 변 자리의 실제 선(획·얇은 채움 괘선·짧은 조각)이 변 길이 60% 이상을 덮고 빈 길이 3pt 이하면 보임(점선 틈 3pt 이음, 옆 칸 괘선 끝 1.5pt 미만 무시). 흰 선·음영 윤곽(`nonRules`)·합성 가상 테두리는 제외. 선 격자·클러스터·booktabs·글상자 표에는 두지 않는다. 쪽 잇기(칸 복사·`appendCell`·이어짐 조각)가 변을 옮기고 합친다 |
 | `src/pdf/table-trim.ts` | PDF 표 후행 빈 열 정리: HWP 계열 builder 와 같은 규칙(칸 단위 빈 열, 걸친 병합 칸은 폭 안으로), 그림만 든 칸은 빈 칸 아님 |
 | `src/pdf/text-clean.ts` | PDF 마크다운 최종 정리 — 쪽번호 제거·균등배분·`mergeKoreanLines`(한글 줄 병합). v4.12.3: `normalizeAraea`(한컴 PDF 의 ㆍ→U+119E 되돌림, 셀 blocks 포함)·`splitSingleCellTables`(중첩 없는 1×1 표는 줄마다 문단 — 1×1 줄 결합의 원인은 builder 가 아니라 mergeKoreanLines). v4.14.4: 본문 줄 이음은 line-wrap(블록 조립 단계)으로 옮겨 `mergeKoreanLines` 는 블록 안 `\n`(강등 표 글·글상자)만 |
+| `src/pdf/form-values.ts` | 모양 없는 양식 값 `fieldsWithoutAppearance`: 값(/V)만 있고 모양 스트림(/AP)이 없는 글 칸의 이름을 파일 바이트와 객체 스트림에서 찾아 parser 가 PARTIAL_PARSE 경고로 알린다(값은 싣지 않는다). 엔진은 모양 스트림만 읽는다 |
+| `src/pdf/prose-columns.ts` | 세 단 이상 본문 쪽 가르기 `splitProseColumns`: 줄의 10% 미만만 걸치는 세로 빈 띠(8pt 이상) 둘 이상으로 나뉜 단이 저마다 10줄 넘고 줄 60% 가 단 폭을 채우며 단 폭이 고를 때만. 모든 단이 한꺼번에 벌어지는 행 사이 틈이 둘 이상이면 표다. 본문 경로(page-fallback)·격자 쪽(page-grid-blocks, `orderByPanels`)·가로 괘선 표 거르기(ruled-band-tables)가 같이 쓴다 |
+| `src/pdf/page-rotation.ts` | /Rotate 쪽 세우기 `uprightTurn`: 화면에 보이는 방향으로 글이 서는 90·180·270 쪽만 글 조각(`turnItems`)·링크 사각형을 옮기고 연산자 목록 앞에 같은 행렬(OPS.transform)을 더한다. 글리프 흐름을 맞대는 복원 단계가 끝난 뒤에 옮긴다. 똑바로 쓴 글을 눕혀 둔 쪽과 글 없는 쪽(OCR)은 종전 좌표 |
+| `src/pdf/running-numbers.ts` | 되풀이 머리·바닥 띠 글의 바뀌는 숫자가 쪽 번호인가 `runningNumbers`(block-detect 의 `removeHeaderFooterBlocks` 가 부름): 숫자 자리마다 쪽과의 차이가 같은 쪽이 반을 넘어야 쪽 번호다(모아찍기는 두 배로 느는 것도, 바닥 띠는 붙임마다 1 로 돌아가는 것도). "문서번호 : QP-701 페이지 : 1 / 5" 는 이름표의 값이 그대로면 머리말이고, "붙임 1"·"접수번호 : 1001"·홀로 선 날짜는 쪽마다 하나씩 늘어도 본문, 표 상자도 같은 판정을 받는다. 숫자뿐인 줄이 한 쪽에 여럿이면 쪽마다 같은 높이의 줄만 쪽 번호로 본다(`numberRowsAtOneHeight`, 쪽 끝까지 내려온 수험번호 명단) |
+| `src/pdf/page-number-lines.ts` | 머리글·바닥글 제거가 놓친 쪽 번호 줄 거르기 `dropPageNumberLines`: 쪽 위·아래 10% 띠의 "3"·"- 3"·"3 / 12" 문단 가운데 쪽과 함께 느는 것만 뺀다(그 띠에 숫자 줄이 있는 쪽의 반 넘게 차이가 같거나, 한 쪽뿐이면 그 쪽 차례와 같은 수). 절 번호("2 부서별 주요업무", 같은 줄 오른쪽에 그 쪽에만 있는 제목)·수험번호 명단·날짜("9/15")는 글이다. `removeHeaderFooter: false` 면 부르지 않고 "- 2 -" 도 남긴다 |
 | `src/pdf/symbol-fonts.ts` | Wingdings 글리프 코드 → 유니코드 복원 (v4.12.1) — 심볼 폰트 코드가 Latin-1 글자로 나오는 것(`è`=0xE8 ➔)을 폰트 실명(`hayroFontInfo`)으로 판별해 되돌림. Windows 양식 선택 상자(Marlett g·f·e·d·c 겹침 + 체크 b)는 ☐·☑ 한 글자로 |
-| `src/pdf/cluster-detector.ts` | 클러스터 기반 테이블 감지 (선 없는 PDF용). 칸 글은 선 표와 같은 공백 규칙(`joinCellItems`, 글자 단위 제작기의 "2 0 , 7 7 5" 방지) |
-| `src/pdf/hayro.ts` | PDF 엔진 — hayro wasm(`rust/hayro-pdf`, `src/pdf/hayro-pdf.wasm`) 로더, 문서마다 인스턴스 |
+| `src/pdf/cluster-detector.ts` · `cluster-rows.ts` · `cluster-build.ts` | 클러스터 기반 테이블 감지 (선 없는 PDF용). 행·열 판정과 표 세우기를 두 파일로 나눔. 칸 글은 선 표와 같은 공백 규칙(`joinCellItems`, 글자 단위 제작기의 "2 0 , 7 7 5" 방지) |
+| `src/pdf/hayro.ts` | PDF 엔진: hayro wasm(`rust/hayro-pdf`, `src/pdf/hayro-pdf.wasm`) 로더, 문서마다 인스턴스. 쪽 일 상한(연산자·계획 크기)에 닿으면 그 앞까지 읽고 PARTIAL_PARSE, 문서 일 상한(고정 몫 + 파일 크기 몫)을 다 쓰면 남은 쪽은 읽지 않음. 한 쪽에서 엔진이 멈추면(trap) 같은 바이트로 새 인스턴스를 열어 다음 쪽부터(3번까지, 메모리를 많이 쓰다 멈췄으면 1번) |
+| `src/pdf/large-arrays.ts` | 큰 배열을 호출 인자로 펼치지 않는 `minOf`·`maxOf`·`pushAll`(펼칠 때와 같은 값). 원소 12만여 개에서 `Math.min(...xs)` 가 호출 스택을 넘어 쪽 글을 잃었다 |
+| `src/pdf/y-window.ts` | `byY`: 조각을 y 로 줄 세워 가로선 가까운 것만 꺼낸다(밑줄·취소선·빈칸 채우기·분수 막대 판정이 선 수 × 조각 수로 불어나던 것). 꺼낸 조각은 원래 차례, 판정 조건은 부르는 쪽이 다시 본다 |
 | `src/pdf/hayro-text.ts`·`hayro-ops.ts`·`hayro-meta.ts` | hayro 사건열 → 글 조각·연산자 목록·정보 사전·링크 (판정 모듈이 읽는 모양) |
+| `src/pdf/layout-measure.ts` | 보고서 PDF 모양 재기(`measurePdfLayout`, CLI `measure`·`generate --layout`): 앞 40쪽을 훑어 여백·줄간격·글머리 단계 글꼴·크기·들여쓰기·장 번호칸 색. `pageCount` 는 문서 전체 쪽 수, `sampledPages` 는 훑은 쪽 수 |
 | `src/pdf/quality.ts` | PDF 페이지별 텍스트 품질 신호 계산 (한글/제어문자/PUA 비율, needsOcr 판정). 사유 `vector_text`: 글자를 곡선으로 그린 쪽(vector-glyphs) |
 | `src/pdf/vector-glyphs.ts` | 벡터 글자 감지: 글자를 채운 곡선 경로로 그린 쪽(rhwp cairo·윤곽 인쇄): 음절 모양 채움 경로의 글줄 → quality `vector_text`(코퍼스 16,775쪽 한컴 PDF 오탐 0), OCR 쪽 그래픽 추림(글자 경로·클립 제외, cairo 는 음영 칸에만 클립) |
 | `src/pdf/line-wrap.ts` | PDF 줄 꺾임 이음: 본문 줄을 문단으로 복원(찬 줄·새 항목 아님), 칸 안 어절 중간 꺾임, 쪽 넘김 꺾임(`joinPageBreakWraps`). 한컴 텍스트층은 줄 끝 공백을 싣지 않아 어절 중간/경계는 기하로 못 가르고 글로 판정: 조사·어미, 문서 어휘 증거(`WrapLexicon`), 한 음절 조각, 날짜 줄(HWPX 정답 22,911곳 92.9%) |
@@ -124,77 +142,115 @@ Buffer → detectFormat() [매직바이트] → 포맷별 파서 → IRBlock[] �
 | `src/pdf/table-roles.ts` | 무괘선 표 후보의 역할: 목차(증가하는 쪽번호 열)·산문 표(긴 문장 칸 과반, 짧은 라벨 열 없음)·차트(값 축·빈 칸 과반 수량) |
 | `src/pdf/heading-demote.ts` | 승격 뒤 제목 강등: 쪽 가장자리 머리말·꼬리말, 캡션, 수식 번호·관계 기호 줄(#89), 소문자 시작 이어진 문장, 본문 스타일 긴 문장, 제목 바로 아래 본문 크기 기울임 필자 줄(실제 서체 이름), 7.5pt 미만 글. 같은 줄 소문자 항목 부호("n.") + 굵은 도입문은 문단으로, 다른 서체로 떨어진 절 번호·소문자로 꺾인 둘째 줄·"&" 이음 줄은 제목에 잇는다 |
 | `src/pdf/paragraph-lines.ts` | 줄 → 문단 결합(page-blocks 에서 분리), drop cap 소속을 결합 전에 적용 |
+| `src/pdf/page-grid-blocks.ts` · `page-table-blocks.ts` · `page-fallback.ts` | page-blocks 에서 나눔(page-blocks.ts 가 다시 내보냄): 선·클립 격자가 있는 쪽의 블록 만들기(`extractBlocksWithGrids`) · 표 블록 도우미(클러스터 표·차트 블록, 이웃 표 합치기, 문단 번호) · 선 정보 없는 쪽의 XY-Cut fallback |
 | `src/pdf/equation-runs.ts` | 한컴 수식 글꼴(HyhwpEQ) 글 → `$…$`: U+E0xx 코드 해독표(숫자 E034~E03D·이탤릭 a~z E0E5~·A~Z E000~·그리스 E09D~·기호), 가까운 수식 글자 union-find 묶음(분수 막대는 가로로 늘려 찍어 글자 크기가 막대 길이만큼 커지므로 크기 판단에서 뺌), 막대 위·아래 `\frac`, √+윗줄 `\sqrt`, 첨자 `^{}`·`_{}`. parser 가 리터럴 `$` 이스케이프 뒤에 부른다 |
 | `src/pdf/tracked-text.ts` | 자간 벌린 라틴 글 `restoreTrackedSpacing`: 글자마다 공백이 든 글 조각("E M A I L", pdf.js 와 같은 조각 규칙)을 같은 글꼴 글리프 흐름의 진짜 공백으로 다시 짠다(normalizeItems 전, 한글 균등배분 제외, 흐름이 어긋나는 글꼴은 건너뜀) |
 | `src/pdf/vertical-text.ts` | 세로쓰기 글상자 `joinVerticalColumns`: 한 글자씩 쌓은 기둥(글자 높이 1~2배 간격, 네 자 이상) 둘 이상이 윗머리를 맞춰 오른쪽→왼쪽으로 늘어서고, 기둥 안 간격 중앙값이 기둥 사이×0.8·글자 높이×1.15 이하, 기둥 절반 이상에 낱말 틈이 있을 때 기둥마다 한 줄 아이템으로 바꿔 영역 안에 위→아래로 놓는다. 세로 구두점(、。)은 왼쪽 기둥에. 표 칸에 쌓인 지역명·직위 열은 간격 조건에서 빠진다 |
 | `src/html-tables.ts` | `htmlTables` 옵션 후처리 `toHtmlTables`: 파이프 표를 HTML 표로(Markdown 이스케이프 해제·HTML 이스케이프, `<br>`·`<u>`·`<img>` 보존), 모든 표를 태그마다 한 줄씩 들여쓰기(prettify 모양, 빈 줄 없음). `parse()` 가 plain 뒤에 markdown·pages[].markdown 에 적용 |
-| `src/plain-markdown.ts` | `plain` 옵션 후처리 `toPlainMarkdown`: 그림 자리 표시·칸 안 `<img>`·링크 URL(글만 남김)·`<u>`·`**` 를 걷는다. `parse()` 가 markdown 과 pages[].markdown 에 적용 |
-| `src/script-tags.ts` | 첨자 표지 공용 — `wrapScript`·`tidyScriptTags`(이웃 합치기·공백 밖으로)·`plainScripts`(`plain` 의 `10^4`·`H_2O`)·`stripScriptTags`(`scriptTags` 끔: 마크다운·IR 글에서 태그만 걷음). HWPX `hh:supscript`·HWP5 CharShape bit 15·16·DOCX `w:vertAlign`·PDF 기하가 이 태그를 낸다 |
+| `src/plain-markdown.ts` | `plain` 옵션 후처리 `toPlainMarkdown`: 그림 자리 표시·칸 안 `<img>`·링크 URL(글만 남김)·`<u>`·`**` 를 걷는다(여는 표지마다 줄 끝까지 다시 훑지 않게 한 번 훑기). `parse()` 가 markdown 과 pages[].markdown 에 적용 |
+| `src/script-tags.ts` | 첨자 표지 공용 — `wrapScript`·`tidyScriptTags`(이웃 합치기·공백 밖으로)·`plainScripts`(`plain` 의 `10^4`·`H_2O`)·`stripScriptTags`(`scriptTags` 끔: 마크다운·IR 글에서 태그만 걷음). HWPX `hh:supscript`·HWP5 CharShape bit 15·16·DOCX `w:vertAlign`·PPTX `baseline`·PPT 글자 run 의 position·PDF 기하가 이 태그를 낸다 |
 | `src/pdf/occluded-text.ts` | 가려진 글: 연산자 목록에서 불투명 사각형 채움마다 그때까지 찍은 글자 수·영역을 기록하고, 텍스트 아이템을 같은 글자 흐름으로 짚어 뒤에 칠한 사각형 안에 드는 아이템을 뺀다(ODL 079·080 쪽 배경 아래 머리글). 반투명·혼합 모드·사각형 아닌 클립은 판단 안 함, 흐름이 어긋나면 그 뒤는 손대지 않음. `re` 로 그린 사각형 경로만(`hayro-ops.ts`) |
 | `src/pdf/glyph-names.ts` | ToUnicode 없이 /Differences 글리프 이름만 둔 글꼴(옛 숫자 `seven.oldstyle`·작은 대문자 `c.sc`·합자 `f_l`)을 AGL 규칙으로 글자 복원 — 제어 문자로 나오는 코드를 되살린다(ToUnicode 가 U+FFFD 로 매긴 코드 포함). TeX CM 수식 글꼴을 라틴-1 이름으로 다시 매긴 하위 글꼴(TeXCMMathsSymbols thorn=+·onequarter==·eth=(·C0=−, Italic 0x3D=/)은 원래 기호로. 글꼴의 /Differences 는 `hayroFontInfo` 가 준다. `restoreNamedGlyphs` 는 normalizeItems 전에 연산자 목록 showText 글리프(originalCharCode)를 글꼴마다 텍스트 아이템 글자에 맞춰 짚어, 공백·빈 글로 사라지는 코드(9 `nine.oldstyle`·129 `F.a`, ODL 005·006)와 ToUnicode 가 소문자로 매긴 작은 대문자(`h.smcp`, ODL 001~015)를 되살린다 — 맞춤이 어긋난 글꼴은 손대지 않음(코퍼스 PDF 1,911건 중 대상 글꼴 2건·출력 변화 0) |
 | `src/xlsx/parser.ts` | XLSX(ZIP+XML) 파싱, 공유 문자열/병합 셀 처리 |
-| `src/xlsx/sheet-blocks.ts` | XLSX·XLS 공용 시트 → 표: 글 있는 행·열만 펼침(빈 행·열 제외·병합은 남은 행·열로 축소, #91), 열 수에 따른 칸 예산·절단 경고 |
-| `src/xlsx/sheet-charts.ts` | XLSX 시트의 차트·SmartArt: 시트 → 그리기 파트 → 차트·데이터 파트 관계를 따라 시트 표 뒤에 표·목록 블록 |
+| `src/xlsx/sheet-blocks.ts` | XLSX·XLS 공용 시트 → 표: 글 있는 행·열만 펼침(빈 행·열 제외·병합은 남은 행·열로 축소, #91), 열 수에 따른 칸 예산·절단 경고. 겹친 병합은 먼저 나온 병합이 칸을 갖는다(머리가 덮인 병합은 버리고 걸치는 병합은 줄여 칸마다 한 번만 표시). 시트 수 상한(`MAX_SHEETS` 100)과 그 경고 문구도 여기 한 곳 |
+| `src/xlsx/sheet-charts.ts` | XLSX 시트의 차트·SmartArt: 시트 → 그리기 파트 → 차트·데이터 파트 관계를 따라 시트 표 뒤에 표·목록 블록. 도형 글과 그림(xdr:pic, `xlsxImages` 일 때만)은 그리기 파트를 한 번 걸어 놓인 차례대로(`sheetDrawingItems`). 바깥 관계(TargetMode="External")·r:link 그림은 part 없는 그림(링크) |
+| `src/xlsx/sheet-pictures.ts` | XLSX 그림 파트 → 파일 이름(`XlsxImages`): 파트마다 한 번 풀고 놓인 차례대로 번호, 쓸 수 없는 파트와 패키지 밖 링크 그림은 번호 없이 SKIPPED_IMAGE(링크는 주소를 적지 않음). 형식 가리기는 ODT 와 같은 `toPicture` |
+| `src/xls/pictures.ts` | XLS 그림(`xlsxImages` 일 때만): Globals 의 MsoDrawingGroup(+Continue) = OfficeArtDggContainer 의 BStore(`bstoreBlips`, FBSE 뒤가 BLIP 레코드일 때만 embeddedBlip), 시트의 MsoDrawing(+Continue)을 이은 OfficeArtDgContainer 의 그림 도형(주 속성표 pib)을 그리는 차례대로. Obj·TxO 뒤 도형이 Continue 로 오는 파일도 있어(`sheetDrawing`) TxO 몫 Continue(글 cchText 자·서식 cbRuns 바이트)를 빼고 OfficeArt 머리로 시작하는 Continue 를 합친다. 그릇이 잘렸으면 PARTIAL_PARSE. pib → BLIP 풀기·번호·바이트 상한은 `ppt/pictures.ts` 와 같은 것. 그리기 레코드 걷기는 통합 문서 하나에 예산 하나. HWP 안 엑셀 개체로 읽을 때(`parseXlsDocumentSync` 의 pictures 끔)는 내지 않는다 |
 | `src/docx/parser.ts` | DOCX(ZIP+XML) 파싱, 스타일/번호매기기/각주 처리 |
-| `src/pptx/parser.ts` | PPTX(ZIP+XML) 파싱 — sldIdLst 발표 순서, 슬라이드 = 쪽(pageNumber·pageMode layout), 개체 틀별 헤딩/목록/문단, a:tbl 병합(hMerge·vMerge 연속 칸 제외 + colAddr/rowAddr 직접 배치), 발표자 노트 quote 문단, 숨긴 슬라이드 제외 |
-| `src/table/builder.ts` | 2-pass 그리드 테이블 빌더 + 마크다운 변환, `escapeHtmlCellText`로 HTML 칸 원문 이스케이프. 캡션 안 표(`captionBlocks`)는 `captionToMarkdown`/`captionToHtml` 이 표로 낸다 |
-| `src/table/layout-frames.ts` | 보이지 않는 틀 표 풀기 `unframeLayoutTables`(v4.17.0, `layoutTables` 기본 visual): 파서가 칸마다 단 보이는 변(`CELL_EDGES`: HWPX borderFill·HWP5 BORDER_FILL·한컴 PDF 칸 클립 격자의 실제 획)으로 ① 위아래 두 칸 사이 가로선만 보이는 짧은 한 줄 칸 쌍을 `$\frac{}{}$` 로 합치고(표 온 폭 두 칸은 2×1 표만) ② 세로선이 보이는 행·온 폭 가로선 사이 칸 둘 이상인 행을 표 띠로 남겨 새 표로 다시 짠다(안 쓰는 격자선·선 밖 빈 칸·빈 여백 행·후행 빈 열 접기). 나머지 행은 문단, 칸 안 표는 재귀. 곁정보 없는 표는 그대로. 그림 칸은 `CONTENT_CELLS`(PDF) |
-| `src/render/svg-render.ts` | 레이아웃 보존 렌더 — HWPX 조판 캐시(lineseg·cellAddr·pos)를 SVG 절대배치로. 문단·표·이미지·도형 region 기록 + `<g data-kordoc-*>` 래퍼. 포맷 무관 단계 `renderSectionRoots`(구역 DOM→페이지 버퍼)·`assemblePageSvgs`(페이지별 standalone SVG) 를 HWPX·HWP5 어댑터가 공유 (#75) |
+| `src/pptx/parser.ts` | PPTX(ZIP+XML) 파싱 — sldIdLst 발표 순서, 슬라이드 = 쪽(pageNumber·pageMode layout), 도형은 기본 XML 저장 순서이고 `pptxOrder: "position"` 이면 화면 위치 읽는 순서(제목 개체 틀 먼저, 그룹·mc:AlternateContent 는 한 덩어리, 위치 없는 개체 틀은 레이아웃·마스터에서 물려받고, 재귀 XY 자르기: 자를 자리가 여럿이면 저장 순서를 덜 흩뜨리는 곳, 못 자르거나 위치를 모르면 저장 순서, `layoutTables: "keep"` 은 저장 순서, 문서 하나에 자르기 예산), 개체 틀별 헤딩/목록/문단, a:tbl 병합(hMerge·vMerge 연속 칸 제외 + colAddr/rowAddr 직접 배치), 발표자 노트 quote 문단, 구역(p14:sectionLst) 이름 1단 헤딩(슬라이드 든 구역 2개 이상일 때), 숨긴 슬라이드 제외 |
+| `src/pptx/comments.ts` | PPTX 슬라이드 메모 → `MemoNote`: 옛 `p:cmLst`(작성자 commentAuthors, 붙은 글 = 슬라이드 제목)·새 [MS-PPTX] `p188:cmLst`(작성자 authors 파트, 붙은 곳 = `ac:txMkLst` 글 범위 cp·len / `ac:deMkLst` 도형 글 / 그 밖 슬라이드 제목, 답글은 원 메모 다음에 따로). 블록 순번은 그 슬라이드 블록 안에서 찾고 못 찾으면 슬라이드 첫 블록 |
+| `src/ppt/parser.ts` · `src/ppt/record.ts` · `src/ppt/order.ts` · `src/ppt/ole.ts` | PPT(PowerPoint 97-2003, OLE2) 파싱: [MS-PPT] 2.1.2 순서대로 Current User → 편집 사슬(UserEditAtom, 오프셋이 줄어야만 이음) → persist 표 → DocumentContainer → 슬라이드·노트 목록. 슬라이드 글은 그림(OfficeArt) 도형을 그리는 순서로 걷고(`pptxOrder: "position"` 이면 겹마다 ClientAnchor·ChildAnchor 자리로 PPTX 의 `xyCut` 을 같이 쓴다, `order.ts`), 엑셀 개체는 `charts` 일 때 도형 ExObjRefAtom → ExOleEmbedContainer 의 ExOleObjAtom → persist 표의 ExOleObjStg(무압축·zlib) 저장소 Workbook 을 HWP 엑셀 개체와 같은 시트 표로(`ole.ts`: 저장소 자리마다 한 번 읽고, 읽은 저장소 바이트는 문서 64MB 합계, 낼 때마다 본문 글자 예산에 센다. 링크 개체는 읽지 않는다), 개체 틀 글은 OutlineTextRefAtom 이 슬라이드 목록 글을 가리킨다. 노트는 NotesAtom.slideIdRef 로 잇는다. 글머리·수준은 글 뒤 StyleTextPropAtom 의 문단 run, 정하지 않은 글머리는 SlideAtom.masterIdRef → 마스터 목록 → (제목 마스터면 그 주 마스터) → TextMasterStyleAtom(글 종류·수준별) → 문서 기본(DocumentTextInfoContainer). 자동 번호는 PP9 확장 StyleTextProp9Atom(글상자 = 도형 꼬리표 "___PPT9", 개체 틀 글 = 문서 꼬리표 OutlineTextProps9 의 슬라이드·글 번호)을 글자 run 의 pp9rt 묶음으로 문단에 붙이고, 글머리가 켜진 문단만 번호 목록. 글자 run 의 position 은 위·아래첨자, symbolFontRef(없으면 fontRef)가 Symbol 이면 U+F0xx 를 Symbol 글꼴표(`docx/symbol-font.ts`)로. 글상자 없는 워드아트는 속성표 gtextUNICODE. 날짜·쪽 번호·바닥글 도형은 PlaceholderAtom 이나 RoundTripHFPlaceholder12Atom 으로 알아보고 버리며, 글 속 쪽 번호 자리(SlideNumberMCAtom 이 가리키는 "*")는 슬라이드 번호로. 그림(`src/ppt/pictures.ts`)은 도형 속성표의 pib → 문서 BStore(DrawingGroup → OfficeArtDggContainer) 항목 → FBSE 안 BLIP(embeddedBlip 이 있으면 foDelay 는 무시, [MS-ODRAW] 2.2.32) 또는 Pictures 스트림(foDelay), 메타파일은 cbSize·문서 128MB 예산 안에서 DEFLATE 를 풀고 DIB 에는 BMP 파일 머리를 붙인다. 그림 설명(imageAlt)은 주·제3 속성표의 wzDescription(복합 속성 글은 항목 배열 뒤 차례대로). 글 링크는 글 뒤 MouseClickInteractiveInfoContainer(InteractiveInfoAtom 이 주소 열기면 exHyperlinkIdRef)와 바로 뒤 TextInteractiveInfoAtom 의 글 범위 짝, 주소는 문서 ExObjListContainer 의 ExHyperlinkContainer TargetAtom(sanitizeHref). 표는 그룹의 첫 도형(그룹 자신) 주·제3 속성표에 tableProperties(0x039F) fIsTable 이 선 그룹: 칸 = OfficeArtChildAnchor 가 있는 선 아닌 도형, 칸 모서리 x·y 로 격자를 짓고 여러 격자 칸을 덮는 사각형은 병합(buildTable·표 칸 예산은 PPTX 와 같음). 슬라이드 메모는 슬라이드 꼬리표 "___PPT10"(SlideProgTagsContainer → PP10SlideBinaryTagExtension)의 Comment10Container 마다 작성자(CString 0)·글(CString 1)·시각(Comment10Atom SYSTEMTIME), 붙은 글은 PPTX 옛 메모처럼 슬라이드 제목(locateMemoBlocks·메모 예산은 PPTX 와 같음). 출력 꼴은 PPTX 와 같고(`pushParagraphs`·`notesBody` 공유), 레코드 수·그릇 깊이·편집 사슬·persist 항목·슬라이드 수·글자 수 상한이 있다 |
+| `src/table/builder.ts` · `markdown.ts` · `md-escape.ts` | 2-pass 그리드 테이블 빌더 · IRBlock[] → 마크다운 변환 · 출력 글 이스케이프(builder.ts 가 셋 다 다시 내보냄), `escapeHtmlCellText`로 HTML 칸 원문 이스케이프. 캡션 안 표(`captionBlocks`)는 `captionToMarkdown`/`captionToHtml` 이 표로 낸다. 문서 표 칸 예산 `claimTableCells`·`tableBudgetWarning`(HWP3·HWP5·HWPX 공용, 아래 설계 결정) |
+| `src/table/gfm-protect.ts` | `escapeGfm` 이 이스케이프하지 않는 스팬(그림 참조·안전 스킴 링크 주소·수식·맨 http 주소) 찾기를 한 번 훑기로. 종전 정규식 하나와 같은 자리·같은 고르기 차례, 꼬리 끝은 `utils.stopFinder` 가 앞선 답을 이어 쓴다 |
+| `src/table/layout-frames.ts` | 보이지 않는 틀 표 풀기 `unframeLayoutTables`(v4.17.0, `layoutTables` 기본 visual): 파서가 칸마다 단 보이는 변(`CELL_EDGES`: HWPX borderFill·HWP5 BORDER_FILL·한컴 PDF 칸 클립 격자의 실제 획)으로 ① 위아래 두 칸 사이 가로선만 보이는 짧은 한 줄 칸 쌍을 `$\frac{}{}$` 로 합치고(표 온 폭 두 칸은 2×1 표만) ② 세로선이 보이는 행·온 폭 가로선 사이 칸 둘 이상인 행을 표 띠로 남겨 새 표로 다시 짠다(안 쓰는 격자선·선 밖 빈 칸·빈 여백 행·후행 빈 열 접기). 나머지 행은 문단, 칸 안 표는 재귀. 곁정보 없는 표는 그대로. 그림 칸은 `CONTENT_CELLS`(PDF). 후행 빈 열은 열마다 시작 칸 수를 한 번 세고 오른쪽 끝에서 한 번 훑어 접는다. 칸 여럿인 글 행은 칸 글을 공백 하나로 잇고 이은 칸 글을 `JOINED_CELL_TEXTS`(builder, 공개 IR 밖)에 둔다: 마크다운 균등배분 접기는 문단 통째로 판정하되 칸 사이 공백은 남긴다 |
+| `src/render/svg-render.ts` | 레이아웃 보존 렌더: HWPX 조판 캐시(lineseg·cellAddr·pos)를 SVG 절대배치로. 문단·표·이미지·도형 region 기록 + `<g data-kordoc-*>` 래퍼. 포맷 무관 단계 `renderSectionRoots`(구역 DOM→페이지 버퍼)·`assemblePageSvgs`(페이지별 standalone SVG) 를 HWPX·HWP5 어댑터가 공유 (#75). HWPX 파트는 `HwpxPartReader` 로 읽는다(HWPX ZIP 또는 묶지 않은 HWP 변환본) |
+| `src/render/svg-section.ts` · `svg-objects.ts` | 구역 하나 → 쪽 버퍼(쪽 나눔 프리패스·본문·바탕쪽·머리말·각주·미주·쪽 테두리·쪽 번호) · 표·그림 그리기(`drawTable`·`drawPic`, 쪽을 넘는 표의 쪽 계산 `tableContPages`) |
 | `src/render/para-model.ts` | 렌더 문단 모델(슬롯 스트림: 글자·필러·탭)·탭 정지점(`tabAdvance`: autoTabLeft 첫 줄 = 내어쓰기, 기본 40pt)·표 실효 높이. svg-render·reflow 공유(그리기 코드 비의존) |
 | `src/render/scene.ts` | RenderScene 계약 — 1-based 페이지·페이지 로컬 pt bbox·결정적 region id(`table-000017`)·다중 페이지 조각·parentId·sourceId |
 | `src/render/document.ts` | 통합 렌더 API `renderDocument`/`renderDocumentToScene` — 포맷 감지(hwpx→svg-render / hwp→hwp5-scene)→페이지 선택→svg/html/png/jpeg/pdf 자산 |
 | `src/render/hwp5-scene.ts` | HWP5 렌더 어댑터 (#75 Task 7) — BodyText 레코드(LINE_SEG·CTRL/TABLE/LIST_HEADER·SHAPE_COMPONENT/PICTURE)를 HWPX 동형 section DOM 으로 합성해 공용 렌더러(`renderSectionRoots`/`assemblePageSvgs`)에 전달. 레코드 오프셋 실측은 헤더 주석 |
 | `src/hwp5/table-ids.ts` | HWP5 표 순번 `t{N}` 프리패스 — 파서 `IRTable.sourceId` 와 렌더 `RenderRegion.sourceId` 공용 키 |
 | `src/render/html.ts` · `pdf.ts` · `regions.ts` | 레이아웃 HTML(`.kordoc-page[data-page]`+인쇄 CSS) · HTML→PDF(puppeteer-core optional) · region crop(`cropRect` bbox×실배율, `extractRenderedRegions`) |
-| `src/table/classifier.ts` · `analyze.ts` · `visual.ts` | 표 분류(의미/비표/불확실 휴리스틱, 키워드는 구조 증거 게이트) · opt-in 트리 배선+표현 정책 · 분류↔렌더 region 조인(HWPX `hp:tbl id`·HWP5 `t{N}`)·`extractTables` (#76) |
+| `src/table/classifier.ts` · `analyze.ts` · `visual.ts` | 표 분류(의미/비표/불확실 휴리스틱, 키워드는 구조 증거 게이트) · opt-in 트리 배선+표현 정책 · 분류↔렌더 region 조인(HWPX `hp:tbl id`·HWP5 `t{N}`)·`extractTables` (#76). 한 id 를 여러 표가 쓰면 같은 id 안에서 나온 차례로 짝짓고(파서·렌더 모두 문서 순서), 조각은 짝지은 region id 로 붙인다. 렌더 여부는 파서가 정한 형식(`fileType`)으로 가른다 |
 | `src/render/layout.ts` | 렌더 순수 계산 — uint32 음수(toInt32), 표 열 경계 전파 솔버, 행 높이(max+콘텐츠 성장) |
 | `src/render/head-styles.ts` | 렌더용 header.xml 스타일 — charPr(크기·굵기·색·장평·자간)/paraPr 정렬/borderFill |
-| `src/diff/compare.ts` | 문서 비교 (블록 단위 diff) |
+| `src/diff/compare.ts` · `align.ts` · `text-diff.ts` | 문서 비교 (블록 단위 diff). 정규화 글(표는 차원과 칸마다 글)이 같은 블록을 Myers 로 기준점 삼고(편집 거리 2,000 초과면 양쪽에 한 번씩만 나오는 글의 LIS 로 나눠 다시), 기준점 사이 구간만 유사도로 짝짓는다(구간 쌍 25만 초과면 비례 대각선 둘레 창, 모든 구간의 대각선부터 한 겹씩 함께 넓힌다). 짝 고르기는 짝 수 다음 유사도 합 최대(펜윅 트리). 쌍 유사도는 길이 차·글자 구성 상한으로 거른 뒤 비트 병렬 Levenshtein, 비교 한 번에 거르기·유사도 계산 예산(약 1초)을 두고 넘으면 더 넓히지 않는다(남은 블록은 삭제+추가). unchanged 는 글이 같은 짝뿐. 표 칸 diff 는 같은 방식으로 행부터 맞춘다 |
 | `src/form/recognize.ts` | 양식 서식 레이블-값 쌍 추출, 라벨 셀 판별 |
-| `src/form/match.ts` | 양식 필드 매칭 공용 유틸 (정규화, 접두사 매칭, 인셀 패턴 채우기) |
-| `src/form/filler.ts` | IRBlock[] 기반 양식 필드 값 채우기 |
+| `src/form/process-chart.ts` | 처리 절차 그림 행 `processChartRows`("처리절차" 제목 행부터 표 끝, 제목이 없으면 상자 사이 화살표 행 구역): 칸 찾기·두 채우기 경로 모두 건너뛴다 |
+| `src/form/match.ts` | 양식 필드 매칭 공용 유틸 (정규화, 접두사 매칭, 인셀 패턴 채우기). 접두사 매칭은 이름이 꼭 같은 칸이 문서에 없는 키만 |
+| `src/form/keep.ts` | 값 칸을 덮지 않을 자리 `keepReason`(앞부분만 같은 칸의 글·다른 칸의 이름·묶음 머리·안내 글 ※·고르기 칸)과 경고 `settleKept` (두 채우기 경로 공용) |
+| `src/form/filler.ts` · `ir-text.ts` | IRBlock[] 기반 양식 필드 값 채우기. 렌더는 강조 조각이 든 문단에 `spans`, 그림·강조·중첩 표가 든 칸에 `cell.blocks` 를 쓰므로 글을 바꿀 때 셋을 함께 맞춘다 |
+| `src/form/seal.ts` · `memo.ts` | 도장(글 앞 부유 그림)·메모(MEMO 필드). 앵커는 둘 다 `paraTCharMap` 표시값(한컴 PUA 기호 "(인)" 을 편 글)에서 문서 순서로 찾아 등장 순번이 파싱 출력과 같다. 도장 가로 자리: 본문 폭은 렌더(`readSectionGeom`)와 같은 규칙(landscape NARROWLY 면 폭·높이 바꿈, 제본 여백), 줄이 넘어가는 문단은 글자 폭으로 줄 나눔을 흉내 내 앵커 줄 안 자리(한글 줄 배치 캐시가 한 줄이면 한 줄, 세로는 캐시 vertpos 또는 줄 간격), 용지 오른쪽 끝 밖이면 안으로 당기고 경고. 크기 300mm·dx·dy ±1000mm 상한 |
 | `src/form/filler-hwpx.ts` | HWPX XML 직접 조작으로 양식 채우기 (원본 서식 100% 보존) |
 | `src/ocr/engine.ts` | 내장 텍스트 OCR 엔진 — PP-OCRv5 korean det(DBNet)+rec(CTC) ONNX 추론, 모델 선택마다 세션 하나(로컬 모델 파일은 읽은 바이트를 SHA-256 대조 뒤 그 바이트로 연다). `ocrChars` 의 글자 신뢰도·대안은 greedy 디코드(`ctcDecode`)가 같은 시점에서 함께 낸다 |
-| `src/ocr/models.ts` | OCR 모델 스펙(HF 공식 변환본, SHA 핀 — server det·v6 medium det·손글씨 rec 는 고를 때만 받는 선택 모델) + 모델 선택(`ocrDet`·`ocrRec`·`ocrRecDict`) + inference.yml 사전 파서 |
+| `src/ocr/engine-params.ts` · `engine-decode.ts` · `row-marks.ts` · `number-reread.ts` · `engine-load.ts` | engine.ts 에서 나눔(engine.ts 가 공개 이름을 다시 내보냄): 결과 타입·조율 값·문턱값 · CTC 디코드(`ctcDecode`)·연결 성분 박스 · 줄과 행 가장자리 표지 · 숫자 다시 읽기 판정 · optional dependency·모델 파일 읽기 |
+| `src/ocr/models.ts` | OCR 모델 스펙(HF 공식 변환본, SHA 핀. server det·v6 medium det·손글씨 rec 는 고를 때만 받는 선택 모델) + 모델 선택(`ocrDet`·`ocrRec`·`ocrRecDict`) + inference.yml 사전 파서. 준비(`ensureOcrModelsFor`)는 `formula/models.ts` `ensureCachedModels` 를 쓴다. `unreadyOcrModels` 는 받지 않고 SHA-256 까지 검증만(자동 OCR) |
+| `src/ocr/fetch-gate.ts` | 문서 하나의 손글씨 rec 받기 `ModelFetchGate`: 모델 선택마다 문서에 한 번만 받아 보고 실패도 기억, 받기를 기다린 시간을 잰다. 쪽 제한 시간 `withPageTimeout` 은 그 시간을 빼고 잰다(PDF·멀티페이지 이미지·삽입 그림 OCR 이 문서마다 하나를 만든다) |
 | `src/ocr/options.ts` | OCR 엔진 옵션 값 검증 — parse()·parse-worker 공용, 모델 모듈을 끌어오지 않는다 |
 | `src/ocr/ctc-beam.ts` | `ocrLineCandidates`: rec 출력에 CTC prefix beam search 를 돌려 줄의 상위 읽기 후보와 확률을 낸다(빔 32·시점마다 상위 8 클래스). greedy 디코드·줄 글·`confidence` 는 그대로 |
 | `src/ocr/page-images.ts` | `pageImages`: OCR 경로가 읽은 페이지 래스터를 PNG·무손실 WebP 로 모은다. 누적 128MB·래스터 픽셀 합계 10억 상한(렌더링·인코딩 전에 잡는다) |
-| `src/ocr/pdf-ocr.ts` | PDF OCR 브릿지 — pdfium 래스터 → 내장 엔진/사용자 프로바이더 → 블록 파이프라인 (좌표는 PDF pt 환산, **pdfium page.number 는 0-based — +1 환산 필수**). 벡터 글자 쪽(`vector_text`)은 기울기 보정 없이 그 쪽 실제 벡터 괘선으로 표 복원. `ocrLines` 쪽 줄은 블록과 함께 돌려준다(래스터 px) |
+| `src/ocr/pdf-ocr.ts` | PDF OCR 브릿지: pdfium 래스터 → 내장 엔진/사용자 프로바이더 → 블록 파이프라인 (좌표는 PDF pt 환산, **pdfium page.number 는 0-based, +1 환산 필수**). 벡터 글자 쪽(`vector_text`)은 기울기 보정 없이 그 쪽 실제 벡터 괘선으로 표 복원. `ocrLines` 쪽 줄은 블록과 함께 돌려준다(래스터 px). 자동 OCR 설정(`noFetch`)은 모델을 받지 않고 캐시 파일을 검증만 해 깨졌으면 "OCR 모델 캐시 손상" 으로 OCR 하지 않는다. 손글씨 다시 읽기는 검출 상자 0 인 쪽(`stats.detected`)을 건너뛰고, 큰 검출 다시 읽기는 det 긴 변 4096 안에서 |
 | `src/ocr/ruling-lines.ts` | 래스터 괘선 감지 — 페이지 픽셀 이진화+런렝스로 표 수평/수직 선 추출 → 선 기반 표 파이프라인 공급 (오탐 방어 3겹: 최소길이 20pt·두께 상한 2.5pt·양측 잉크 포위 제외). 점선 괘선·채움 사각형 변(표 괘선에 맞물린 것만)·흐린 선(잉크 상한 205) |
-| `src/ocr/embedded-image-ocr.ts` | HWP·HWPX 삽입 그림 속 글(#143): `ocr` 가 `true`·`"force"`·함수일 때만 그림 블록 뒤에 image-ocr 결과 블록을 넣음(장식 그림·WMF·EMF 건너뜀, 기본은 산출 불변) |
+| `src/ocr/embedded-image-ocr.ts` | HWP·HWPX 삽입 그림 속 글(#143): `ocr` 가 `true`·`"force"`·함수일 때만 그림 블록 뒤에 image-ocr 결과 블록을 넣음(장식 그림·WMF·EMF 건너뜀, 기본은 산출 불변). 같은 그림 바이트(SHA-256)는 한 번만 읽어 참조마다 사본을 넣고, 서로 다른 그림은 문서당 100개(`MAX_EMBEDDED_OCR_IMAGES`)까지, 넘으면 PARTIAL_PARSE |
+| `src/pdf/formula/pipeline.ts` | 수식 OCR(MFD 검출 + MFR 인식). 세션 셋은 프로세스에서 함께 쓴다(`getFormulaPipeline`, 실패는 기억하지 않음), pdfium 은 `runOnBuffer` 마다 연다. 쪽은 2배율로 그리되 OCR 래스터 상한(`MAX_OCR_PIXELS`) 안으로 줄이고(`downscaled`), 건너뛴 쪽·영역은 `failures` 로 돌려 호출자가 PARTIAL_PARSE 경고로 낸다 |
+| `src/pdf/formula/models.ts` | 모델 받기·검증(OCR·수식·개인정보 모델 공용). `ensureCachedModels`: 프로세스에서 SHA-256 을 확인한 파일(크기·수정 시각)은 다시 해시하지 않고, 같은 파일을 준비하는 호출은 진행 중인 일 하나를 같이 기다린다. 받기 실패는 KordocError "모델 받기 실패(사유)"(호스트 이름까지만, 전체 주소 없음), 받은 바이트 없이 60초면 끊는다 |
 | `src/ocr/image-ocr.ts` | 이미지(PNG/JPG/WebP·TIFF·GIF·AVIF, BMP 는 kordoc 디코더, HEIC 는 libheif-js) 직접 입력 OCR — 멀티페이지 TIFF 는 페이지마다: sharp 디코딩 → 기울기 보정 → 내장 엔진 상시 적용 + 괘선 감지 (해상도는 메타데이터·쪽 비율로 추정, 없으면 216dpi) |
 | `src/ocr/line-split.ts` | 검출 박스 픽셀 분석: 세로로 이어 붙은 키 큰 박스(세로쓰기 머리·균등배분 목차)를 행 밴드로 갈라 따로 인식, 잉크 경계(`inkBounds`)로 박스 좌표 조임. 목차 리더 점 무리(`leaderRuns`)·숫자 앞 △▲ 판정. 글리프 모양 판정(괄호 「」【】·따옴표 머리·원문자 고리·로마 숫자 세로 획·줄 머리 글머리 ◎●▪□)과 한 줄 박스에 걸린 이웃 줄 끝자락·상자 테두리(`edgeTrim` — 엔진이 그 부분을 배경으로 지운 crop 도 인식해 신뢰도 0.06 넘게 높을 때만 씀, 그림 영역 OCR 에선 끔) |
+| `src/ocr/ink.ts` · `glyph-shapes.ts` · `checkbox-frames.ts` | line-split.ts 에서 나눔(line-split.ts 가 다시 내보냄): 박스 휘도·잉크 대비 통계·잉크 연결 성분 · 글리프 모양 판정 · 서식 체크 칸 |
 | `src/ocr/glyph-restore.ts` | 인식 글자열 되살리기 배선(`restoreGlyphs` — CTC 글자와 1:1 배열 한 벌을 도는 단일 패스): 글자 자리(steps)를 박스 픽셀로 옮겨 line-split 모양 판정으로 [ ] → 「」【】, 곧은 따옴표 → ‘“(연도 생략·줄에 하나뿐인 자리만), 숫자 → ①~⑨, 두 글자 사이에서 빠진 · ▲ 「 」 □(`gapGlyphs`, 공백 자리 · 와 0 자리 □ 포함), I·Ⅱ → Ⅰ~Ⅲ(획 수)·"." 로 시작한 제목 줄 앞 로마 숫자, 서식 체크 칸(`checkboxFrames` — 가는 테두리 □·꺾쇠 [ ] 와 안의 표시)을 ☑·□·[√]·[] 로 |
 | `src/ocr/postprocess.ts` | OCR 문자열 후처리: 사전에 없는 공문서 기호 복원(○·△·곧은/굽은 따옴표·○○ 자리표시), 쉼표 숫자 붙임, 떠도는 리더 점 제거, 목차 한 줄 잇기(리더 양쪽·쪽번호 열 맞춤), "(cid:)"·배경 도안 환각 제거 |
 | `src/ocr/crop.ts` | 인식 입력 준비: 밴드 서브 박스 좌표·라인 crop 리사이즈(회전 포함) |
 | `src/ocr/deskew.ts` | 스캔 기울기 보정: 투영 프로파일 제곱합으로 각도 추정, PDF·이미지 경로 공통. 페이지를 겹치는 가로 띠로 나눠 띠마다 각을 재고, 위아래 각이 다르면(원근) 회전 대신 행마다 세로로 밀어 편다(`dewarp`) |
 | `src/shared/offline.ts` | 폐쇄망 게이트 — `KORDOC_OFFLINE` 아웃바운드 킬스위치(`assertNetworkAllowed`), `KORDOC_ROOT` 파일 접근 루트 제한(`assertWithinRoot`, realpath 기준). **새 네트워크 호출은 반드시 여기를 경유** |
+| `src/shared/input-file.ts` | 문서 입력 파일 읽기 `readInputFile`: O_NONBLOCK 으로 열고 연 fd 의 fstat 이 일반 파일이 아니면 오류(/dev/zero·FIFO 는 stat 크기 0), fstat 크기만큼 읽고 더 있으면 상한(500MB) + 1 바이트에서 멈춘다. `parse(경로)`·`fillForm`·`renderDocument`·`extractTables`·parse-worker·CLI(루트 변환과 사용자 파일을 읽는 모든 하위 명령)·MCP `readValidatedFile` 공용. CLI 의 표준 입력 "-" 는 `readInputStdin`(같은 상한) |
 | `src/shared/generate-images.ts` | CLI·MCP 생성 이미지 로더 `loadGenerationImages` — 파일마다 실경로를 이미지 폴더(MCP 는 `KORDOC_ROOT` 도) 안인지 보고 `O_NOFOLLOW`·일반 파일만 연다. 한글·URL 인코딩·하위 폴더 이름 지원 (#101) |
 | `src/shared/symbol-fonts.ts` | Wingdings 코드표 SSOT: PDF 심볼 폰트 글리프와 HWP/HWPX 한컴 심볼 PUA(U+F021~F0FF) 공용 |
 | `src/shared/model-bundle.ts` | OCR·수식 모델 오프라인 사이드로드 (`kordoc models --export/--import`) — SHA 스펙이 SSOT, manifest 없음 |
 | `src/shared/chart-xml.ts` | DrawingML 차트(c:chartSpace) → 캡션 달린 표(항목 열 + 계열 열, 값 캐시 기준), SmartArt 데이터 → 중첩 목록. PPTX·DOCX·XLSX·HWPX(`Chart/chartN.xml`)·HWP(OLE 안 OOXML 차트, `hwp5/ole-chart.ts`) 공용. 재현율은 `bench/chart-recall.mjs` |
-| `src/page-range.ts` | 페이지 범위 문자열 파싱 (`"1-3,5"` → `Set<number>`) |
+| `src/shared/mathml.ts` | 표현 MathML(W3C MathML 3.0 3장 요소) → LaTeX. ODT 수식 개체(`Object N/content.xml` 의 math)를 DOCX 수식과 같은 `$…$`·`$$…$$` 로. semantics 의 annotation 은 읽지 않고, 큰 연산자·함수 이름·악센트 표는 docx/equation.ts 와 같이 씀, 깊이 상한에서 안쪽을 버리고 PARTIAL_PARSE |
+| `src/shared/read-lines.ts` | NDJSON 한 줄씩 읽기 `readLines`: \n(0x0A) 바이트로만 자르고 상한을 넘은 줄은 `tooLarge`. parse-worker protocol 1·2 와 render-worker 의 요청, `kordoc serve` 가 받는 워커 응답 공용(node:readline 은 U+2028·U+2029 에서도 줄을 나눈다) |
+| `src/shared/warning-cap.ts` | 반복 경고 상한 `pushCapped`(XLSX·XLS·PPT·PPTX·DOCX·ODT·HWPX·HWP·HWP3 그림 경고와 HWPX 건너뛴 도형): 같은 경고 목록(문서 하나)에서 같은 머리·코드·사유는 처음 10건만 싣고 그 뒤는 그 자리 요약 한 줄("<머리> 경고 N건 생략 (같은 사유: …)")의 수만 늘린다. 머리마다 사유가 20가지를 넘으면 나머지는 "그 밖 사유" 한 줄 |
+| `src/page-range.ts` | 페이지 범위 문자열 파싱 (`"1-3,5"` → `Set<number>`). `firstPages` 는 쪽 수를 모를 때 작은 번호부터 n 쪽(MCP render_document 가 응답에 담을 쪽만 렌더) |
 | `src/page-markdown.ts` | 페이지별 마크다운 사영 (#68) — `IRBlock.pageNumber` 로 갈라 페이지마다 `blocksToMarkdown()`. `parse()` 가 `ParseSuccess.pages` 로 붙인다 |
-| `src/watch.ts` | 디렉토리 감시 모드 + Webhook 알림 |
+| `src/watch.ts` | 디렉토리 감시 모드 + Webhook 알림. 결과 이름은 `createOutputNamer`: 보통 `보고서.md`, 이름이 같은 다른 문서가 이미 쓰면 `보고서.pdf.md`. 파일은 먼저 열고(`O_NOFOLLOW`) 연 fd 의 dev·ino 가 실경로로 찾은 감시 폴더 안 파일과 같을 때만 그 fd 로 크기 대기·읽기(하드링크는 건너뜀). 변환 칸(3)은 변환을 마치면 비우고 웹훅은 칸 밖에서 동시 4개까지, 상태 줄까지 전체 기한 10초, 2xx 아니면 실패, 5xx·연결 오류는 1초·3초 뒤 다시 |
 | `src/cli.ts` | Commander 기반 CLI 진입점(루트 파싱 명령). 하위 명령은 `src/cli/commands-{docs,generate,render,system,worker,serve}.ts` (등록 순서 = 도움말 순서) |
 | `src/serve/` | `kordoc serve` HTTP API. 서버가 업로드·작업 한도를 관리하고 SQLite와 로컬 파일에 작업을 저장한다. 상주 `parse-worker --protocol 2` 자식 프로세스가 요청한 결과 필드를 반환한다. [HTTP API](http-api.md) |
-| `src/mcp.ts` | MCP 서버 진입점 (Claude/Cursor 연동, 22개 도구). 도구는 `src/mcp/tools-{parse,form,render,generate,lint,convert}.ts`, 경로 검증·파일 읽기는 `src/mcp/shared.ts` (테스트용 헬퍼 재수출) |
+| `src/mcp.ts` | MCP 서버 진입점 (Claude/Cursor 연동, 23개 도구). 도구는 `src/mcp/tools-{parse,form,render,generate,lint,convert}.ts`, 경로 검증·파일 읽기는 `src/mcp/shared.ts` (테스트용 헬퍼 재수출). 응답 상한(200,000자)을 넘는 JSON 은 `src/mcp/json-page.ts` `jsonPage`(필드·표)와 `chunkPage`(청크)가 항목 경계에서 끊고 `next_offset` 을 준다. 결과를 쓰는 도구는 쓸 파일을 모두 이름 지은 뒤 `assertNotInput` 으로 입력(문서·견본·그림·값 파일)과 파일 정체를 견주고 쓴다(55차 리뷰). 무거운 도구 20개는 `src/mcp/limits.ts` `heavyTool` 로 실행한다: 동시 2개·한 호출 10분, SDK 의 취소 신호와 시간 상한을 합친 signal 을 parse 로 넘기고, 멈춘 호출은 바로 오류로 답하되 일이 끝날 때까지 칸을 차지하며 `writeOutputFile` 이 AsyncLocalStorage 의 신호를 보고 쓰지 않는다 |
 | `src/print/renderer.ts` | 인쇄용 Chromium 공용 기동 `launchLockedPage`: JavaScript 끔·data:/about: 외 요청 차단·기동 한도 90초. 렌더 PDF도 공유 |
 | `src/render/rasterize.ts` | SVG → PNG 래스터 (sharp optional, render_document MCP용) + `rasterizePageSvg` 페이지 단위 png/jpeg(실배율 보고) |
-| `src/redact.ts` | PII 탐지·마스킹 엔진: 정규화·겹침 처리·마크다운 표 머리글 문맥(선형 시간). 룰 정의는 `redact-rules.ts`(번호형)·`redact-name-address.ts`(인명·주소) |
+| `src/redact.ts` | PII 탐지·마스킹 엔진: 정규화·겹침 처리·인라인 표지(선형 시간). 룰 정의는 `redact-rules.ts`(번호형)·`redact-name-address.ts`(인명·주소) |
 | `src/redact-rules.ts` | redact 룰: 룰별 정규식 변형·검증기(생년월일·Luhn·사업자/법인 체크섬·전화 국번)·라벨 사전(창 안 라벨 전부 반영) |
 | `src/redact-name-address.ts` | opt-in 룰 `name`·`address` (v4.14.4): 인명은 문맥 게이트(역할어·호칭·라벨·연락처 괄호·나열·표 머리글 "성명") + 성씨 사전, 문맥 없는 맨이름은 안 잡음. v4.15.0: 회의록 발언자·기관 직함 앞 이름·결재란·도로명 변형 보강과 오탐 정리. 주소는 도로명·지번 문법 + 행정구역 사전, 시·도·시·군·구는 남기고 그 아래를 가림, 행정구역만 있는 글은 주소 아님. 룰을 손대면 `redact-bench.mjs --corpus --corpus-rules=name,address` 로 오탐 재실측 |
 | `src/redact-doc.ts` | 파일 단위 마스킹 `redactDocument`(CLI `redact`·MCP `redact_document`): parse → 탐지 → 컨테이너 수술 → 재파싱 잔존 검사. 본문에서 찾은 값(리터럴)은 마크다운 출력 다른 자리에도 전파, 바이너리 조각에는 인명·주소 룰 대신 리터럴만 |
 | `src/redact-hwpx.ts` · `redact-hwp5.ts` | 컨테이너 PII 수술: HWPX 는 ZIP 안 모든 XML 문단·텍스트 노드·속성·미리보기, HWP5 는 전 스트림 레코드(같은 길이 치환, 한컴 압축 꼬리 보존, 미할당 섹터 wipe) |
 | `src/redact-scrub.ts` | 파일 마스킹 공용: 텍스트 탐지(룰+리터럴), 바이너리 문자열 조각 훑기(UTF-16·OLE·EMF), 빈 미리보기 이미지 |
+| `src/redact-table.ts` | 가리기의 표 문맥: 칸마다 열 머리 글(제목 행·두 줄 머리·세로 병합·칸 안 표, `headingTracker`)과 마크다운 표 행 나누기. 마크다운·HWPX·HWP·미리보기·재검사가 같은 기준 |
+| `src/redact-cells.ts` | 문단 하나로는 안 보이는 번호: 칸을 넘는 번호(`crossCellPii`, 한 글자 칸·앞뒤 열)와 한 칸 안에서 줄이 바뀐 번호(`brokenPii`) |
+| `src/redact-history.ts` | HWP 5.x 문서 이력(DocHistory) 가리기: 레코드를 나눠 HWPML 글을 문단·표 행 단위로. 읽지 못하면 미검사 |
 | `src/chunks.ts` | RAG용 구조 청킹 — IR 위계(헤딩·listDepth·표) → breadcrumb 청크 JSON |
 
 ## 주요 설계 결정
 
 - **IR 패턴**: 파서가 직접 마크다운을 생성하지 않고, `IRBlock[]`로 정규화 후 `blocksToMarkdown()`에서 일괄 변환
 - **2-pass 테이블**: Pass 1에서 colSpan/rowSpan 고려한 그리드 크기 계산, Pass 2에서 셀 배치
+- **표 칸 예산**: 표 하나의 격자는 `MAX_TABLE_CELLS`(200만 칸) 안이다(열이 적으면 행 상한을 늘린다). HWP3·HWP5·HWPX 는 격자를 깔기 전에
+  `claimTableCells`(table/builder) 로 묻는다: 격자가 셀 수의 64배(`SPARSE_GRID_RATIO`)를 넘거나 문서 전체 표 격자 누계가 같은 200만 칸을 넘으면
+  표 대신 캡션과 칸 글을 표 자리에 문단으로 내고, 다 읽은 뒤 TRUNCATED_TABLE 경고 하나(`tableBudgetWarning`). 예산은 문서마다 하나
+  (HWP3 파서 문맥, HWP5 `Hwp5DocState`, HWPX `SectionShared`). HWP3 는 이웃 탐색 전에, HWP5 는 겹침 정리 전에, HWPX 는 builder 에 `budget` 을
+  넘겨 격자 할당 직전에 묻는다. 계단꼴 셀 표 하나가 200만 칸이었고 표 수만큼 곱해졌다. 코퍼스 표는 많아야 HWP3 8.3배·HWP5 14.1배·HWPX 15.4배,
+  문서 누계 많아야 52,770칸. XLS 레코드 수 상한(100만)도 문서 단위이고 닿으면 PARTIAL_PARSE
+- **그림 화소 예산**: 원본 그림을 화소로 푸는 단계(빈 그림 빼기·형식 변환·HWP·HWP3 그림 인라인)는 문서마다 `PixelBudget`(image/transcode.ts,
+  합계 2억 화소) 하나를 쓴다. parse 가 형식마다 만들어 단계에 넘기고(HWP5·HWP3 파서의 인라인 포함), 디코더(BMP·WMF 속 DIB·PCX·DCX·HEIC)는
+  RGBA 를 잡기 전에, sharp 경로(GIF·TIFF 등)는 머리 크기(metadata)로 예산에서 뺀다. PNG·JPEG·WebP 는 기본으로 풀지 않는 형식이라 넣지 않는다
+  (빈 그림 빼기에 넣었더니 사진 많은 코퍼스 문서 3건이 2억을 넘었다, sharp 장당 상한만). 같은 그림(이름)은 단계가 여럿이어도 한 번만 뺀다(`decodeInBudget`).
+  RLE BMP 는 따로 압축 바이트당 1,024화소(100만 화소 아래 제외, 예산 없는 OCR·렌더 경로에도). 넘는 그림은 원본 그대로 두고 마지막 그림
+  단계가 SKIPPED_IMAGE 경고 하나. PCX 는 반복이 63바이트까지라 압축 바이트당 화소가 본디 묶여(8비트 31.5) 비율 상한 없이 예산만 본다.
+  코퍼스 그림 문서 743건은 많아야 6,040만 화소
+- **OCR·수식 모델 받기 (55차 리뷰)**: ocr 을 지정하지 않은 PDF 의 자동 OCR 은 받지 않는다. 캐시 파일을 SHA-256 으로 검증만 하고 깨졌으면
+  "OCR 모델 캐시 손상" 경고와 NEEDS_OCR 만 낸다. OCR 을 켠 호출의 손글씨 rec 받기는 문서에 한 번(실패 기억), 쪽 제한 시간 밖에서 기다린다.
+  검증은 파일마다 프로세스에서 한 번, 같은 파일을 동시에 받으면 받기 하나를 같이 기다리고, 수식 파이프라인 세션도 프로세스에서 함께 쓴다
 - **깨진 ZIP 복구**: HWPX Central Directory 손상 시 Local File Header(PK\x03\x04) 직접 스캔
-- **PDF 엔진 wasm**: `src/pdf/hayro-pdf.wasm` 을 빌드가 `dist/` 로 복사하고 `import.meta.url` 옆에서 읽는다(재생성: `node rust/hayro-pdf/build.mjs`). cfb는 `noExternal`로 번들에 포함
+- **PDF 엔진 wasm**: `src/pdf/hayro-pdf.wasm` 을 빌드가 `dist/` 로 복사하고 `import.meta.url` 옆에서 읽는다(재생성: `node rust/hayro-pdf/build.mjs`, hayro-syntax 는 저장소 사본 `rust/hayro-pdf/vendor/hayro-syntax` 를 쓴다: 고친 곳은 그 폴더의 KORDOC-CHANGES.md). cfb는 `noExternal`로 번들에 포함
 - **HWP5 레코드 구조**: 4바이트 헤더(tagId 10bit, level 10bit, size 12bit), FLAG_COMPRESSED 시 inflateRawSync
 - **공문서 항목부호 뒤는 탭**: 부호 run(부호 + `<hp:tab/>`) + 내용 run, 문단은 `tabPrIDRef="1"`(autoTabLeft). 공백을 쓰면
   양쪽 정렬이 부호 뒤 공백을 늘려 첫 줄 내용이 둘째 줄보다 오른쪽에 선다(실결재 99%가 가진 결함). 헤더는 공문서 모드에서
@@ -213,7 +269,7 @@ Buffer → detectFormat() [매직바이트] → 포맷별 파서 → IRBlock[] �
 - `IRBlock` 타입 변경 시 모든 파서(hwpx, hwp5, pdf)와 `table/builder.ts`에 영향
 - HWP5 파서에서 21개 제어 문자 처리 로직 주의 (`record.ts`)
 - PDF 파서의 Y좌표 그룹핑은 3px(`groupByY`), 줄 안 틈은 글자 크기 비례 — 탭은 max(2em, 30), 공백은 `spaceGapThreshold`(`mergeLineSimple`)
-- `parse()` 함수는 `detectFormat()` 결과로 자동 분기 — 새 포맷 추가 시 여기에 분기 추가
+- 새 포맷은 `src/parse.ts`의 분기에 연결한다. CLI 변환은 생성·렌더 모듈을 불러오지 않고 이 파싱 진입점을 호출한다.
 - **`breakNonLatinWord`는 이름 역전**: `BREAK_WORD`=어절 유지, `KEEP_WORD`=글자 단위
   (한글 COM 실렌더 실측 — `docs/gongmunseo-engine-spec.md` (f)장 줄나눔 절 참조).
   어절 줄바꿈 의도로 `KEEP_WORD`를 쓰면 정확히 반대로 나온다. `breakLatinWord`는 이름대로.
@@ -231,7 +287,7 @@ Buffer → detectFormat() [매직바이트] → 포맷별 파서 → IRBlock[] �
   우측 여백 침범 (v4.0.2 GAP-01, COM 실렌더 실측). 새 섹션 생성 경로 추가 시 누락 금지
 - **아웃바운드는 2곳뿐** (`src/pdf/formula/models.ts` 모델 다운로드, `src/watch.ts` webhook).
   둘 다 `assertNetworkAllowed()` 뒤에 있다 — 세 번째를 만들지 말 것. 폐쇄망 배포의 근거
-  문서(`docs/offline-deployment.md`)가 "fetch 는 2건"을 재현 가능한 grep 으로 주장한다
+  문서(`docs/offline-deployment.md`)가 요청 지점(`fetch` 와 `node:http`·`node:https` 의 `request`)을 재현 가능한 grep 으로 주장한다
 - **한컴 PDF 표는 클립이 진실**: 한컴 PDF 1.3 은 표 셀마다 `W n` 클립 사각형을 깐다(획 괘선과
   무관). 별지서식처럼 테두리 "없음" 셀이 많은 표는 획으로는 복원이 안 되고, 실선 표도 line
   경로(교차점 클러스터·MIN_COL_WIDTH 병합)보다 클립 셀이 정확하다 — pdf-table-gt cellExact
@@ -258,5 +314,11 @@ Buffer → detectFormat() [매직바이트] → 포맷별 파서 → IRBlock[] �
   증거로 쓰지 말 것). 칸 테두리 괘선은 칸 클립 **변**에 그어진다. 틈 한가운데 괘선(글줄마다 클립을 까는 Microsoft Print To PDF)은 칸 경계 증거가 아니다.
   클립 좌표 묶음 `CLIP_COORD_TOL` 0.3 → 0.1 은 반증됐다(0.1~0.3pt 차 같은 경계가 흔함, exact −0.33pp). 머리글 제거(상하 12%·3쪽 반복)는 제목 행 반복으로
   쪽마다 찍힌 절 제목의 원본 1회분까지 지운다(규제영향분석서 "Ⅲ. 규제의 실효성"). 커버리지 채점기도 반복 줄을 빼서 안 보이고 `pdf-text-gt` 로만 보인다(잔여)
+- **수식 스팬은 `mathSpan` 으로만 만든다 (52차 리뷰)**: `escapeGfm` 은 KaTeX 문법을 지키려고 `$…$`·`$$…$$` 를 이스케이프하지 않으므로
+  스팬 안 글은 만드는 자리에서 막는다. 앞 역슬래시가 짝수 개인 `$` 는 `\$`, 끝 역슬래시가 홀수 개면 뒤에 빈칸(닫는 `$` 가 `\$` 로 읽혀
+  뒤 본문까지 수식이 되던 것), HTML 을 여는 `<`(뒤가 영문자·`/`·`!`·`?`, 본문 `\<` 와 같은 글자 범위) 뒤와 `](` 사이에 빈칸(수식 렌더는
+  빈칸을 그리지 않는다). 태그 이름 뒤 꼴까지 보는 더 좁은 규칙은 태그 끝이 스팬 밖까지 이어질 수 있고 너그러운 렌더러(브라우저 토크나이저)는
+  `<` 바로 뒤 글자만 보므로 쓰지 않았다. 채점(`mdToPlain`)은 수식 스팬을 통째로 지우고 수식 벤치는 빈칸을 무시해 점수에 닿지 않는다.
+  `escapeGfm` 도 보호한 수식 스팬에 같은 끊기를 한 번 더 건다(앞 글 끝 역슬래시로 짝이 어긋난 스팬 방어, 파서가 낸 스팬엔 그대로)
 - **본문폭급 표(48180)는 outMargin 좌우 0**: 283이면 진행폭(w+566)이 컬럼폭을 넘어 1mm
   침범 — 실물(t2)도 표지 표만 0. `gen-gaejosik.ts table()`이 w 기준 자동 분기 (v4.0.2)

@@ -23,18 +23,33 @@ export function escapeLiteralTags(text: string): string {
 /** 첨자 글을 태그로 감싼다 — 앞뒤 공백은 태그 밖으로, 공백뿐이면 그대로 */
 export function wrapScript(text: string, kind: ScriptKind | null | undefined): string {
   if (!kind) return text
-  const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(text)!
-  return m[2] ? `${m[1]}<${kind}>${m[2]}</${kind}>${m[3]}` : text
+  // trim 은 정규식 \s 와 같은 글자를 걷는다. 종전 /^(\s*)([\s\S]*?)(\s*)$/ 는 가운데 긴 빈칸에서 제곱으로 되짚었다
+  const body = text.trim()
+  if (!body) return text
+  const lead = text.length - text.trimStart().length, tail = text.length - text.trimEnd().length
+  return `${text.slice(0, lead)}<${kind}>${body}</${kind}>${text.slice(text.length - tail)}`
+}
+
+/** 닫는 첨자 태그 바로 앞 빈칸을 태그 뒤로. 정규식 /(\s+)<\/(sup|sub)>/g 와 같은 결과를, 긴 빈칸에서 되짚지 않고 */
+function moveSpaceAfterClose(text: string): string {
+  const close = /<\/su[bp]>/g
+  let out = "", prev = 0
+  for (let m; (m = close.exec(text)); ) {
+    let j = m.index
+    while (j > prev && /\s/.test(text[j - 1])) j--
+    out += text.slice(prev, j) + m[0] + text.slice(j, m.index)
+    prev = m.index + m[0].length
+  }
+  return out + text.slice(prev)
 }
 
 /** 조각마다 감싼 태그 정리 — 이웃한 같은 태그를 합치고, 태그 안 앞뒤 공백을 밖으로 내고, 빈 태그를 지운다 */
 export function tidyScriptTags(text: string): string {
   if (!text.includes("<su")) return text
   // 이스케이프된 \< 는 원문 글자 (escapeLiteralTags)
-  return text
+  return moveSpaceAfterClose(text
     .replace(/(?<!\\)<\/(sup|sub)><\1>/g, "")
-    .replace(/(?<!\\)<(sup|sub)>(\s+)/g, "$2<$1>")
-    .replace(/(\s+)<\/(sup|sub)>/g, "</$2>$1")
+    .replace(/(?<!\\)<(sup|sub)>(\s+)/g, "$2<$1>"))
     .replace(/(?<!\\)<(sup|sub)><\/\1>/g, "")
 }
 
@@ -54,10 +69,10 @@ export function plainScripts(md: string): string {
 const TAG_RE = /(?<!\\)<\/?su[bp]>/g
 
 /**
- * 첨자 표기를 끈 결과(`scriptTags: false`, PDF·이미지 기본) — 마크다운·쪽별 마크다운·IR 글(문단·span·각주·목록·표 칸·캡션)에서
+ * 첨자 표기를 끈 결과(`scriptTags: false`, PDF·이미지 기본) — 마크다운·쪽별 마크다운·개요(outline)·IR 글(문단·span·각주·목록·표 칸·캡션)에서
  * 태그만 걷는다. 파이프라인은 그대로 돌고 끝에서 걷으므로 글자 순서는 첨자 판정 전과 같다
  */
-export function stripScriptTags<T extends { markdown?: string; blocks?: IRBlock[]; pages?: Array<{ markdown: string }> }>(r: T): T {
+export function stripScriptTags<T extends { markdown?: string; blocks?: IRBlock[]; pages?: Array<{ markdown: string }>; outline?: Array<{ text: string }> }>(r: T): T {
   const s = (t: string) => (t.includes("<su") ? t.replace(TAG_RE, "") : t)
   const walk = (bs: IRBlock[] | undefined): void => {
     for (const b of bs ?? []) {
@@ -76,5 +91,6 @@ export function stripScriptTags<T extends { markdown?: string; blocks?: IRBlock[
   walk(r.blocks)
   if (r.markdown) r.markdown = s(r.markdown)
   for (const p of r.pages ?? []) p.markdown = s(p.markdown)
+  for (const o of r.outline ?? []) o.text = s(o.text)
   return r
 }

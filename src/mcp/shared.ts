@@ -1,17 +1,20 @@
 /** kordoc MCP 공용 — 경로·확장자 검증, 파일 읽기, 오류 문구, 응답 상한 (도구 모듈 공유) */
 
-import { realpathSync, openSync, readSync, closeSync, lstatSync, constants } from "fs"
-import { readFile, stat, realpath, open, lstat } from "fs/promises"
+import { realpathSync, openSync, readSync, closeSync, fstatSync, lstatSync, unlinkSync, constants } from "fs"
+import { stat, realpath, open, lstat, rename, unlink, access } from "fs/promises"
+import { randomBytes } from "crypto"
+import { readInputFile } from "../shared/input-file.js"
 import { resolve, isAbsolute, extname, dirname, basename, join } from "path"
 import { detectFormat } from "../index.js"
-import { toArrayBuffer, sanitizeError, classifyError, KordocError } from "../utils.js"
+import { toArrayBuffer, sanitizeError, classifyError, KordocError, PASSWORD_OPTION_HINT } from "../utils.js"
 import { assertWithinRoot } from "../shared/offline.js"
+import { assertToolActive } from "./limits.js"
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 
 /** 허용 파일 확장자 */
 export const ALLOWED_EXTENSIONS = new Set([".hwp", ".hwpx", ".hml", ".pdf", ".xls", ".xlsx", ".docx", ".pptx"])
-/** 파싱 계열 도구(parse_*·detect_format) 입력 확장자 — 문서 + 이미지(자동 OCR).
- *  이미지 3종은 detect.ts 매직바이트 지원 범위와 동일. 쓰기·패치 계열은 ALLOWED_EXTENSIONS 유지 */
-export const PARSE_EXTENSIONS = new Set([...ALLOWED_EXTENSIONS, ".pptx", ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".gif", ".avif", ".heic", ".heif", ".pcx", ".dcx", ".bmp"])
+export const READ_DOCUMENT_EXTENSIONS = new Set([...ALLOWED_EXTENSIONS, ".odt", ".ppt"])
+export const PARSE_EXTENSIONS = new Set([...READ_DOCUMENT_EXTENSIONS, ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".gif", ".avif", ".heic", ".heif", ".pcx", ".dcx", ".bmp"])
 /** 도장/서명 이미지 허용 확장자 (place_seal image_path) */
 export const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".bmp"])
 /** 서식 프로필 허용 확장자 (generate_document profile_path) */
@@ -90,33 +93,85 @@ export function assertNotAgentConfig(real: string): void {
   }
 }
 
-/** Recheck the output directory after asynchronous processing, then open the leaf without following a late symlink. */
+/**
+ * Recheck the output directory after asynchronous processing, then write a temporary file beside the target and rename it over.
+ * 같은 경로에 두 호출이 함께 쓰면(무거운 도구는 동시 2개) 종전엔 한쪽이 자른 파일에 다른 쪽이 0 부터 덮어 써 어느 쪽도 아닌 섞인
+ * 파일이 남았다(8MB·64KB 를 함께 300번: 149번). 같은 폴더의 새 임시 파일(배타 생성)에 다 쓴 뒤 rename 으로 바꿔 끼워 결과는 늘
+ * 어느 한 호출의 온전한 내용이다. rename 은 대상이 링크여도 따라가지 않고 이름을 바꾸며, 대상이 다른 파일의 하드 링크여도 그 파일은
+ * 그대로 둔다. 있던 대상이 일반 파일이 아니면(폴더·심볼릭 링크) 종전처럼 거절하고, 일반 파일이면 권한 비트를 이어받는다
+ */
 export async function writeOutputFile(filePath: string, data: string | Uint8Array, encoding?: BufferEncoding): Promise<void> {
+  // 취소·시간 상한으로 이미 오류를 답한 호출이 뒤늦게 끝나 파일을 쓰지 않게
+  assertToolActive()
   const parent = await realpath(dirname(filePath))
   assertWithinRoot(parent)
   const target = join(parent, basename(filePath))
-  // Windows does not implement O_NOFOLLOW. Create exclusively or open an existing
-  // regular file without truncating, then confirm its identity before writing.
-  const handle = await open(target, "wx", 0o666).catch(async (err: NodeJS.ErrnoException) => {
-    if (err.code !== "EEXIST") throw err
-    const entry = await lstat(target, { bigint: true })
-    if (!entry.isFile()) throw new KordocError("일반 파일에만 쓸 수 있습니다. 폴더와 심볼릭 링크는 허용하지 않습니다.")
-    const existing = await open(target, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
-    try {
-      const opened = await existing.stat({ bigint: true })
-      if ((!constants.O_NOFOLLOW && opened.ino === 0n) || entry.dev !== opened.dev || entry.ino !== opened.ino) throw new KordocError("저장 중 대상 파일이 바뀌었습니다. 경로를 다시 확인하세요.")
-      await existing.truncate(0)
-      return existing
-    } catch (error) {
-      await existing.close()
-      throw error
-    }
-  })
-  try {
-    await handle.writeFile(data, encoding ? { encoding } : undefined)
-  } finally {
-    await handle.close()
+  const entry = await lstat(target).catch((err: NodeJS.ErrnoException) => { if (err.code === "ENOENT") return null; throw err })
+  if (entry && !entry.isFile()) throw new KordocError("일반 파일에만 쓸 수 있습니다. 폴더와 심볼릭 링크는 허용하지 않습니다.")
+  // 읽기 전용 대상은 바꿔 끼우지 않는다: rename 은 폴더 쓰기 권한만 보므로 0444 파일도 덮였다(종전 제자리 쓰기는 EACCES 로 거절)
+  if (entry) {
+    await access(target, constants.W_OK).catch(() => {
+      throw new KordocError(`쓰기 권한이 없는 파일이라 덮어쓰지 않습니다: ${basename(target)}`)
+    })
   }
+  // 임시 이름은 짧은 고정 꼴: 대상 이름을 넣으면 이름 한 마디 상한(255바이트)에 가까운 대상이 ENAMETOOLONG 으로 실패했다
+  const temp = join(parent, `.kordoc-${randomBytes(8).toString("hex")}.tmp`)
+  // 있던 대상을 덮는 동안 임시 파일은 본인만 읽게(0600) 만들고 다 쓴 뒤 대상 권한을 준다. 종전엔 0666 & ~umask(보통 0644)라
+  // 0600 대상을 덮는 동안 같은 폴더의 다른 사용자가 임시 파일을 열 수 있었다
+  // 만들기 전에 적어 둔다: 만든 직후·적기 전에 시그널이 오면 남았다
+  trackTemp(temp)
+  let handle
+  try {
+    handle = await open(temp, "wx", entry ? 0o600 : 0o666)
+  } catch (err) {
+    untrackTemp(temp)
+    throw err
+  }
+  try {
+    try {
+      await handle.writeFile(data, encoding ? { encoding } : undefined)
+      if (entry) await handle.chmod(entry.mode & 0o777)
+    } finally {
+      await handle.close()
+    }
+    // 쓰는 동안 취소·시간 상한으로 멈춘 호출은 바꿔 끼우지 않는다(이미 "멈췄습니다" 로 답했다)
+    assertToolActive()
+    await rename(temp, target)
+  } catch (err) {
+    await unlink(temp).catch(() => {})
+    throw err
+  } finally {
+    untrackTemp(temp)
+  }
+}
+
+/**
+ * 쓰는 중인 임시 파일. 프로세스가 끝나거나(exit) SIGINT·SIGTERM·SIGHUP 으로 멈추면 지운다. 듣기는 쓰는 동안만 건다.
+ * 시그널은 지운 뒤 다른 듣는 곳이 없으면 같은 시그널을 다시 보내 기본 동작(종료)을 그대로 둔다. SIGKILL 은 어쩔 수 없다
+ */
+const pendingTemps = new Set<string>()
+const TEMP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const
+function removeTemps(): void {
+  for (const t of pendingTemps) { try { unlinkSync(t) } catch { /* 이미 없다 */ } }
+  pendingTemps.clear()
+}
+function onTempSignal(sig: NodeJS.Signals): void {
+  removeTemps()
+  process.removeListener("exit", removeTemps)
+  for (const s of TEMP_SIGNALS) process.removeListener(s, onTempSignal)
+  if (process.listenerCount(sig) === 0) { try { process.kill(process.pid, sig) } catch { process.exit(1) } }
+}
+function trackTemp(temp: string): void {
+  if (!pendingTemps.size) {
+    process.on("exit", removeTemps)
+    for (const s of TEMP_SIGNALS) process.on(s, onTempSignal)
+  }
+  pendingTemps.add(temp)
+}
+function untrackTemp(temp: string): void {
+  if (!pendingTemps.delete(temp) || pendingTemps.size) return
+  process.removeListener("exit", removeTemps)
+  for (const s of TEMP_SIGNALS) process.removeListener(s, onTempSignal)
 }
 
 /**
@@ -141,18 +196,51 @@ export function describeError(err: unknown): string {
   return cls === "PARSE_ERROR" ? sanitizeError(err) : `문서 처리 중 오류가 발생했습니다 (${cls})`
 }
 
+/** 고쳐 쓰는 도구는 암호 HWPX 를 파서와 같은 암호 안내로 먼저 거절한다 (CLI 와 같은 검사) */
+export { assertNotLockedHwpx } from "../hwpx/crypto.js"
+
+/**
+ * 도구 응답의 암호 문서 안내를 그 도구에 맞게 바꾼다. 라이브러리 안내("password 옵션에 열기 암호를 지정하세요")는 password 인자가
+ * 있는 도구(parse_document·render_document·convert_to_hwpx)에만 맞아, 다른 도구는 없는 인자를 주고 같은 오류를 되풀이했다.
+ * 쓰기 도구에 password 를 더하면 암호를 푼 사본을 남기게 되므로 인자는 더하지 않고 안내만 바꾼다
+ */
+export function withPasswordHints(server: McpServer): McpServer {
+  const tool = (name: string, ...args: unknown[]): unknown => {
+    const schema = args.find((a): a is Record<string, unknown> => !!a && typeof a === "object" && !Array.isArray(a))
+    const hint = schema && "password" in schema
+      ? "password 인자에 열기 암호를 넣어 다시 호출하세요."
+      : `${name} 은(는) 열기 암호를 받지 않습니다. 한글에서 암호를 해제해 저장한 사본으로 다시 시도하세요(읽기만 하려면 parse_document·render_document 의 password 인자).`
+    const cb = args.at(-1) as (...a: unknown[]) => Promise<{ content?: Array<{ type: string; text?: string }> }>
+    args[args.length - 1] = async (...a: unknown[]) => {
+      const res = await cb(...a)
+      for (const c of res?.content ?? []) if (c.type === "text" && c.text?.includes(PASSWORD_OPTION_HINT)) c.text = c.text.replaceAll(PASSWORD_OPTION_HINT, hint)
+      return res
+    }
+    return Reflect.apply(server.tool, server, [name, ...args])
+  }
+  return { tool } as unknown as McpServer
+}
+
 /** MCP 응답 본문 상한 — 사진 몇 장·대형 문서로 클라이언트 도구 응답 한도를 넘기지 않게 */
 export const MAX_RESPONSE_CHARS = 200_000
-export function capResponseText(text: string, maxChars = MAX_RESPONSE_CHARS): string {
+/** resume: 본문 글자 자리(char_offset)로 이어 읽는 도구면 다음 자리: 쪽 정보 없는 문서(Word 밖 DOCX)는 쪽 범위로 나눌 수 없어
+ *  parse_pages 안내로는 뒤 글을 끝내 읽지 못했다 */
+export function capResponseText(text: string, maxChars = MAX_RESPONSE_CHARS, resume?: { from: number; head: number }): string {
   if (text.length <= maxChars) return text
+  const how = resume
+    ? `parse_document 에 char_offset 을 ${resume.from + maxChars - resume.head} 로 주어 이어 읽으세요`
+    : "parse_pages로 페이지 범위를 나눠 읽으세요"
   return text.slice(0, maxChars) +
-    `\n\n… [응답이 ${maxChars.toLocaleString()}자 상한을 넘어 절단됨 (전체 ${text.length.toLocaleString()}자) — parse_pages로 페이지 범위를 나눠 읽으세요]`
+    `\n\n… [응답이 ${maxChars.toLocaleString()}자 상한을 넘어 절단됨 (전체 ${text.length.toLocaleString()}자): ${how}]`
 }
 
 /** 최대 파일 크기 — metadata 전용 (50MB, 전체 파싱보다 보수적) */
 export const MAX_METADATA_FILE_SIZE = 50 * 1024 * 1024
 
 /** 같은 파일인지 — 대소문자 무시 파일시스템·하드링크까지(출력이 입력·견본을 덮지 않게) */
+/** 출력이 입력과 같은 파일이면 쓰지 않는다: 쓰기 도구 넷(fill_form·place_seal·add_memo·patch_document)이 원본을 덮어쓰고 성공이라 답했다 */
+export const SAME_AS_INPUT = "output_path가 입력 파일과 같습니다. 원본을 덮어쓰지 않습니다. 다른 경로를 지정하세요."
+
 export async function isSameFile(a: string, b: string): Promise<boolean> {
   if (a === b) return true
   try {
@@ -161,34 +249,40 @@ export async function isSameFile(a: string, b: string): Promise<boolean> {
   } catch { return false }
 }
 
+/** 쓸 파일마다 입력(문서·견본·그림·값 파일)과 같은 파일인지 보고, 하나라도 같으면 아무것도 쓰기 전에 거절한다.
+ *  쪽마다·조각마다 이름을 짓는 도구는 지은 이름을 모두 넘긴다: 출력 폴더의 regions.json·tables.json·쪽 파일이 입력의 하드 링크면
+ *  원본 문서를 JSON·SVG 로 덮었다(55차 리뷰) */
+export async function assertNotInput(outputs: readonly string[], inputs: readonly string[]): Promise<void> {
+  for (const out of outputs) {
+    for (const input of inputs) {
+      if (await isSameFile(out, input)) throw new KordocError(`출력 파일 ${basename(out)} 이(가) 입력 파일과 같습니다. 원본을 덮어쓰지 않습니다. 다른 경로를 지정하세요.`)
+    }
+  }
+}
+
 /** 파일 읽기 + 크기 검증 공통 로직 — MCP는 장수 stdio 프로세스라 비동기 I/O (이벤트루프 블로킹 방지) */
 export async function readValidatedFile(filePath: string, maxSize = MAX_FILE_SIZE, allowedExts: ReadonlySet<string> = ALLOWED_EXTENSIONS): Promise<{ buffer: ArrayBuffer; resolved: string }> {
   const resolved = safePath(filePath, allowedExts)
-  let fileSize: number
-  try {
-    fileSize = (await stat(resolved)).size
-  } catch (err: any) {
-    throw new KordocError(`파일 상태 읽기 실패 [${err?.code ?? "UNKNOWN"}]: ${resolved}`)
-  }
-  if (fileSize > maxSize) {
-    throw new KordocError(`파일이 너무 큽니다: ${(fileSize / 1024 / 1024).toFixed(1)}MB (최대 ${maxSize / 1024 / 1024}MB)`)
-  }
   let raw: Buffer
   try {
-    raw = await readFile(resolved)
+    // 일반 파일만, 상한 + 1 바이트에서 멈춘다(공용 함수). 확장자가 맞는 FIFO 는 stat 크기 0 이라 크기 검사를 지났다
+    raw = await readInputFile(resolved, maxSize)
   } catch (err: any) {
+    if (err instanceof KordocError) throw err
     throw new KordocError(`파일 읽기 실패 [${err?.code ?? "UNKNOWN"}]: ${resolved}`)
   }
   return { buffer: toArrayBuffer(raw), resolved }
 }
 
-/** 파일 헤더(512바이트)만 읽어 포맷 감지 — 전체 파일 로드 불필요.
- *  16바이트로는 HWP3 매직(30B)·HWPML(<?xml…<HWPML, 최대 512B 윈도)이 안 잡힌다 */
+/** 파일 헤더(1024바이트)만 읽어 포맷 감지(전체 파일 로드 불필요).
+ *  16바이트로는 HWP3 매직(30B)·HWPML(<?xml…<HWPML, 최대 512B 윈도)이 안 잡히고, PDF 는 앞에 붙은 바이트를 넘어 1024바이트 안에서 찾는다.
+ *  O_NONBLOCK 으로 열어 일반 파일인지 본다: FIFO 를 그냥 열면 쓰는 쪽이 올 때까지 서버 전체가 멈춘다 */
 export function detectFormatFromHeader(resolved: string): ReturnType<typeof detectFormat> {
-  const fd = openSync(resolved, "r")
+  const fd = openSync(resolved, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
   try {
-    const headerBuf = Buffer.alloc(512)
-    const bytesRead = readSync(fd, headerBuf, 0, 512, 0)
+    if (!fstatSync(fd).isFile()) throw new KordocError("일반 파일이 아닙니다(장치·FIFO·소켓·폴더). 문서를 일반 파일로 저장한 뒤 그 경로를 주세요")
+    const headerBuf = Buffer.alloc(1024)
+    const bytesRead = readSync(fd, headerBuf, 0, 1024, 0)
     return detectFormat(toArrayBuffer(headerBuf.subarray(0, bytesRead)))
   } finally {
     closeSync(fd)

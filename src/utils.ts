@@ -29,6 +29,9 @@ export class KordocError extends Error {
   }
 }
 
+/** 라이브러리 암호 문서 안내의 꼬리(HWP·HWP3·HWPX 파서 공통). MCP·CLI 는 이 문장을 도구·명령에 맞는 안내로 바꾼다 */
+export const PASSWORD_OPTION_HINT = "password 옵션에 열기 암호를 지정하세요."
+
 /**
  * ENOENT 판별 — 입력 경로가 존재하지 않음.
  * 래핑된 KordocError 를 뚫고 올라온 경우도 있으므로 메시지까지 함께 본다.
@@ -100,6 +103,33 @@ export function unzipLimitBytes(defaultBytes: number): number {
   return Number.isFinite(mb) && mb > 0 ? Math.min(mb, MAX_UNZIP_ENV_MB) * 1024 * 1024 : defaultBytes
 }
 
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true })
+
+/**
+ * 그림·개체 파트 판정에 쓸 엔트리 이름: JSZip 이 파일을 만드는 이름과 틀림없이 같을 때만 낸다, 아니면 null(합계에 센다).
+ * JSZip 은 지역 헤더의 이름(중앙 디렉터리 확장 0x7075 유니코드 경로가 있으면 그것)을 "."·".." 를 풀어 쓴다.
+ * 중앙 디렉터리 이름만 개체 폴더로 바꾼 그림 16개가 합계에서 빠져 1GB 를 풀었다(59차): 두 이름이 바이트로 같고,
+ * 유니코드 경로 확장이 없고, 올바른 UTF-8 이고, 풀 "."·".."·빈 마디가 없을 때만 이름을 믿는다
+ */
+function jszipSameName(data: DataView, cdPos: number, localOff: number, nameLen: number, extraLen: number): string | null {
+  const len = data.byteLength
+  if (cdPos + 46 + nameLen + extraLen > len || localOff + 30 > len) return null
+  if (data.getUint16(localOff + 26, true) !== nameLen || localOff + 30 + nameLen > len) return null
+  for (let i = 0; i < nameLen; i++) {
+    if (data.getUint8(cdPos + 46 + i) !== data.getUint8(localOff + 30 + i)) return null
+  }
+  // 중앙 디렉터리 확장 필드에 유니코드 경로(0x7075)가 있으면 JSZip 이 그 이름을 쓸 수 있다
+  for (let p = cdPos + 46 + nameLen, end = p + extraLen; p + 4 <= end;) {
+    if (data.getUint16(p, true) === 0x7075) return null
+    p += 4 + data.getUint16(p + 2, true)
+  }
+  let name: string
+  try { name = STRICT_UTF8.decode(new Uint8Array(data.buffer, data.byteOffset + cdPos + 46, nameLen)) } catch { return null }
+  const parts = name.split("/")
+  if (parts.some((s, i) => s === "." || s === ".." || (s === "" && i !== 0 && i !== parts.length - 1))) return null
+  return name
+}
+
 /**
  * ZIP bomb 사전 검사 — Central Directory에서 비압축 합계와 엔트리 수 확인.
  * HWPX/XLSX/DOCX 등 모든 ZIP 기반 포맷에서 공통 사용.
@@ -122,20 +152,23 @@ export function precheckZipSize(
     }
     if (eocdOffset < 0) return { totalUncompressed: 0, entryCount: 0 }
 
-    const entryCount = data.getUint16(eocdOffset + 10, true)
-    if (entryCount > maxEntries) {
-      throw new KordocError(`ZIP 엔트리 수 초과: ${entryCount} (최대 ${maxEntries})`)
+    const declaredCount = data.getUint16(eocdOffset + 10, true)
+    if (declaredCount > maxEntries) {
+      throw new KordocError(`ZIP 엔트리 수 초과: ${declaredCount} (최대 ${maxEntries})`)
     }
 
-    const cdSize = data.getUint32(eocdOffset + 12, true)
     const cdOffset = data.getUint32(eocdOffset + 16, true)
-    if (cdOffset + cdSize > len) return { totalUncompressed: 0, entryCount }
+    if (cdOffset >= len) return { totalUncompressed: 0, entryCount: declaredCount }
 
     let totalUncompressed = 0
     let mediaUncompressed = 0
+    let entryCount = 0
     let pos = cdOffset
-    for (let i = 0; i < entryCount && pos + 46 <= cdOffset + cdSize; i++) {
+    // 중앙 디렉터리는 서명이 이어지는 데까지 센다(JSZip 도 그렇게 읽는다): EOCD 의 엔트리 수·크기를 1 로 고친 폭탄이
+    // 첫 엔트리만 세어 합계·엔트리 수 검사를 지나 270MB 를 풀었다
+    while (pos + 46 <= len) {
       if (data.getUint32(pos, true) !== 0x02014b50) break
+      if (++entryCount > maxEntries) throw new KordocError(`ZIP 엔트리 수 초과: ${entryCount} 넘음 (최대 ${maxEntries})`)
       // 비압축 크기는 중앙 디렉터리와 지역 헤더 중 큰 값 — JSZip 은 지역 헤더 크기로 풀고(readZipEntry 가 그 크기를 넘으면 끊는다),
       // 한쪽만 작게 속여 합계 검사를 비켜 가지 못하게 둘 다 본다
       const localOff = data.getUint32(pos + 42, true)
@@ -145,9 +178,9 @@ export function precheckZipSize(
       const extraLen = data.getUint16(pos + 30, true)
       const commentLen = data.getUint16(pos + 32, true)
       // 이름이 버퍼 밖이면 그림 파트로 치지 않는다(합계에서 빠지지 않게)
-      const isMedia = !!media && pos + 46 + nameLen <= len &&
-        media.re.test(new TextDecoder().decode(new Uint8Array(buffer, pos + 46, nameLen)))
-      const never = isMedia && !!media?.never && media.never.test(new TextDecoder().decode(new Uint8Array(buffer, pos + 46, nameLen)))
+      const name = media ? jszipSameName(data, pos, localOff, nameLen, extraLen) : null
+      const isMedia = name !== null && media!.re.test(name)
+      const never = isMedia && !!media?.never && media.never.test(name!)
       if (isMedia && !never) mediaUncompressed += size
       if (!(isMedia && (media?.skip || never))) totalUncompressed += size
       pos += 46 + nameLen + extraLen + commentLen
@@ -160,7 +193,8 @@ export function precheckZipSize(
       throw new KordocError(`ZIP 비압축 크기 초과: ${mb(totalUncompressed)}MB (최대 ${maxUncompressedSize / 1024 / 1024}MB)${mediaNote}`)
     }
 
-    return { totalUncompressed, entryCount }
+    // 센 엔트리가 없으면(중앙 디렉터리 서명이 깨짐) EOCD 값을, 속인 값보다 많이 셌으면 센 값을
+    return { totalUncompressed, entryCount: Math.max(declaredCount, entryCount) }
   } catch (err) {
     if (err instanceof KordocError) throw err
     return { totalUncompressed: 0, entryCount: 0 }
@@ -191,13 +225,69 @@ export function sanitizeHref(href: string): string | null {
   return trimmed.replace(/[()<>"'`]/g, c => HREF_ESCAPE[c]).replace(/\s/g, c => encodeURIComponent(c))
 }
 
+/** 스크립트·이벤트 속성이 든 SVG 인가. 그런 SVG 는 그림(image/svg+xml)으로 내보내지 않는다: 추출 파일을 브라우저로 열면 그 스크립트가 돈다 */
+export function isScriptedSvg(data: Uint8Array): boolean {
+  return /<script|\son[a-z]+\s*=|javascript:|<foreignObject/i.test(Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("utf8"))
+}
+
+/** 마크다운 링크 라벨의 [·] → 문자 참조 &#91;·&#93;: 라벨 안 "]" 가 링크를 일찍 닫고("[a]b](주소)"), "[" 가 안쪽 링크처럼 읽혔다.
+ *  파서가 "[라벨](주소)" 를 만드는 모든 자리가 이 함수를 쓴다 (memo-notes unmark·html-cell-links 가 되푼다) */
+export function escapeLinkLabel(label: string): string {
+  return label.replace(/\[/g, "&#91;").replace(/\]/g, "&#93;")
+}
+
+/** escapeLinkLabel 의 역: 라벨을 글로 되돌리는 쪽(패치 평문·HTML 셀 링크·마크다운→HWPX)이 쓴다 */
+export function unescapeLinkLabel(label: string): string {
+  return label.replace(/&#91;/g, "[").replace(/&#93;/g, "]")
+}
+
 /**
  * 본문 URL 후보 — GFM 확장 자동 링크(cmark-gfm)와 같은 시작 조건: http(s):// 는 앞이 영문자가 아닐 때("xhttps:" 는 링크가 아니다),
  * www. 는 줄 맨 앞이나 공백·"(" 뒤일 때. escapeGfm 은 링크가 될 URL 을 이스케이프하지 않고(자동 링크 안의 \ 는 글자로 읽혀 주소에 섞인다),
  * md-runs 는 강조로 읽지 않는다
  */
 export const BARE_URL = String.raw`(?:(?<![A-Za-z])https?:\/\/|(?<![^\s(])www\.)[^\s<>\\[\]\x00]+`
-const LINK_LABEL_REST = /[^[\]\n]*\]\(/y
+
+/**
+ * isGfmUrl 의 줄 문맥: 같은 글에서 앞→뒤로 부르는 호출(정규식 replace·matchAll)이 앞서 읽은 자리를 이어 쓴다. 호출마다 줄 머리까지
+ * 거슬러 "<" ">" 를 찾고 뒤로 "[" "]" 를 찾으면 한 줄에 URL 이 2만 개일 때 제곱 시간(8.1초)이었다. 판정은 종전과 같다
+ */
+const urlCtx = { text: null as string | null, pos: 0, openAngle: false, from: -1, next: -1 }
+
+/** start 앞, 같은 줄에서 마지막 "<" 가 마지막 ">" 보다 뒤인가 (닫히지 않은 <…> 안) */
+function openAngleBefore(text: string, start: number): boolean {
+  const c = urlCtx
+  if (c.text !== text || start < c.pos) {
+    c.text = text
+    c.from = -1
+    c.openAngle = false
+    for (let i = start - 1; i >= 0; i--) {
+      const ch = text[i]
+      if (ch === "\n" || ch === ">") break
+      if (ch === "<") { c.openAngle = true; break }
+    }
+  } else {
+    for (let i = c.pos; i < start; i++) {
+      const ch = text[i]
+      if (ch === "<") c.openAngle = true
+      else if (ch === ">" || ch === "\n") c.openAngle = false
+    }
+  }
+  c.pos = start
+  return c.openAngle
+}
+
+/** end 부터 처음 나오는 "[" "]" 줄바꿈이 "](" 의 "]" 인가: 링크 글 "[ … ](" 안의 URL. openAngleBefore 가 먼저 불려 같은 글이다 */
+function inLinkLabel(text: string, end: number): boolean {
+  const c = urlCtx
+  if (c.from < 0 || end < c.from || end > c.next) {
+    let k = end
+    while (k < text.length && text[k] !== "[" && text[k] !== "]" && text[k] !== "\n") k++
+    c.from = end
+    c.next = k
+  }
+  return text[c.next] === "]" && text[c.next + 1] === "("
+}
 
 /**
  * URL 후보(`text` 의 `end` 앞에서 끝남)를 GFM 이 링크로 읽는지 — 호스트에 _ 등이 섞이거나, 링크 텍스트 "[ … ](" 안이거나,
@@ -207,23 +297,54 @@ const LINK_LABEL_REST = /[^[\]\n]*\]\(/y
  */
 export function isGfmUrl(url: string, text: string, end: number): boolean {
   const start = end - url.length
-  const line = text.slice(text.lastIndexOf("\n", start - 1) + 1, start)
-  if (/["']$/.test(line) || line.lastIndexOf("<") > line.lastIndexOf(">")) return false
-  LINK_LABEL_REST.lastIndex = end
-  return !LINK_LABEL_REST.test(text) && /^(?:[Hh][Tt][Tt][Pp][Ss]?:\/\/|www\.)[A-Za-z0-9.\-\u0080-\uffff]+(?:[/?#:]|$)/.test(url.slice(0, gfmUrlEnd(url)))
+  if (start > 0 && (text[start - 1] === "\"" || text[start - 1] === "'")) return false
+  if (openAngleBefore(text, start)) return false
+  return !inLinkLabel(text, end) && /^(?:[Hh][Tt][Tt][Pp][Ss]?:\/\/|www\.)[A-Za-z0-9.\-\u0080-\uffff]+(?:[/?#:]|$)/.test(url.slice(0, gfmUrlEnd(url)))
 }
+
+/**
+ * 앞에서 뒤로 부르는 "p 부터 처음 나오는 멈춤 자리(없으면 length)". 앞 답의 [p, 답] 안에서 다시 부르면 훑지 않는다.
+ * 여는 표지마다 같은 꼬리를 끝까지 훑는 정규식(`!\[[^\]\n]*\]` 등)은 표지 수 × 꼬리 길이였다("![" 8만 번 10초)
+ */
+export function stopFinder(length: number, stop: (i: number) => boolean): (p: number) => number {
+  let from = 0, at = -1
+  return (p: number): number => {
+    if (p < from || p > at) {
+      at = p
+      while (at < length && !stop(at)) at++
+    }
+    from = p
+    return at
+  }
+}
+
+/** 글자 묶음(정규식 한 글자 칸)에 드는 글자에서 멈추는 stopFinder */
+export const charStop = (text: string, cls: RegExp): ((p: number) => number) => stopFinder(text.length, i => cls.test(text[i]))
 
 /** GFM 자동 링크의 href — www. 로 시작하면 http:// 를 붙인다 (GitHub 과 같다) */
 export function gfmUrlHref(url: string): string {
   return /^www\./.test(url) ? "http://" + url : url
 }
 
-/** URL 후보 중 GFM 이 링크로 잡는 길이 — 끝의 ?!.,:*_~'" 와 짝 없는 ) 는 링크 밖 (HTML 로 링크를 낼 때 같은 경계) */
+/** URL 후보 중 GFM 이 링크로 잡는 길이: 끝의 ?!.,:*_~'" 와 짝 없는 ) 는 링크 밖 (HTML 로 링크를 낼 때 같은 경계).
+ *  끝 ";" 도 밖이고, "&hl;" 처럼 & 와 영문자 뒤의 ";" 면 엔티티 꼴째 밖이다 (cmark-gfm autolink_delim) */
 export function gfmUrlEnd(url: string): number {
   let n = url.length
-  for (let c = url[n - 1]; `?!.,:*_~'")`.includes(c); c = url[n - 1]) {
-    const head = url.slice(0, n)
-    if (c === ")" && head.split("(").length >= head.split(")").length) break
+  // 괄호 수는 한 번만 센다: 끝 문자마다 앞부분을 나눠 세면 ")" 가 긴 꼬리에서 제곱 시간
+  const opens = url.split("(").length - 1
+  let closes = url.split(")").length - 1
+  for (let c = url[n - 1]; `?!.,:*_~'");`.includes(c); c = url[n - 1]) {
+    if (c === ")") {
+      if (opens >= closes) break
+      closes--
+    } else if (c === ";") {
+      let k = n - 2
+      while (k > 0 && /[A-Za-z]/.test(url[k])) k--
+      if (k < n - 2 && url[k] === "&") {
+        n = k
+        continue
+      }
+    }
     n--
   }
   return n

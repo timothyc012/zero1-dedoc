@@ -18,11 +18,13 @@
  */
 
 import { appendBorderFills, createBorderVariants, type BorderVariants } from "../roundtrip/border-variants.js"
-import { parseMarkdownToBlocks, buildPrvText, beginInlineDoc, endInlineDoc, extractFootnoteDefs, parseInlineMarkdown, type MdBlock } from "./md-runs.js"
+import { parseMarkdownToBlocks, buildPrvText, beginInlineDoc, endInlineDoc, extractFootnoteDefs, parseInlineMarkdown, MD_IMAGE_SRC, type MdBlock } from "./md-runs.js"
 import { buildOutline, type OutlineNode } from "./outline.js"
 import { polishGongmunBlock } from "./gongmun-typo.js"
 import { cleanPastedMarkdown } from "./paste-clean.js"
 import { computeColWidths, colRoles, placeTotalRow, resolveTotalRow, TOTAL_LABEL_RE, type TotalRowPosition } from "./gen-table.js"
+import { claimTableRows, fitGfmRows, noteFoldedCells, resetTableBudget, takeTableFoldWarning } from "./gen-table-budget.js"
+import { MAX_COLS } from "../table/builder.js"
 import { measureTextWidth } from "./text-metrics.js"
 import { escapeTextXml } from "./gen-ids.js"
 import { parseHtmlTable, htmlCellInnerToLines } from "../roundtrip/markdown-units.js"
@@ -33,7 +35,7 @@ import { KordocError } from "../utils.js"
 import { loadTemplateZip, packTemplateZip } from "./template-zip.js"
 import {
   scanTemplate, fillParagraph, tableInfo, hostTable, elementAt, resetBreaks, lineRole, removeElements, dropNonChars, bodyText,
-  isContactCell, isHeadBox, parsePara, paraPlain, paraMaxH,
+  isContactCell, isHeadBox, parsePara, paraPlain, paraMaxH, docHeadCells, titleCellOf,
   BAND_LABEL_RE, SUBTITLE_RE, type TemplateScan, type CellInfo, type TableInfo, type RoleKey,
 } from "./template-scan.js"
 
@@ -44,20 +46,31 @@ const DATE_RE = /^\(?\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?(?:\s*\([^)]{0,20}\))?\)?$/
 const DATE_IN_RE = /\d{4}\.\s*\d{1,2}\./
 /** 원고 담당 줄 — 전화 기호나 '담당:' 이 있어야 한다(날짜만 든 본문 줄을 훔치지 않게) */
 const CONTACT_LINE_RE = /☎|담당자?\s*[:：]/u
+/** 원고 두문 줄: "수신: …" "(경유): …" (견본이 기안문 두문표일 때만 머리 줄로 뺀다) */
+const DOC_HEAD_LINE_RE = /^(수신자?|\(?경유\)?)\s*[:：]\s*(.*)$/u
 /** 담당 칸 직위 낱말 — 조각과 견본 칸을 이 낱말로 맞춘다 */
 const ROLE_KW_RE = /(담당|주무관|팀장|과장|국장|실장|센터장|소장|부장|계장)/u
 const ROMAN = ["Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ", "Ⅷ", "Ⅸ", "Ⅹ", "Ⅺ", "Ⅻ"]
 /** 참고 장 제목 — "참고1 제목" "참고 2. 제목" "별첨 제목" */
 const BAND_TITLE_RE = /^[<＜\[［]?(참고|별첨|붙임)\s*(\d{0,3})[>＞\]］]?[.:：)]?\s*(.*)$/u
 const OBJ_TAG_RE = /<hp:(tbl|pic|rect|ellipse|arc|polygon|curve|line|connectLine|container|textart|ole|equation|chart|video)\b[^>]{0,4096}>/g
+/** 그림만 든 줄·글 줄 안 그림 (md-runs 와 같은 꼴: 닫힘 없는 "![a](" 가 많아도 선형) */
+const IMAGE_ONLY_RE = new RegExp(`^${MD_IMAGE_SRC}$`)
+const IMAGE_IN_RE = new RegExp(MD_IMAGE_SRC)
 /** 생성 section 상한 — 원형 복제가 폭주하지 않게 */
 const MAX_OUTPUT = 64 * 1024 * 1024
 
 const maxOf = (xs: number[], floor = 0): number => xs.reduce((a, b) => (b > a ? b : a), floor)
 
-/** 인라인 마크다운 → 평문 (견본 header 에 굵게·기울임 짝 글자 모양이 없어 서식은 버린다) */
+/** 버린 링크 수: markdownToHwpxFromTemplate 한 번 동안 센다 (plainInline 은 인라인 채널이 열려 있을 때 링크를 알아본다) */
+let droppedLinks = 0
+
+/** 인라인 마크다운 → 평문 (견본 header 에 굵게·기울임 짝 글자 모양이 없어 서식은 버린다). 링크는 글만 넣고 주소는 버린다 */
 function plainInline(text: string): string {
-  return dropNonChars(parseInlineMarkdown(text).map((s) => s.text).join(""))
+  const spans = parseInlineMarkdown(text)
+  // 링크 하나 = 같은 주소가 이어진 span 묶음
+  spans.forEach((s, i) => { if (s.href && spans[i - 1]?.href !== s.href) droppedLinks++ })
+  return dropNonChars(spans.map((s) => s.text).join(""))
 }
 
 interface GCell { r: number; c: number; rs: number; cs: number; lines: string[] }
@@ -72,33 +85,54 @@ function gridFromRows(rows: string[][]): Grid {
   return { rowCnt: rows.length, colCnt, cells }
 }
 
-/** HTML 표(병합) → 격자. 점유 칸을 건너뛰며 놓고(위 행 rowspan 과 겹치는 colspan 은 줄인다), 빈 자리는 빈 칸으로 메운다 */
+/**
+ * HTML 표(병합) → 격자. 점유 칸을 건너뛰며 놓고(위 행 rowspan 과 겹치는 colspan 은 줄인다), 빈 자리는 빈 칸으로 메운다.
+ * 점유는 행마다 열 상한(MAX_COLS) 칸 바이트 배열(종전 "행,열" 문자열 집합은 rowspan × colspan 을 다 넣었다). 200열 밖 칸과
+ * 문서 표 칸 예산 밖 행의 글은 앞 칸에 합친다(gen-table-budget)
+ */
 function gridFromHtml(html: string): Grid | null {
   const rows = parseHtmlTable(html)
   if (!rows || rows.length === 0) return null
-  const taken = new Set<string>()
+  const taken: Uint8Array[] = []
   const cells: GCell[] = []
   let colCnt = 0
+  let folded = 0
+  const foldInto = (host: GCell | undefined, lines: string[]) => {
+    folded++
+    const text = lines.filter((l) => l.trim())
+    if (host && text.length) host.lines = host.lines.length === 1 && !host.lines[0] ? text : [...host.lines, ...text]
+  }
   rows.forEach((row, r) => {
     let c = 0
     for (const cell of row.cells) {
-      while (taken.has(`${r},${c}`)) c++
-      const rs = Math.min(Math.max(1, cell.rowSpan), rows.length - r)
-      let cs = Math.max(1, cell.colSpan)
-      for (let dc = 1; dc < cs; dc++) if (taken.has(`${r},${c + dc}`)) { cs = dc; break }
+      while (c < MAX_COLS && taken[r]?.[c]) c++
       const lines = htmlCellInnerToLines(cell.inner).lines.map(plainInline)
+      if (c >= MAX_COLS) { foldInto(cells[cells.length - 1], lines); continue }
+      const rs = Math.min(Math.max(1, cell.rowSpan), rows.length - r)
+      let cs = Math.min(Math.max(1, cell.colSpan), MAX_COLS - c)
+      for (let dc = 1; dc < cs; dc++) if (taken[r]?.[c + dc]) { cs = dc; break }
       cells.push({ r, c, rs, cs, lines: lines.length ? lines : [""] })
-      for (let dr = 0; dr < rs; dr++) for (let dc = 0; dc < cs; dc++) taken.add(`${r + dr},${c + dc}`)
+      for (let dr = 0; dr < rs; dr++) (taken[r + dr] ??= new Uint8Array(MAX_COLS)).fill(1, c, c + cs)
       c += cs
       colCnt = Math.max(colCnt, c)
     }
   })
   if (!colCnt) return null
-  for (let r = 0; r < rows.length; r++) for (let c = 0; c < colCnt; c++) {
-    if (!taken.has(`${r},${c}`)) cells.push({ r, c, rs: 1, cs: 1, lines: [""] })
+  // 예산이 한 행도 안 남아도 첫 행은 표로 둔다(견본 표 원형을 쓰는 경로, 본문 크기는 MAX_OUTPUT 이 막는다)
+  const rowCnt = Math.max(1, claimTableRows(colCnt, rows.length))
+  let kept = cells
+  if (rowCnt < rows.length) {
+    kept = cells.filter((x) => x.r < rowCnt)
+    const host = kept[kept.length - 1]
+    for (const x of cells) if (x.r >= rowCnt) foldInto(host, x.lines)
+    for (const x of kept) x.rs = Math.min(x.rs, rowCnt - x.r)
   }
-  cells.sort((a, b) => a.r - b.r || a.c - b.c)
-  return { rowCnt: rows.length, colCnt, cells }
+  if (folded) noteFoldedCells(folded)
+  for (let r = 0; r < rowCnt; r++) for (let c = 0; c < colCnt; c++) {
+    if (!taken[r]?.[c]) kept.push({ r, c, rs: 1, cs: 1, lines: [""] })
+  }
+  kept.sort((a, b) => a.r - b.r || a.c - b.c)
+  return { rowCnt, colCnt, cells: kept }
 }
 
 /** 담당 줄 → 조각 — "|" 구분이 있으면 그것, 없으면 앞 날짜와 ☎번호 뒤 빈칸에서 나눈다 (☎번호는 한 조각에) */
@@ -398,20 +432,33 @@ function headBoxSplice(ctx: EmitCtx, proto: string, cell: CellInfo, title: strin
 }
 
 
-/** 제목표 — 제목 칸(가장 큰 글자)에 제목, 담당 줄 칸에 ☎ 조각(없으면 비움) */
-function titleXml(ctx: EmitCtx, title: string, contact: string | null, box: HeadBoxLines | null = null): string {
+/** 원고 두문 줄(수신·경유): 견본이 기안문 두문표일 때 */
+export interface DocHeadLines { to: string | null; via: string | null }
+
+/**
+ * 제목표: 제목 칸(가장 큰 글자, 기안문 두문표면 "제목" 값 칸)에 제목, 담당 줄 칸에 ☎ 조각(없으면 비움).
+ * 두문표의 수신·경유 값 칸은 원고 두문 줄로 채우고 없으면 비운다(견본 문서의 수신처가 새 문서에 남지 않게). 기관명·표어 칸은 견본 그대로
+ */
+function titleXml(ctx: EmitCtx, title: string, contact: string | null, box: HeadBoxLines | null = null, docHead: DocHeadLines | null = null): string {
   const proto = ctx.scan.protos.get("title")!
   const el = hostTable(proto)
   if (!el) return fillParagraph(proto, title, { avoid: ctx.scan.emphasis })
   const info = tableInfo(proto, el, ctx.scan.heights)
   const contactCells = info.cells.filter(isContactCell)
-  const titleCell = info.cells.filter((c) => !contactCells.includes(c) && c.text).sort((a, b) => b.maxH - a.maxH)[0] ?? info.cells[0]
+  const titleCell = titleCellOf(info)
+  const head = docHeadCells(info)
+  const headEdits: CellEdit[] = []
+  for (const [cell, value, label] of [[head?.to, docHead?.to, "수신"], [head?.via, docHead?.via, "경유"]] as const) {
+    if (!cell) continue
+    if (!value && cell.text) ctx.warnings.push(`template: 원고에 ${label} 줄이 없어 견본 두문표의 ${label} 칸을 비웠습니다. 제목 아래 "${label}: …" 줄로 넣을 수 있습니다`)
+    if (value || cell.text) headEdits.push({ cell, lines: [value ?? ""] })
+  }
   // 다른 칸은 손대지 않는다(제목 칸 하나만 쓰는 견본과 같이)
   if (isHeadBox(titleCell)) return resetBreaks(applySplices(proto, [headBoxSplice(ctx, proto, titleCell, title, box)]))
   // 담당 줄 행의 나머지 칸도 담당 줄 칸 (날짜만 든 칸 등)
   const contactRows = new Set(contactCells.map((c) => c.row))
   const slots = info.cells.filter((c) => c !== titleCell && contactRows.has(c.row)).sort((a, b) => a.row - b.row || a.col - b.col)
-  const edits: CellEdit[] = [{ cell: titleCell, lines: [title] }, ...assignContacts(ctx, slots, contact)]
+  const edits: CellEdit[] = [{ cell: titleCell, lines: [title] }, ...headEdits, ...assignContacts(ctx, slots, contact)]
   return resetBreaks(fillCells(proto, edits))
 }
 
@@ -529,13 +576,13 @@ function summaryXml(ctx: EmitCtx, text: string): string {
 }
 
 /** 마크다운 블록 → 견본 원형 문단들 */
-function emitBody(ctx: EmitCtx, blocks: MdBlock[], head: { contact: string | null; sub: string | null; box?: HeadBoxLines | null }): string[] {
+function emitBody(ctx: EmitCtx, blocks: MdBlock[], head: { contact: string | null; sub: string | null; box?: HeadBoxLines | null; docHead?: DocHeadLines | null }): string[] {
   const outline = buildOutline(blocks, { gaejosik: true, consumeTitle: true, summaryFromQuote: true, listUnderMarker: true, keepMarkers: true })
   const out: string[] = []
   const { protos } = ctx.scan
   const title = outline.title
   if (title && !protos.get("title")) ctx.missing.add("제목표")
-  if (title) out.push(protos.get("title") ? titleXml(ctx, plainInline(title), ctx.scan.contactInTitle ? head.contact : null, head.box ?? null) : levelPara(ctx, 0, plainInline(title)))
+  if (title) out.push(protos.get("title") ? titleXml(ctx, plainInline(title), ctx.scan.contactInTitle ? head.contact : null, head.box ?? null, head.docHead ?? null) : levelPara(ctx, 0, plainInline(title)))
   if (head.sub) {
     const sub = protos.get("subtitle")
     out.push(sub ? fillParagraph(sub, plainInline(head.sub), { avoid: ctx.scan.emphasis }) : bodyPara(ctx, plainInline(head.sub)))
@@ -590,7 +637,13 @@ function emitBody(ctx: EmitCtx, blocks: MdBlock[], head: { contact: string | nul
       case "block": {
         const b = node.block
         if (b.type === "table" && b.rows?.length) {
-          const g = gridFromRows(placeTotalRow(b.rows, ctx.totalRow))
+          const fitted = fitGfmRows(placeTotalRow(b.rows, ctx.totalRow))
+          // 문서 표 칸 예산을 다 썼다: 행마다 칸 글을 이어 본문 문단으로
+          if (!fitted) {
+            for (const row of b.rows) out.push(bodyPara(ctx, plainInline(row.map((c) => c.trim()).filter(Boolean).join(" ").replace(/<br\s*\/?>/gi, " "))))
+            break
+          }
+          const g = gridFromRows(fitted)
           const first = g.cells[0]?.lines.join("").replace(/\s+/g, "") ?? ""
           if (g.rowCnt === 1 && g.colCnt >= 2 && g.colCnt <= 4 && BAND_LABEL_RE.test(first) && (protos.get("band") ?? protos.get("chapter"))) {
             const rest = g.cells.slice(1).map((c) => c.lines.join(" ")).join(" ").trim()
@@ -618,14 +671,16 @@ function emitBody(ctx: EmitCtx, blocks: MdBlock[], head: { contact: string | nul
 
 /**
  * 제목 바로 뒤 담당 줄(☎·담당:)·작성일(날짜만 든 줄)·부제(- … -)를 빼 둔다 — 아웃라인 전에 빼야 뒤 인용문이 요약 상자가 된다.
- * 항목 부호로 시작하는 줄("□ 2026. 1. 1.부터 시행")과 날짜로 시작하는 본문 줄은 본문이다.
+ * 항목 부호로 시작하는 줄("□ 2026. 1. 1.부터 시행")과 날짜로 시작하는 본문 줄은 본문이다. 견본이 기안문 두문표(docHead)면
+ * "수신: …" "(경유): …" 줄도 뺀다.
  */
-function takeHeadLines(blocks: MdBlock[], headBox = false): { blocks: MdBlock[]; contact: string | null; sub: string | null; box: HeadBoxLines | null } {
+function takeHeadLines(blocks: MdBlock[], headBox = false, docHead = false): { blocks: MdBlock[]; contact: string | null; sub: string | null; box: HeadBoxLines | null; head: DocHeadLines | null } {
   const h1 = blocks.findIndex((b) => b.type === "heading" && (b.level ?? 1) === 1)
   let contact: string | null = null, date: string | null = null, sub: string | null = null
+  const head: DocHeadLines | null = docHead ? { to: null, via: null } : null
   const drop = new Set<number>()
   // 제목(#)이 없는 원고는 첫 줄이 날짜·☎ 로 시작해도 본문이다 — 담당 줄로 빼지 않는다
-  if (h1 < 0) return { blocks, contact, sub, box: null }
+  if (h1 < 0) return { blocks, contact, sub, box: null, head }
   // 머리 상자 견본 — 제목 다음 첫 장·항목·표 앞의 부호 없는 줄을 도입·날짜(○ 자리표시 포함)·발신 명의로
   if (headBox) {
     const lines: string[] = []
@@ -641,16 +696,20 @@ function takeHeadLines(blocks: MdBlock[], headBox = false): { blocks: MdBlock[];
     const di = lines.findIndex((l) => /^\(?\d{4}\.\s*[\d○]{1,2}\.\s*[\d○]{1,2}\.?/.test(l))
     const sender = di >= 0 && di < lines.length - 1 && lines.at(-1)!.length <= 40 ? lines.at(-1)! : null
     const intro = lines.filter((_, i) => i !== di && i !== si && !(sender !== null && i === lines.length - 1))
-    return { blocks: blocks.filter((_, i) => !drop.has(i)), contact, sub: null, box: { sub: si >= 0 ? lines[si] : null, intro, date: di >= 0 ? lines[di] : null, sender } }
+    return { blocks: blocks.filter((_, i) => !drop.has(i)), contact, sub: null, box: { sub: si >= 0 ? lines[si] : null, intro, date: di >= 0 ? lines[di] : null, sender }, head }
   }
-  for (let k = h1 + 1; k < blocks.length && k <= h1 + 4; k++) {
+  for (let k = h1 + 1; k < blocks.length && k <= h1 + (head ? 6 : 4); k++) {
     const b = blocks[k]
     if (b.type !== "paragraph" && b.type !== "list_item" && b.type !== "blockquote") break
     if (b.type === "blockquote") continue
     // "2026. 10. 21.(수) …" 는 마크다운에서 번호 목록("2026.")으로 읽힌다 — 부호를 되붙여 원문 줄로
     const t = (b.type === "list_item" ? `${b.marker ?? "-"} ${b.text ?? ""}` : b.text ?? "").trim()
     const marked = lineRole(t) !== null && !/^\d/.test(t)
-    if (!sub && SUBTITLE_RE.test(t) && t.length < 60) sub = t
+    const dh = head ? DOC_HEAD_LINE_RE.exec(t) : null
+    if (dh && head) {
+      if (/수신/.test(dh[1])) head.to = dh[2].trim()
+      else head.via = dh[2].trim()
+    } else if (!sub && SUBTITLE_RE.test(t) && t.length < 60) sub = t
     else if (!contact && !marked && CONTACT_LINE_RE.test(t)) contact = t
     else if (!date && DATE_RE.test(t)) date = t
     else break
@@ -658,7 +717,7 @@ function takeHeadLines(blocks: MdBlock[], headBox = false): { blocks: MdBlock[];
   }
   // 따로 쓴 작성일은 담당 줄 앞 조각으로 — "|" 구분 원고면 같은 구분으로 잇는다
   if (date) contact = !contact ? date : /[|｜]/.test(contact) ? `${date} | ${contact}` : `${date} ${contact}`
-  return { blocks: blocks.filter((_, i) => !drop.has(i)), contact, sub, box: null }
+  return { blocks: blocks.filter((_, i) => !drop.has(i)), contact, sub, box: null, head }
 }
 
 /** 덧붙일 header 정의 — 가운데 정렬 문단 모양(균등 분할 대신)·기본 표 테두리. 기존 정의는 순서·id 그대로 */
@@ -717,12 +776,10 @@ export async function markdownToHwpxFromTemplate(markdown: string, template: Uin
   const { md, defs } = extractFootnoteDefs(pasted.md)
   if (defs.size) warnings.push(`template: 각주 ${defs.size}개는 견본 모드에서 넣지 않습니다`)
   const parsed = parseMarkdownToBlocks(md).map(polishGongmunBlock)
-  const imageOnly = parsed.filter((b) => b.type === "paragraph" && /^!\[[^\]]*\]\([^)]*\)$/.test((b.text ?? "").trim()))
+  const imageOnly = parsed.filter((b) => b.type === "paragraph" && IMAGE_ONLY_RE.test((b.text ?? "").trim()))
   if (imageOnly.length) warnings.push(`template: 그림 ${imageOnly.length}개는 견본 모드에서 넣지 않습니다`)
-  const inlineImages = parsed.filter((b) => !imageOnly.includes(b) && /!\[[^\]]*\]\([^)]*\)/.test(b.text ?? "")).length
+  const inlineImages = parsed.filter((b) => !imageOnly.includes(b) && IMAGE_IN_RE.test(b.text ?? "")).length
   if (inlineImages) warnings.push(`template: 글 줄 안 그림 ${inlineImages}개는 대체 글(alt)로 넣었습니다`)
-  const { blocks, contact, sub, box } = takeHeadLines(parsed.filter((b) => !imageOnly.includes(b)), scan.headBox)
-
   const maxId = (re: RegExp) => maxOf([...headerXml.matchAll(re)].map((m) => Number(m[1])))
   const fallbackBfId = maxId(/<hh:borderFill\b[^>]{0,4096}?\bid="(\d{1,10})"/g) + 1
   // 테두리 변형은 견본 표 원형이 있을 때만 생기고, 그때는 대체 테두리(fallbackBf)를 쓰지 않는다 — 같은 번호부터 잇는다
@@ -736,13 +793,22 @@ export async function markdownToHwpxFromTemplate(markdown: string, template: Uin
     // 합계 행은 맨 위가 공문 관행 — 견본은 머리행·본문행 서식(칸 좌표 서식이 아님)이라 프로필과 달리 옮겨도 된다
     totalRow: resolveTotalRow(totalRow, false),
   }
+  // 링크는 글만 넣는다: 머리 줄부터 같은 인라인 채널로 읽어 버린 링크 수를 센다
   beginInlineDoc(new Map())
+  droppedLinks = 0
+  resetTableBudget()
+  let blocks: MdBlock[]
   let paras: string[]
   try {
-    paras = emitBody(ctx, blocks, { contact, sub, box })
+    const head = takeHeadLines(parsed.filter((b) => !imageOnly.includes(b)), scan.headBox, scan.docHead)
+    blocks = head.blocks
+    paras = emitBody(ctx, blocks, { contact: head.contact, sub: head.sub, box: head.box, docHead: head.head })
   } finally {
     endInlineDoc()
   }
+  if (droppedLinks) warnings.push(`template: 링크 ${droppedLinks}곳은 견본 모드에서 주소 없이 글만 넣었습니다`)
+  const tableFold = takeTableFoldWarning()
+  if (tableFold) warnings.push(tableFold)
   if (!paras.length) paras.push(defaultPara(""))
   if (ctx.missing.size) warnings.push(`template: 견본에 ${[...ctx.missing].join("·")} 서식이 없어 가까운 서식으로 대신했습니다`)
   warnings.push(...ctx.notes)

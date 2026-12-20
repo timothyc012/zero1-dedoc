@@ -10,7 +10,7 @@
 
 > *Korea's document hell is second to none. Built by a civil servant who survived seven years in it.*
 
-kordoc lets AI read and write Korean government documents. It converts HWP 3.x/5.x, HWPX, HWPML, PDF, XLS/XLSX, DOCX, PPTX and images (PNG/JPG/WebP/TIFF/GIF/BMP/AVIF/HEIC/PCX) to Markdown and structured data, and writes HWPX or HWP government documents from Markdown. Use it as a library, CLI, HTTP API, or MCP server.
+kordoc lets AI read and write Korean government documents. It converts HWP 3.x/5.x, HWPX, HWPML, PDF, XLS/XLSX, DOCX, PPT/PPTX and images (PNG/JPG/WebP/TIFF/GIF/BMP/AVIF/HEIC/PCX) to Markdown and structured data, and writes HWPX or HWP government documents from Markdown. Use it as a library, CLI, HTTP API, or MCP server.
 
 [한국어](README.md) · [Türkçe](README-TR.md) · [Usage guide](docs/usage-en.md) · [Benchmarks](docs/benchmarks-en.md) · [Changelog](CHANGELOG.md)
 
@@ -20,7 +20,7 @@ kordoc lets AI read and write Korean government documents. It converts HWP 3.x/5
 
 <sub>Actual output for one statute annex given as HWP, HWPX, PDF and a scanned image. All four read the merged cells (`rowspan`, `colspan`) into the same table structure. OCR turns on automatically for images.</sub>
 
-- 📊 **0.965 overall on the public PDF benchmark**: opendataloader-bench, 200 documents, higher than the 12 parsers on the public leaderboard (as recorded on 2026-09-29; measured on 4.24.50). [Measurement details](docs/benchmarks-en.md#pdf--markdown--opendataloader-bench)
+- 📊 **0.965 overall on the public PDF benchmark**: opendataloader-bench, 200 documents, higher than the 12 parsers on the public leaderboard (as recorded on 2026-09-29; measured on 4.24.50). [Measurement details](docs/benchmarks/opendataloader-bench-en.md#pdf--markdown--opendataloader-bench)
 - 🇰🇷 **100% Korean document table structure match**: all **10,344 visible tables** from 2,424 original HWPX documents. [Validation](#validation)
 - 🧩 **Published in the Claude plugin directory**: **1,700+ installs** (as of 2026-11-14). Also listed on the official MCP Registry.
 
@@ -44,15 +44,29 @@ Run the CLI without installing it globally: `npx kordoc`. PDF text is read by a 
 
 | Where | How |
 | --- | --- |
-| Claude Desktop, Claude Code, Cursor, Codex and others | `npx -y kordoc setup` finds installed clients and registers the MCP server |
+| Claude Desktop, Claude Code, Cursor, Codex and others | `npx -y kordoc@latest setup` finds installed clients and registers the MCP server |
 | VS Code, Cursor | Use the buttons below |
-| Claude Code plugin | `/plugin marketplace add chrisryugj/kordoc`, then `/plugin install kordoc@kordoc` |
+| Agent skills marketplace | [Below](#agent-skills) — agents that read `.agents/plugins`, plus Codex and Claude Code |
 | Claude apps | Find kordoc in the plugin directory and install it |
 | Other MCP clients | Official MCP Registry [`io.github.chrisryugj/kordoc`](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.chrisryugj/kordoc) or [manual setup](docs/usage-en.md) |
 
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_kordoc-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=kordoc&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22kordoc%22%2C%22mcp%22%5D%7D) [![Install in Cursor](https://img.shields.io/badge/Cursor-Install_kordoc-000000?style=flat-square&logo=cursor&logoColor=white)](https://cursor.com/en/install-mcp?name=kordoc&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImtvcmRvYyIsIm1jcCJdfQ%3D%3D)
 
-Restart the client to use **22 tools** for parsing, comparison, generation, review, rendering and more. If registration fails, see [manual MCP setup and installation troubleshooting](docs/usage-en.md).
+Restart the client to use **23 tools** for parsing, comparison, generation, review, rendering and more. If registration fails, see [manual MCP setup and installation troubleshooting](docs/usage-en.md).
+
+### Agent skills
+
+The Codex listing is [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json).
+
+Codex includes the skill and local MCP server. The [Claude directory](https://claude.ai/customize/plugins/id/23a6b941-e118-4efc-8a7a-1e226272277a) and Claude Code ship the skill. To add the optional MCP server, run `npx -y kordoc@latest setup` in your terminal.
+
+```sh
+codex plugin marketplace add chrisryugj/kordoc
+codex plugin add kordoc@kordoc
+
+claude plugin marketplace add chrisryugj/kordoc
+claude plugin install kordoc@kordoc
+```
 
 ## Quick start
 
@@ -62,7 +76,7 @@ Restart the client to use **22 tools** for parsing, comparison, generation, revi
 npx kordoc document.hwpx -o document.md
 npx kordoc *.pdf --jobs 4 -d ./output
 npx kordoc document.pdf --format json --pages 1-3
-npx kordoc scan.pdf --ocr -o scan.md
+npx kordoc scan.pdf --ocr-mode on -o scan.md
 npx kordoc generate report.md --preset report -o report.hwpx
 npx kordoc to-hwpx document.hwp -o document.hwpx
 npx kordoc to-hwpx ./old-docs   # whole folder (subfolders too): .hwpx next to each file, existing ones skipped
@@ -97,7 +111,7 @@ await writeFile("report.hwpx", Buffer.from(hwpx))
 
 ## Features
 
-- **Read**: Markdown, IR, page text, RAG chunks, local OCR (handwriting included), QR code values in images (`--qr-codes`), one image format for all images (`--image-format png|webp`), chart data as tables and SmartArt as lists (`--charts`, HWP, HWPX, DOCX, PPTX, XLSX)
+- **Read**: Markdown, IR, page text, RAG chunks, local OCR (handwriting included), QR code values in images (`--qr-codes`), one image format for all images (`--image-format png|webp`), chart data as tables and SmartArt as lists (`--charts`, HWP, HWPX, DOCX, PPTX, XLSX, ODT), chart drawings as PNG or WebP (`--chart-images`, HWP, HWPX, needs `@rhwp/core` and `sharp`)
 - **Compare and edit**: Block/cell diffs, format-preserving HWPX/HWP patches, new content in a sample's format
 - **Create**: Markdown → HWPX or HWP (HWP needs `npm install @rhwp/core`, then `-o doc.hwp`), government-document presets, department templates (`--template`) and the look of a report PDF (`--layout`), TOC page numbers, tables, equations and charts
 - **Convert**: HWP 5.x → HWPX keeping its formatting (fonts, paragraph shapes, tables, pictures, shapes, equations, headers, footnotes, charts; distribution-protected and track-changes documents included). PDF, DOCX and others become HWPX from what was read with `-o document.hwpx`
@@ -132,15 +146,15 @@ Table structure, cell content and visual fidelity are separate metrics. The nest
 
 ## Recent updates
 
-Latest release: **[4.25.40](https://github.com/chrisryugj/kordoc/releases/tag/v4.25.40)** · 2026-12-03
+Latest release: **[4.25.87](https://github.com/chrisryugj/kordoc/releases/tag/v4.25.87)** · 2026-12-14
 
 | Version | What changed | Measured change |
 | --- | --- | --- |
-| 4.25.40 | Fixes PDF tables that merged two different numbered items across a page break, and DOCX sublists that restarted under every parent item despite `w:lvlRestart=0`. Form fields now also cover mixed or two-row circled-number header rows and input lines that start with a symbol-font bullet | Numbered rows across a page break: 4 became 3 → **4** · 1,911 corpus PDFs and 88 DOCX unchanged · 5,530 tests, 0 failures |
-| 4.25.39 | Fixes a 4.25.38 regression where a header row of circled-number labels ("① 업무명 | ② 성과목표") paired each header with the next header; the cell below is now the value. Input lines that come out as style headings ("발주기관: …") are also form fields | Requisition form "⑥ 품명=⑦ 규격" → **"⑥ 품명=경유"** · 29 corpus docs changed (38 wrong pairs removed) · 5,522 tests, 0 failures |
-| 4.25.38 | Form field recognition finds item labels with circled numbers ("③ 국 적"), no longer takes the label beside a group header ("신청인") as its value, and treats printed "[ ]" as a checkbox (#263). Large single-label input lines ("성명:") no longer become headings | Nationality and name fields in the medical permit form **found** (4 HWP/PDF runs) · 15 corpus heading lines changed (all input lines), 0 new headings · 5,520 tests, 0 failures |
-| 4.25.37 | Filled form input lines in large type no longer become headings that hid fields from form recognition. Form filling no longer rejects a value such as "주소" (address) because it also matched a prefix cell "주소지"; only the exactly named cell is filled | Rejected "주소" value → **filled** ("주소지" cell left empty) · 0 heading-line changes across corpus HWP/HWPX docs · 5,515 tests, 0 failures |
-| 4.25.36 | redact masks resident/alien registration and phone numbers split across table cells in each cell (HWPX/HWP body and output markdown), plus spaced emails and space-separated account numbers. Large-font form input lines no longer become headings that hid fields from form recognition | Split-cell numbers left in body → **0** (residual 0) · 0 new detections across 4,307 corpus docs · 0 heading-line changes across 4,165 HWP/HWPX docs · redact gate passed |
+| 4.25.87 | **Upgrade if you use redaction.** Resident numbers, accounts and names that stayed in rosters with a title row or merged cells, in numbers broken across lines inside a cell, in JPEG previews and in document history are now masked, and pages that could not be read are reported as unscanned. PDF no longer joins two amounts from neighbouring cells or drops attachment labels, receipt numbers and number-only lines, HWPX generation keeps leading months, days, years and "(주)", and a damaged HWP that loses body text now warns | 883 number-only lines restored across the corpus PDFs, PNG render failures on HWPX with large pictures 21 of 133 → **0**, engine memory after parsing one PDF 25 times 1,038 → **71 MB** |
+| 4.25.65 | The ZIP precheck counts entries to the end even when the entry count is forged, DOCX and PPTX no longer inflate non-image parts, and XLSX shared strings are read without a DOM. MCP write tools no longer overwrite the input and long text can be read on with char_offset. Word spacing in Chrome-printed PDFs and DOCX cell footnotes are fixed too, and XLSX percent cells come out as displayed with the xlsxPercent option | Forged-count 270 MB bomb → **rejected**; 82 MB shared strings RSS 3.6 GB → **0.44 GB**; 160k-row merges 30 s → **binary search**; Chrome PDF "공간정보시각화기초" → **공간정보 시각화 기초**; PDF text, table, annex and ODL: 0 documents down |
+| 4.25.64 | PDF no longer moves choice ③ of an exam answer row behind the next row, XLSX reads zero-padded number formats (000-0000-0000) as formatted, the CLI no longer cuts large piped output at 64 KB, and DOCX image descriptions come out with the imageAlt option | Spreadsheet phone cell 1023456789 → **010-2345-6789**; CLI piped output cut at 64 KB → **complete**; PDF text, table, annex and ODL: 0 documents down |
+| 4.25.63 | HWPX generation now embeds EMF and WMF pictures (previously the word "image" took their place), keeps the text of underline and sub/superscript marks inside table cells, and compresses the package. Layout gives zero-size characters no space, PDF tables split a name cell that was read together with an empty indent column, and redaction also masks memo and track-change authors | An 873 KB spreadsheet converted to HWPX: 115 MB → **1.6 MB**; a re-laid-out approval document 2 → **1 page** (Hancom: 1); PDF table cellF1 0.991757 → 0.991782 |
+| 4.25.62 | Form fill keeps an address value that continues after a comma with a building, unit or floor (101동 202호, 3층); HWP redaction now masks resident numbers split by a forced line break; rendering again moves the column regions of sections re-laid out from absolute line positions to page coordinates (4.25.60 regression) | A floating form document (18 pages in Hancom) 65 → **22 pages**, the only one of 4,165 corpus documents that changed |
 
 See the [changelog](CHANGELOG.md) for earlier releases and details.
 
@@ -150,16 +164,16 @@ See the [changelog](CHANGELOG.md) for earlier releases and details.
 Run `npx kordoc document.hwp -o document.md`. It reads the file directly, without Hancom Office. Convert many files at once with `npx kordoc *.hwpx -d ./output`.
 
 **How do I let Claude, Cursor or another AI agent read Korean documents?**
-Run `npx -y kordoc setup` to register the MCP server. The agent can then read, compare and fill HWP, PDF and Excel files from a file path.
+Run `npx -y kordoc@latest setup` to register the MCP server. The agent can then read, compare and fill HWP, PDF and Excel files from a file path.
 
 **Does it work on an air-gapped network?**
-Yes. `KORDOC_OFFLINE=1` blocks all outbound traffic, and OCR runs on the local CPU with no API key. [Offline deployment](docs/offline-deployment.md)
+Yes. `KORDOC_OFFLINE=1` blocks all outbound traffic, and OCR runs on the local CPU with no API key. [Offline deployment](docs/offline-deployment-en.md)
 
 **Can I use it for RAG indexing?**
 `--format chunks` emits structure chunks with heading breadcrumbs plus standalone table chunks. Use `--table-format gfm` (API: `tableFormat: "gfm"`) for tables without HTML. From Python or Java, use the [Python SDK](sdk/python/README.md) or [Java SDK](sdk/java/README.md).
 
 **Can I get OCR line boxes or use another model?**
-`--ocr --ocr-lines --format json` exports line boxes and confidence (plus ranked readings with probabilities per line with `--ocr-line-candidates 3`, and per-character confidence, box and alternatives with `--ocr-chars 3`); `--ocr-det` and `--ocr-det-long-side` select the detector and resolution, and `--ocr-rec handwriting|auto` selects the handwriting recognizer. `--page-images png` also returns the page the OCR path read as an image. [OCR lines and models](docs/usage-en.md#ocr-lines-and-models)
+`--ocr-mode on --ocr-lines --format json` exports line boxes and confidence (plus ranked readings with probabilities per line with `--ocr-line-candidates 3`, and per-character confidence, box and alternatives with `--ocr-chars 3`); `--ocr-det` and `--ocr-det-long-side` select the detector and resolution, and `--ocr-rec handwriting|auto` selects the handwriting recognizer. `--page-images png` also returns the page the OCR path read as an image. [OCR lines and models](docs/usage-en.md#ocr-lines-and-models)
 
 ## Documentation and security
 
@@ -167,7 +181,7 @@ Yes. `KORDOC_OFFLINE=1` blocks all outbound traffic, and OCR runs on the local C
 - [Usage guide](docs/usage-en.md): complete CLI, MCP tools, APIs and format support
 - [Java SDK](sdk/java/README.md) · [Python SDK](sdk/python/README.md): parse from Java and Python systems through a resident engine worker ([worker protocol](docs/parse-worker-protocol.md), Korean)
 - [Government-document generation](docs/gongmunseo-engine-spec.md) · [Architecture](docs/architecture.md)
-- [Offline deployment](docs/offline-deployment.md): `KORDOC_OFFLINE=1`; MCP file scope with `KORDOC_ROOT`
+- [Offline deployment](docs/offline-deployment-en.md): `KORDOC_OFFLINE=1`; MCP file scope with `KORDOC_ROOT`
 - [gVisor sandbox](docs/sandbox.md): run the parser inside gVisor to protect the host (Linux; `KORDOC_SANDBOX=gvisor` or `docker --runtime=runsc`, Korean)
 - [Security policy](SECURITY.md) · [MIT license](LICENSE) · [Third-party notices](NOTICE)
 

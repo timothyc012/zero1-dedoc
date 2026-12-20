@@ -1,10 +1,11 @@
 /**
  * 섹션 워커(section-walker.ts)가 쓰는 말단 판독 도우미 — 재귀 클러스터(walkSection ↔ extractParagraphInfo …)를 다시 부르지 않는
- * 요소 판정(kordoc 마커 칸·쪽 번호 autoNum·개체 하위·인라인 표)·fieldBegin 매개변수(누름틀 안내문·하이퍼링크)·양식 단추 글.
+ * 요소 판정(kordoc 마커 칸·쪽 번호 autoNum·개체 하위·인라인 표)·fieldBegin 매개변수(누름틀 안내문·하이퍼링크·메모)·양식 단추 글.
  */
 
 import { sanitizeHref } from "../utils.js"
-import type { IRSpan } from "../types.js"
+import { formButtonLabel } from "../shared/form-object.js"
+import type { IRSpan, MemoNote } from "../types.js"
 import { findChildByLocalName, MAX_XML_DEPTH, type WalkCtx } from "./parser-shared.js"
 
 /** tbl 하위에서 __kordoc_ 마커 셀 탐색 (중첩표 안까지는 내려가지 않음) */
@@ -69,17 +70,10 @@ export function isInlineTbl(tbl: Element): boolean {
   return findChildByLocalName(tbl, "pos")?.getAttribute("treatAsChar") === "1"
 }
 
-/** 양식 단추 캡션을 그리는 최소 개체 폭 (HWPUNIT) — 상자(≈1,300)에 글자 한 자 이상이 들어갈 때만 한컴이 캡션을 인쇄한다.
- *  폭 1,297 인 선택 상자는 기본 캡션 "선택 상자"가 PDF 에 안 나온다(rhwp issue2470), 폭 4,000 이상은 캡션이 나온다(form-002·서울 결재) */
-export const FORM_CAPTION_MIN_WIDTH = 2300
-
-/** 양식 선택 상자(☐/☑)·라디오 단추(○/●)의 보이는 글 — bench/ref/hwpx-ref.mjs 와 같은 규칙 */
+/** 양식 선택 상자(☐/☑)·라디오 단추(○/●)의 보이는 글: HWP5 양식 개체와 같은 규칙(shared/form-object.ts) */
 export function formButtonText(el: Element, radio: boolean): string {
-  const checked = el.getAttribute("value") === "CHECKED"
-  const mark = radio ? (checked ? "●" : "○") : (checked ? "☑" : "☐")
   const width = Number(findChildByLocalName(el, "sz")?.getAttribute("width") ?? 0)
-  const caption = (el.getAttribute("caption") ?? "").trim()
-  return caption && width >= FORM_CAPTION_MIN_WIDTH ? `${mark} ${caption}` : mark
+  return formButtonLabel(el.getAttribute("value") === "CHECKED", radio, width, el.getAttribute("caption") ?? "")
 }
 
 /** 누름틀 안내문 구간 표지 — 문단 글 정리(공백 붕괴·링크 삽입·절단)를 거친 뒤 span 으로 가른다 */
@@ -140,14 +134,24 @@ export function isInDeletedRange(ctx?: WalkCtx): boolean {
   return (ctx?.shared.track.deleteDepth ?? 0) > 0
 }
 
-/** run 의 자식이 글(hp:t)·조판 캐시뿐인지 — 첨자 감싸기 대상 */
+/** 글을 내지 않는 제어 요소(단 정의·쪽 번호 위치·책갈피 등). 구역 첫 run 이 구역 정의와 함께 나른다 */
+const SILENT_CTRL = new Set(["colPr", "pageNum", "pageNumCtrl", "pageHiding", "newNum", "bookmark", "indexmark"])
+
+/** run 의 자식이 글(hp:t)·조판 캐시뿐인지 — 첨자 감싸기 대상. 구역 정의(secPr)와 글 없는 제어(단 정의 등)만 든 ctrl 은 글 자리를
+ *  바꾸지 않아 함께 둔다: 종전엔 첫 문단 첫 run 이 구역 정의와 첨자 글을 함께 나르면 "<sup>1)</sup> 주석" 이 "1) 주석" 이었다 */
 export function runHasOnlyText(run: Element): boolean {
   const kids = run.childNodes
   for (let i = 0; i < (kids?.length ?? 0); i++) {
     const k = kids![i] as Element
     if (k.nodeType !== 1) continue
     const t = (k.tagName || k.localName || "").replace(/^[^:]+:/, "")
-    if (t !== "t" && t !== "linesegarray") return false
+    if (t === "t" || t === "linesegarray" || t === "secPr") continue
+    if (t !== "ctrl") return false
+    const ck = k.childNodes
+    for (let j = 0; j < (ck?.length ?? 0); j++) {
+      const c = ck![j] as Element
+      if (c.nodeType === 1 && !SILENT_CTRL.has((c.tagName || c.localName || "").replace(/^[^:]+:/, ""))) return false
+    }
   }
   return true
 }
@@ -159,4 +163,32 @@ export function withPrefixSpan(spans: IRSpan[], prefix?: string): IRSpan[] {
 
 export function stripPlaceholderMarks(s: string): string {
   return s.includes(PH_OPEN) || s.includes(PH_CLOSE) ? s.replace(/[\x1C\x1D]/g, "") : s
+}
+
+/**
+ * fieldBegin 이 메모(type MEMO)면 작성자·시각·번호와 메모 글(안쪽 subList 문단, 문단 글은 paraText). 붙은 글·문단은 fieldEnd 에서 (#180)
+ */
+export function memoOf(fieldBegin: Element, paraText: (p: Element) => string): Pick<MemoNote, "text" | "author" | "createdAt" | "number"> | undefined {
+  if ((fieldBegin.getAttribute("type") || "").toUpperCase() !== "MEMO") return undefined
+  const params: Record<string, string> = {}
+  const kids = findChildByLocalName(fieldBegin, "parameters")?.childNodes
+  for (let i = 0; i < (kids?.length ?? 0); i++) {
+    const ch = kids![i] as Element
+    if (ch.nodeType === 1 && ch.getAttribute("name")) params[ch.getAttribute("name")!] = (ch.textContent || "").trim()
+  }
+  // 메모 글: subList 문단마다 글만 (문단 머리 번호를 풀지 않는다: 본문 번호 카운터를 건드리지 않게)
+  const lines: string[] = []
+  const kids2 = findChildByLocalName(fieldBegin, "subList")?.childNodes
+  for (let i = 0; i < (kids2?.length ?? 0); i++) {
+    const p = kids2![i] as Element
+    if (p.nodeType !== 1 || (p.tagName || p.localName || "").replace(/^[^:]+:/, "") !== "p") continue
+    const t = paraText(p)
+    if (t) lines.push(t.replace(/\\([$<])/g, "$1"))
+  }
+  const num = Number(params.Number)
+  const memo: Pick<MemoNote, "text" | "author" | "createdAt" | "number"> = { text: lines.join("\n") }
+  if (params.Author) memo.author = params.Author
+  if (params.CreateDateTime) memo.createdAt = params.CreateDateTime
+  if (params.Number !== undefined && Number.isFinite(num)) memo.number = num
+  return memo
 }

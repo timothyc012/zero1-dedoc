@@ -80,11 +80,19 @@ export type ResolvedTheme = ReturnType<typeof resolveTheme>
 
 // ─── XML 생성 헬퍼 ───────────────────────────────────
 
+/**
+ * XML 1.0 Char 밖 글자: C0 제어문자(탭 0x09·개행 0x0A·CR 0x0D 제외), U+FFFE·U+FFFF, 짝 없는 대리 쌍.
+ * 옵션 필드(두문·결문·결재란 등)나 원고에 섞이면 well-formed 가 깨져 한컴이 파일을 못 연다
+ */
+const XML_ILLEGAL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
+
+/** XML 1.0 에 쓸 수 없는 글자를 지운다(이스케이프 전에) */
+export function stripXmlIllegal(text: string): string {
+  return text.replace(XML_ILLEGAL_RE, "")
+}
+
 export function escapeXml(text: string): string {
-  return text
-    // XML 1.0 금지 C0 제어문자 제거(탭 0x09·개행 0x0A·CR 0x0D는 유지) — 옵션 필드(두문·
-    // 결문·결재란 등)에 섞이면 well-formed가 깨져 한컴이 파일을 못 연다
-    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
+  return stripXmlIllegal(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -124,8 +132,12 @@ export function charPr(
   ratioPct: number = 100,
   restFont: number = fontId,
   spacingPct: number = 0,
+  /** 장평·자간을 기호(○·☎ 등)를 포함한 7개 언어 슬롯 모두에 건다. 기본은 한글·라틴·한자만 */
+  allLangs = false,
 ): string {
   const boldAttr = bold ? ` bold="1"` : ""
+  const restRatio = allLangs ? ratioPct : 100
+  const restSpacing = allLangs ? spacingPct : 0
   const italicAttr = italic ? ` italic="1"` : ""
   // 볼드여도 폰트는 치환하지 않는다 — 종전의 bold variant(HY견고딕/Arial Black) 자동
   // 참조는 v4.0.1 QA에서 "정체모를 폰트"로 확정된 결함 (실측 양식들도 원 폰트에
@@ -138,8 +150,8 @@ export function charPr(
   // orphan을 줄여 한 줄에 담는다(실제 공문서 관행). 한글·라틴만, 나머지는 100.
   return `      <hh:charPr id="${id}" height="${height}" textColor="${escapeXml(textColor)}" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"${boldAttr}${italicAttr}>
         <hh:fontRef hangul="${effFont}" latin="${effFont}" hanja="${restFont}" japanese="${restFont}" other="${restFont}" symbol="${restFont}" user="${restFont}"/>
-        <hh:ratio hangul="${ratioPct}" latin="${ratioPct}" hanja="${ratioPct}" japanese="100" other="100" symbol="100" user="100"/>
-        <hh:spacing hangul="${spacingPct}" latin="${spacingPct}" hanja="${spacingPct}" japanese="0" other="0" symbol="0" user="0"/>
+        <hh:ratio hangul="${ratioPct}" latin="${ratioPct}" hanja="${ratioPct}" japanese="${restRatio}" other="${restRatio}" symbol="${restRatio}" user="${restRatio}"/>
+        <hh:spacing hangul="${spacingPct}" latin="${spacingPct}" hanja="${spacingPct}" japanese="${restSpacing}" other="${restSpacing}" symbol="${restSpacing}" user="${restSpacing}"/>
         <hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
         <hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/>${boldEl}
       </hh:charPr>`

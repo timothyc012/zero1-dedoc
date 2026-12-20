@@ -32,8 +32,10 @@ import {
 import type { FormulaRegion, PixelFrame } from "./types.js"
 import { join } from "path"
 import { createOrtSession, disableOrtTelemetry } from "../../ocr/runtime-env.js"
+import { MAX_OCR_PIXELS } from "../../ocr/pdf-ocr.js"
+import { maxOf } from "../large-arrays.js"
 
-/** PDF 페이지 렌더 해상도 (scale=2 → 약 144 DPI). 수식 인식에는 이 이상은 과함. */
+/** PDF 페이지 렌더 해상도 (scale=2 → 약 144 DPI). 수식 인식에는 이 이상은 과함. 큰 쪽은 화소 상한(MAX_OCR_PIXELS) 안으로 줄인다 */
 const RENDER_SCALE = 2
 
 export interface FormulaPipelineOptions {
@@ -54,6 +56,8 @@ export interface PageFormulaResult {
   pdfWidth: number
   pdfHeight: number
   regions: FormulaRegion[]
+  /** 래스터 화소 상한(MAX_OCR_PIXELS)으로 렌더 배율을 줄였다 */
+  downscaled?: true
 }
 
 /**
@@ -80,7 +84,8 @@ export class FormulaPipeline {
   private tokenizer: Tokenizer
   private ort: typeof import("onnxruntime-node")
   private sharp: SharpFactory
-  private pdfium: PDFiumLibrary
+  /** pdfium 은 runOnBuffer 마다 새로 연다: 파이프라인은 프로세스에서 함께 쓰고(getFormulaPipeline) 동시에 여러 PDF 를 읽는다 */
+  private pdfiumMod: typeof import("@hyzyla/pdfium")
   private opts: Required<FormulaPipelineOptions>
 
   private constructor(parts: {
@@ -90,7 +95,7 @@ export class FormulaPipeline {
     tokenizer: Tokenizer
     ort: typeof import("onnxruntime-node")
     sharp: SharpFactory
-    pdfium: PDFiumLibrary
+    pdfiumMod: typeof import("@hyzyla/pdfium")
     opts: Required<FormulaPipelineOptions>
   }) {
     this.mfd = parts.mfd
@@ -99,7 +104,7 @@ export class FormulaPipeline {
     this.tokenizer = parts.tokenizer
     this.ort = parts.ort
     this.sharp = parts.sharp
-    this.pdfium = parts.pdfium
+    this.pdfiumMod = parts.pdfiumMod
     this.opts = parts.opts
   }
 
@@ -163,8 +168,6 @@ export class FormulaPipeline {
     const tokenizerJson = JSON.parse(await readFile(tokPath, "utf-8"))
     const tokenizer = new hfMod.Tokenizer(tokenizerJson, {})
 
-    const pdfium = await pdfiumMod.PDFiumLibrary.init()
-
     return new FormulaPipeline({
       mfd,
       encoder,
@@ -172,7 +175,7 @@ export class FormulaPipeline {
       tokenizer,
       ort: ortMod,
       sharp: sharpMod,
-      pdfium,
+      pdfiumMod,
       opts,
     })
   }
@@ -185,16 +188,11 @@ export class FormulaPipeline {
         try { await rel.call(s) } catch { /* ignore */ }
       }
     }
-    try {
-      this.pdfium.destroy()
-    } catch {
-      // ignore
-    }
   }
 
   /**
    * PDF 버퍼를 열어 페이지별 수식 영역을 인식한다.
-   * 실패한 페이지는 skip (에러 전파 없음 — 로그만).
+   * 실패한 페이지(시간 초과·렌더·인식 예외)는 건너뛰고(에러 전파 없음) failures 에 쪽 번호와 사유를 적는다.
    *
    * @param pageFilter null 이면 전체 페이지. Set 이면 1-based 페이지 번호 일치만.
    */
@@ -202,9 +200,17 @@ export class FormulaPipeline {
     buffer: ArrayBuffer | Uint8Array,
     pageFilter: Set<number> | null = null,
     onPageProgress?: (pageNumber: number, total: number) => void,
+    failures?: FormulaFailure[],
   ): Promise<PageFormulaResult[]> {
     const view = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer)
-    const doc: PDFiumDocument = await this.pdfium.loadDocument(view)
+    const pdfium: PDFiumLibrary = await this.pdfiumMod.PDFiumLibrary.init()
+    let doc: PDFiumDocument
+    try {
+      doc = await pdfium.loadDocument(view)
+    } catch (e) {
+      pdfium.destroy()
+      throw e
+    }
     try {
       const pages: PageFormulaResult[] = []
       // 대상 쪽만 연다 — doc.pages() 는 모든 쪽을 불러오고 render() 가 끝에서만 닫아, 필터 밖 쪽이 문서를 닫을 때까지 남았다
@@ -220,42 +226,45 @@ export class FormulaPipeline {
 
         try {
           const result = await withTimeout(
-            this.processPage(pageNo, page),
+            this.processPage(pageNo, page, failures),
             this.opts.pageTimeoutMs,
-            `formula page ${pageNo} timed out after ${this.opts.pageTimeoutMs}ms`,
+            `제한 시간 ${this.opts.pageTimeoutMs / 1000}초 초과`,
           )
           if (result) pages.push(result)
         } catch (e) {
-          // 페이지 단위 실패는 조용히 넘어간다 — 전체 PDF 파싱 실패 방지.
-          process.stderr.write(
-            `[kordoc-formula] page ${pageNo} skipped: ${(e as Error).message}\n`,
-          )
+          // 페이지 단위 실패는 넘어가되(전체 PDF 파싱 실패 방지) 결과 경고로 알린다. 종전엔 stderr 에만 써 호출자가 몰랐다
+          failures?.push({ page: pageNo, message: `페이지 ${pageNo} 수식 OCR 실패: ${(e as Error).message}` })
         }
       }
       return pages
     } finally {
       doc.destroy()
+      pdfium.destroy()
     }
   }
 
   private async processPage(
     pageNumber: number,
     page: import("@hyzyla/pdfium").PDFiumPage,
+    failures?: FormulaFailure[],
   ): Promise<PageFormulaResult | null> {
     const { originalWidth: pdfWidth, originalHeight: pdfHeight } = page.getOriginalSize()
+    // 쪽 래스터는 OCR 과 같은 화소 상한(MAX_OCR_PIXELS) 안으로 줄여 그린다. 배율을 고정하면 1KB PDF 의 6000pt 쪽 하나가
+    // 12000² = 1.44억 화소(RSS 2.24GB)가 됐다. A2(1191×1684pt)도 2배율이면 800만 화소라 공문서·논문 판형은 줄지 않는다
+    const scale = Math.min(this.opts.scale, Math.sqrt(MAX_OCR_PIXELS / Math.max(1, pdfWidth * pdfHeight)))
 
     const rendered = await page.render({
-      scale: this.opts.scale,
+      scale,
       render: async ({ data, width, height }) => {
         // 임시로 PNG 로 인코딩하지 않고 raw 그대로 반환 — 바로 쓸 거라서.
         return data
       },
     })
-    // rendered.data 는 BGRA — sharp 로 RGBA 로 변환
+    // rendered.data 는 BGRA: R·B 를 제자리에서 바꿔 RGBA 로
     const { data: bgra, width: rw, height: rh } = rendered
     const rgba = bgraToRgba(bgra)
 
-    const regions = await this.recognizeFrame({ width: rw, height: rh, data: rgba }, pageNumber)
+    const regions = await this.recognizeFrame({ width: rw, height: rh, data: rgba }, pageNumber, scale, failures)
     return {
       pageNumber,
       renderedWidth: rw,
@@ -263,11 +272,14 @@ export class FormulaPipeline {
       pdfWidth,
       pdfHeight,
       regions,
+      ...(scale < this.opts.scale ? { downscaled: true } : {}),
     }
   }
 
   /** 래스터 한 장(RGBA)의 수식 영역을 검출·인식한다 — PDF 쪽 렌더와 이미지 OCR 이 같이 쓴다. 좌표는 입력 픽셀 */
-  async recognizeFrame(pageFrame: PixelFrame, pageNumber = 1): Promise<FormulaRegion[]> {
+  // pxPerPt 는 래스터 배율(여러 줄 식 줄 띠의 큰 괄호 높이 판정). 화소 상한으로 줄여 그린 쪽은 줄인 배율이다
+  // 영역 인식에 실패하면 그 영역은 빈 글로 두고 failures 에 적는다(쪽마다 한 줄)
+  async recognizeFrame(pageFrame: PixelFrame, pageNumber = 1, pxPerPt = this.opts.scale, failures?: FormulaFailure[]): Promise<FormulaRegion[]> {
     const { width: rw, height: rh, data: rgba } = pageFrame
     const sharpCtor = this.sharp
     // 1) 수식 영역 검출
@@ -276,6 +288,7 @@ export class FormulaPipeline {
 
     const capped = capFormulaRegions(regions0, this.opts.maxRegionsPerPage)
     const regions: FormulaRegion[] = []
+    let failed = 0, reason = ""
 
     // 2) 각 영역 crop → 인식
     for (const r of capped) {
@@ -303,7 +316,7 @@ export class FormulaPipeline {
         // 여러 줄 정렬식은 줄마다 읽는다 — 인식기는 영역을 384×384 로 늘려 넣어 열 줄 넘는 증명식이 뭉개져 쓰레기("\displaystyle\frac{8}{4}…")가
         // 됐다(수식 벤치 500자 넘는 정답 식 106개 중 26개 놓침, 그 밖은 1~2%). 넉 줄 이하는 통째로 읽는 편이 오른쪽 조건 열
         // ("for 0≤s≤r²")·굵은 기호·정렬 기호(&)까지 맞았다(넉 줄 식을 가르면 12개 나아지고 10개 나빠짐)
-        const bands = r.kind === "display" ? lineBands(cropFrame, this.opts.scale) : []
+        const bands = r.kind === "display" ? lineBands(cropFrame, pxPerPt) : []
         if (bands.length >= MIN_SPLIT_LINES) {
           const lines: string[] = []
           for (const [b0, b1] of bands) {
@@ -314,16 +327,33 @@ export class FormulaPipeline {
           latex = lines.length > 1 ? `\\begin{aligned}${lines.join(" \\\\ ")}\\end{aligned}` : lines.join("")
         } else latex = await recognizeFormula(deps, cropFrame)
       } catch (e) {
-        process.stderr.write(
-          `[kordoc-formula] recognize failed at page ${pageNumber} ${JSON.stringify(r.bbox)}: ${(e as Error).message}\n`,
-        )
+        failed++
+        reason ||= (e as Error).message
         latex = ""
       }
 
       regions.push({ ...r, latex })
     }
+    if (failed) failures?.push({ page: pageNumber, message: `페이지 ${pageNumber} 수식 영역 ${failed}개 인식 실패: ${reason}` })
     return mergeContinuationLines(dropNestedDisplays(regions))
   }
+}
+
+/** 수식 OCR 이 건너뛴 쪽·영역 (결과 경고로 옮긴다) */
+export interface FormulaFailure {
+  page: number
+  message: string
+}
+
+/** 프로세스에서 함께 쓰는 수식 파이프라인(OCR 엔진 getOcrEngine 과 같은 방식). 세션 셋을 부를 때마다 새로 만들었다(호출당 약 250ms,
+ *  동시 parse 4개면 세션 12개). 만들기에 실패하면 기억하지 않는다(모델을 설치한 뒤 다시) */
+let shared: Promise<FormulaPipeline> | null = null
+export function getFormulaPipeline(): Promise<FormulaPipeline> {
+  if (!shared) {
+    shared = FormulaPipeline.create()
+    shared.catch(() => { shared = null })
+  }
+  return shared
 }
 
 async function tryImport<T>(name: string, loader: () => Promise<T>): Promise<T> {
@@ -354,16 +384,15 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, msg: string): Pro
   }
 }
 
-/** pdfium 의 BGRA 버퍼를 RGBA 로 변환 (Red ↔ Blue 스왑). */
+/** pdfium 의 BGRA 버퍼를 RGBA 로 (Red ↔ Blue 스왑). 제자리에서 바꾼다: 렌더 버퍼는 pdfium 이 넘긴 사본(HEAPU8.slice)이고,
+ *  사본을 하나 더 만들면 쪽 래스터 메모리가 두 배였다 */
 function bgraToRgba(bgra: Uint8Array): Uint8Array {
-  const out = new Uint8Array(bgra.length)
   for (let i = 0; i < bgra.length; i += 4) {
-    out[i] = bgra[i + 2] // R ← B
-    out[i + 1] = bgra[i + 1] // G ← G
-    out[i + 2] = bgra[i] // B ← R
-    out[i + 3] = bgra[i + 3] // A ← A
+    const b = bgra[i]
+    bgra[i] = bgra[i + 2] // R ← B
+    bgra[i + 2] = b // B ← R
   }
-  return out
+  return bgra
 }
 
 /** 줄마다 따로 읽을 여러 줄 display 영역의 최소 줄 수 */
@@ -395,7 +424,7 @@ export function lineBands(f: PixelFrame, pxPerPt: number): Array<[number, number
     const last = bands[bands.length - 1]
     if (r[0] - last[1] < Math.max(3, med * 0.15)) last[1] = r[1]; else bands.push([r[0], r[1]])
   }
-  const tallest = () => Math.max(...bands.map(b => b[1] - b[0]))
+  const tallest = () => maxOf(bands.map(b => b[1] - b[0]))
   for (let i = 0; i < bands.length && bands.length > 1; i++) {
     const b = bands[i]
     if (b[1] - b[0] >= tallest() * 0.5) continue
@@ -405,7 +434,7 @@ export function lineBands(f: PixelFrame, pxPerPt: number): Array<[number, number
   }
   // 줄 사이 틈은 고르다 — 가장 큰 틈의 60% 가 안 되는 틈은 합 기호와 그 아래 첨자 사이다(첨자 띠가 본문 줄 높이의 절반을 넘는
   // 큰 첨자 "K∈𝒯_h" 는 높이로는 못 가른다)
-  const maxGap = Math.max(0, ...bands.slice(1).map((b, i) => b[0] - bands[i][1]))
+  const maxGap = Math.max(0, maxOf(bands.slice(1).map((b, i) => b[0] - bands[i][1])))
   for (let i = 1; i < bands.length; i++) {
     if (bands[i][0] - bands[i - 1][1] >= maxGap * 0.6) continue
     bands[i - 1][1] = bands[i][1]

@@ -54,6 +54,9 @@ const RULES: SlopRule[] = [
   { code: "SLOP_META_LEAD", severity: "warning", minCount: 2,
     pattern: /^[ \t]*(?:[-□○ㅇ❍◦ㆍ·•*>][ \t]*)?(?:이는|이를 통해|이러한|이와 같이|이에 따라|이로써)[ \t]/g,
     message: "줄 첫머리 지시어 반복 — 개조식은 줄마다 새 사실", suggest: "지시어를 지우고 주어·대상을 바로 씀" },
+  // 생성형 AI 초안에만 나온 말: 광진구 보고서 사람 글 30건에 0건, 같은 기간 AI 초안 13건에 여럿(2026-12 실측)
+  { code: "SLOP_AI_JARGON", severity: "warning", pattern: /As-Is|To-Be|환각 차단|온톨로지|근거 그래프|(?<![가-힣])소결(?![가-힣])/g,
+    message: "생성형 AI 초안에 흔한 말(사람이 쓴 보고서에는 드묾)", suggest: "현행·개선안, 결론 줄(⇒) 등 기관에서 쓰는 말로" },
   { code: "SLOP_EMOJI", severity: "warning", pattern: /[✅✨❌⭐\u{1F300}-\u{1FAFF}]/gu,
     message: "그림 문자는 공문서에 쓰지 않음", suggest: "지움 또는 □·ㅇ·※ 부호로" },
   // 쌍점을 앞말에 붙인 "제목: 부제" 만 — 서울 방침서 과제 소제목 "○○ 운영 : ’30년 ○○개소"(쌍점 앞뒤 띄움)는 실물 관행
@@ -109,6 +112,25 @@ export function lintSlopText(text: string): GongmunLintFinding[] {
     if (body.length < 6) continue
     bullets++
     if (VAGUE_END.test(body) && !CONCRETE.test(body)) vague.push({ line: i + 1, body })
+  }
+  // 연도 약칭 따옴표를 한 문서에서 섞어 씀("’26"과 "'26"). 한 가지로 맞춘다
+  // 따옴표마다 걸린 줄 번호와 처음 걸린 글("’25"). 줄 목록은 push 로 늘린다(매치마다 배열을 통째 복사하면 98만 자 5.8초)
+  const yq = new Map<string, { lines: number[]; first: string }>()
+  fence = null
+  lines.forEach((line, i) => {
+    if (/^\s*(```+|~~~+)/.test(line)) { fence = fence === null ? "x" : null; return }
+    if (fence !== null) return
+    for (const m of line.matchAll(/([’'])\d{2}(?=[.\s년])/g)) {
+      const e = yq.get(m[1])
+      if (e) e.lines.push(i + 1)
+      else yq.set(m[1], { lines: [i + 1], first: m[0] })
+    }
+  })
+  if (yq.size === 2) {
+    const [[major, maj], [minor, min]] = [...yq].sort((a, b) => b[1].lines.length - a[1].lines.length)
+    // 지적 글은 덜 쓴 따옴표가 처음 걸린 실제 글(원문에 있는 글이라 블록 검수가 위치를 찾는다), 제안은 같은 연도를 많이 쓴 따옴표로
+    findings.push({ line: min.lines[0], match: min.first, rule: "SLOP_YEAR_QUOTE_MIX", severity: "warning",
+      message: `연도 약칭 따옴표를 섞어 씀('${major}' ${maj.lines.length}곳, '${minor}' ${min.lines.length}곳)`, suggest: `한 가지로: ${major}${min.first.slice(1)}` })
   }
   for (const r of RULES) {
     const list = r.minCount ? pending.get(r.code) : undefined

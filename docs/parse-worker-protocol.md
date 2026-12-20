@@ -31,7 +31,7 @@ ready 는 요청을 받을 수 있다는 뜻일 뿐, 워밍업이 끝났다는 �
 
 | 필드 | 필수 | 설명 |
 | --- | --- | --- |
-| `id` | O | 양의 안전한 정수. 워커 수명 동안 다시 쓰면 `DUPLICATE_ID` |
+| `id` | O | 양의 안전한 정수. 최근 1만 개 요청의 id 를 다시 쓰면 `DUPLICATE_ID`(워커는 그보다 오래된 id 를 기억하지 않는다) |
 | `cmd` | O | `"parse"` 또는 `"quit"` |
 | `file` | O | 입력 파일의 절대 경로 |
 | `options` | | 아래 허용 목록의 `ParseOptions` |
@@ -46,14 +46,14 @@ stdout 이 닫히면(EPIPE) 남은 요청을 버리고, stdin EOF 를 기다리�
 
 | 묶음 | 키 |
 | --- | --- |
-| 표·구조 | `tableFormat`(`"gfm"`), `htmlTables`, `htmlCellLinks`, `layoutTables`(`"visual"`·`"keep"`), `classifyTables`, `tables` |
+| 표·구조 | `tableFormat`(`"gfm"`), `htmlTables`, `htmlCellLinks`, `layoutTables`(`"visual"`·`"keep"`), `classifyTables`, `rowPages`, `tables` |
 | 텍스트·서식 | `plain`, `scriptTags`, `removeHeaderFooter`, `dedupeRunningHeaders` |
-| 빈 내용·입력란 | `keepTrailingEmptyCols`, `keepEmptyParagraphs`, `includeFieldPlaceholders` |
-| 범위·이미지 | `pages`(문자열 또는 양의 정수 배열), `images`, `inlineImages`, `qrCodes`, `charts`, `imageFormat`(`"png"`·`"webp"`), `imagePlacement`(`"page-end"`·`"flow"`), `dropBlankImages` |
+| 빈 내용·입력란·메모 | `keepTrailingEmptyCols`, `keepEmptyParagraphs`, `includeFieldPlaceholders`, `memos` |
+| 범위·이미지 | `pages`(문자열 또는 양의 정수 배열), `reflowPages`, `images`, `inlineImages`, `qrCodes`, `imageAlt`, `xlsxPercent`, `xlsxImages`, `pptxOrder`(`"xml"`·`"position"`), `charts`, `chartImages`, `imageFormat`(`"png"`·`"webp"`), `imagePlacement`(`"page-end"`·`"flow"`), `dropBlankImages`, `maxImages`·`maxImageBytes`(양의 정수) |
 | OCR·암호 | `ocr`(`true`·`false`·`"force"`), `ocrLines`(`true`·`false`·`"all"`), `ocrLineCandidates`(0~5 정수, `ocrLines` 와 함께), `ocrChars`(`true`·`false` 또는 0~5 정수, `ocrLines` 와 함께), `ocrDet`(`"mobile"`·`"server"`·`"medium"`·`{path, sha256}`), `ocrDetLongSide`(32~4096 정수), `ocrRec`(`"handwriting"`·`"auto"`·`"printed"`·`{path, sha256}`), `ocrRecDict`(`{path, sha256}`), `pageImages`(`true`·`false`·`"png"`·`"webp"`), `formulaOcr`, `password` |
 
 - 키를 빼면 엔진 기본값입니다. `false` 를 주면 실제로 `false` 를 넘깁니다(예: `ocr: false` 는 OCR 끔).
-- 목록에 없는 키, 잘못된 타입, `htmlTables` 와 `tableFormat` 동시 지정은 `INVALID_OPTIONS` 입니다.
+- 목록에 없는 키, 잘못된 타입, `htmlTables: true` 와 `tableFormat` 동시 지정은 `INVALID_OPTIONS` 입니다. `htmlTables: false` 는 `tableFormat` 과 함께 줘도 됩니다.
 - 함수 값(`ocr` 프로바이더, `onProgress`)은 받지 않습니다. `filePath` 는 워커가 `file` 로 정하며 요청으로 바꿀 수 없습니다.
 - `{path, sha256}` 의 `path` 는 절대 경로, `sha256` 은 16진 64자입니다. 다른 키·상대 경로·URL 은 `INVALID_OPTIONS` 입니다. 파일이 없거나 SHA-256 이 다른 것은 파싱 때 알립니다(이미지는 `success: false`, PDF 는 `OCR_FAILED` 경고).
 - protocol 1 의 `ocr: "off" | "auto"` 문자열은 protocol 2 에서 쓰지 않습니다.
@@ -78,7 +78,7 @@ stdout 이 닫히면(EPIPE) 남은 요청을 버리고, stdin EOF 를 기다리�
 | `INVALID_REQUEST` | 객체가 아님, `id`·`cmd`·`file`·`transport` 가 잘못됨, 모르는 최상위 필드 |
 | `INVALID_OPTIONS` | `options` 허용 목록·타입 위반, 함께 쓸 수 없는 옵션 |
 | `UNSUPPORTED_COMMAND` | 모르는 `cmd` |
-| `DUPLICATE_ID` | 이미 쓴 `id` |
+| `DUPLICATE_ID` | 최근 1만 개 요청에서 이미 쓴 `id` |
 | `REQUEST_TOO_LARGE` | 요청 줄이 상한을 넘음(기본 8MiB — lint_blocks 가 문서 글을 싣는다, `--max-request-bytes`). `id` 없이 답합니다 |
 | `RESPONSE_TOO_LARGE` | 응답 줄이 상한을 넘음(기본 256MiB, `--max-response-bytes`). 잘린 결과를 보내지 않습니다 |
 | `ASSET_WRITE_FAILED` | `files` 전송에서 이미지 파일을 쓰지 못함 |
@@ -96,7 +96,8 @@ stdout 이 닫히면(EPIPE) 남은 요청을 버리고, stdin EOF 를 기다리�
 {"id":7,"result":{"findings":[{"block":"p1","offset":3,"length":8,"category":"notation","rule":"DATE_NO_SPACE","severity":"error","match":"2026.1.6","message":"…","suggest":"…"}],"summary":{"total":1,"errors":1,"ok":false}}}
 ```
 
-- `blocks`: 문서 순서대로. 표 칸은 `table: {id, row, col}`(0부터) — 같은 표 id 의 칸이 한 GFM 표로 묶인다. 칸이 하나뿐인 표는 본문으로 본다.
+- `blocks`: 문서 순서대로. 표 칸은 `table: {id, row, col}`(0부터). 같은 표 id 의 칸이 한 GFM 표로 묶인다. 칸이 하나뿐인 표는 본문으로 본다.
+  펼칠 칸(행 × 열)이 10만 칸과 칸 수의 4배를 함께 넘는 띄엄띄엄한 표(대각선 칸 등)도 칸마다 본문 줄로 검수한다.
 - `options`: `munche`·`slop`·`logic`·`numbers`·`budget`·`gate`(불리언), `preset`(문자열, 한글 별칭 가능). 다른 키는 `INVALID_REQUEST`, 모르는 프리셋은 `INVALID_OPTIONS`.
 - 지적: `block`(블록을 정할 수 없는 문서 단위 지적은 null)·`offset`(블록 안 0부터, UTF-16, 줄 단위 지적은 null)·`length`·`category`(notation·munche·slop·logic·budget)·`rule`·`severity`·`match`·`message`·`suggest`. `numbers` 를 켜면 `numbers`(확인 목록).
 - 상한: 블록 20,000개, 블록 글 100,000자.
@@ -115,7 +116,7 @@ stdout 이 닫히면(EPIPE) 남은 요청을 버리고, stdin EOF 를 기다리�
 ```
 
 - `dataRef.path` 는 응답 `assetsDir` 기준 파일 이름입니다. Markdown·IR 의 이미지 이름(`filename`)은 그대로입니다.
-- 같은 바이트는 한 파일을 함께 가리킵니다. 이름이 같아도 바이트가 다르면 다른 파일로 씁니다.
+- 같은 바이트는 한 파일을 함께 가리킵니다. 이름이 같아도 바이트가 다르면 다른 파일로 씁니다. 대소문자·NFC/NFD 만 다른 이름도 같은 이름으로 보고 번호(`-2`)를 붙이며, Windows 예약 이름(CON·NUL·COM1 등)은 앞에 `_` 를 붙입니다.
 - 파일은 새로 만들기만 하고 기존 파일이나 링크를 덮어쓰지 않습니다. `assetsDir` 가 링크면 실제 경로 아래에 만듭니다.
 - `assetsDir` 와 그 안의 파일은 호출자 소유입니다. 워커는 응답을 보낸 뒤 지우지 않습니다. 결과를 보내지 못한 요청(`RESPONSE_TOO_LARGE`·`ASSET_WRITE_FAILED`·stdout 닫힘)의 디렉터리만 지웁니다.
 - 워커가 응답 전에 강제 종료되면(SDK 의 제한 시간·취소·close) 그 요청의 `kordoc-<id>-*` 디렉터리가 남을 수 있습니다. 호출자가 정리합니다.
@@ -137,3 +138,5 @@ stdout 에는 NDJSON 만 씁니다. 엔진 로그와 PDF 라이브러리 경고�
 ```
 
 `ocr` 은 `"off"`(기본, 엔진 기본값) · `"auto"`(OCR 이 필요한 쪽만) · `"force"`(전 쪽)입니다.
+
+요청 한 줄 상한은 protocol 2 기본값과 같은 8MiB 입니다. 넘는 줄은 `{"error":"요청이 상한(…바이트)을 넘습니다"}` 하나로 답하고 버린 뒤 다음 줄을 읽습니다(`render-worker` 도 같다, `ok: false`).

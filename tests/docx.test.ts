@@ -8,6 +8,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import JSZip from "jszip"
 import { parse, detectZipFormat } from "../src/index.js"
+import { parseDocxDocument } from "../src/docx/parser.js"
 
 /** 최소 DOCX 파일 생성 */
 async function createDocx(bodyXml: string, opts?: {
@@ -121,6 +122,153 @@ describe("DOCX 파서", () => {
     assert.ok(result.outline && result.outline.length >= 2)
   })
 
+  it("문단에 직접 건 개요 수준(outlineLvl): 스타일 수준이 없는 문단은 제목, 본문 수준(9)은 제목 스타일이어도 본문", async () => {
+    const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/>
+    <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+  </w:style>
+</w:styles>`
+
+    const buffer = await createDocx(`
+      <w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>1. 추진 배경</w:t></w:r></w:p>
+      <w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>가. 현황</w:t></w:r></w:p>
+      <w:p><w:r><w:t>본문 텍스트</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="Heading1"/><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>제목 모양 본문</w:t></w:r></w:p>
+    `, { styles })
+
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.ok(result.markdown.includes("# 1. 추진 배경"), result.markdown)
+    assert.ok(result.markdown.includes("## 가. 현황"), result.markdown)
+    assert.ok(!result.markdown.includes("# 제목 모양 본문"), result.markdown)
+    assert.deepEqual(result.outline?.map(o => o.text), ["1. 추진 배경", "가. 현황"])
+  })
+
+  it("스타일이 제목 수준을 주는 문단은 직접 개요 수준 0 이 걸려도 스타일 수준을 지킨다 (위계 보존)", async () => {
+    const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="A1"><w:name w:val="annex 1"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>
+  <w:style w:type="paragraph" w:styleId="A11"><w:name w:val="annex 1.1"/><w:pPr><w:outlineLvl w:val="2"/></w:pPr></w:style>
+</w:styles>`
+    const buffer = await createDocx(`
+      <w:p><w:pPr><w:pStyle w:val="A1"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>A.5 약정적 정의</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="A11"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>A.5.1 약정적 정의 사용</w:t></w:r></w:p>
+    `, { styles })
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.ok(result.markdown.includes("## A.5 약정적 정의"), result.markdown)
+    assert.ok(result.markdown.includes("### A.5.1 약정적 정의 사용"), result.markdown)
+  })
+
+  it("변경 추적 이동의 새 자리(w:moveTo)와 사용자 XML(w:customXml) 안의 글을 낸다 — 옛 자리(w:moveFrom)는 내지 않는다", async () => {
+    const buffer = await createDocx(`
+      <w:p><w:r><w:t>앞 </w:t></w:r><w:customXml w:element="name"><w:r><w:t>홍길동</w:t></w:r></w:customXml><w:r><w:t> 뒤</w:t></w:r></w:p>
+      <w:customXml w:element="section"><w:p><w:r><w:t>사용자 XML 문단</w:t></w:r></w:p></w:customXml>
+      <w:p><w:moveFrom w:id="1" w:author="a"><w:r><w:t>옮기기 전 자리</w:t></w:r></w:moveFrom><w:r><w:t>남는 글</w:t></w:r></w:p>
+      <w:p><w:moveTo w:id="2" w:author="a"><w:r><w:t>옮긴 자리</w:t></w:r></w:moveTo><w:r><w:t> 다음</w:t></w:r></w:p>
+      <w:tbl><w:customXml w:element="row"><w:tr><w:tc><w:p><w:r><w:t>사용자 XML 행</w:t></w:r></w:p></w:tc></w:tr></w:customXml></w:tbl>
+    `)
+
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.ok(result.markdown.includes("앞 홍길동 뒤"), result.markdown)
+    assert.ok(result.markdown.includes("사용자 XML 문단"), result.markdown)
+    assert.ok(result.markdown.includes("옮긴 자리 다음"), result.markdown)
+    assert.ok(result.markdown.includes("사용자 XML 행"), result.markdown)
+    assert.ok(result.markdown.includes("남는 글"), result.markdown)
+    assert.ok(!result.markdown.includes("옮기기 전 자리"), result.markdown)
+  })
+
+  it("하이퍼링크·단순 필드 안의 옮기기 전 자리(w:moveFrom)·윗주 글(w:rt)은 링크 글에 섞지 않는다", async () => {
+    const buffer = await createDocx(`
+      <w:p><w:hyperlink r:id="rIdLink"><w:moveFrom w:id="1" w:author="a"><w:r><w:t>옮기기 전 자리</w:t></w:r></w:moveFrom><w:moveTo w:id="2" w:author="a"><w:r><w:t>옮긴 자리</w:t></w:r></w:moveTo><w:r><w:t> 링크</w:t></w:r></w:hyperlink></w:p>
+      <w:p><w:fldSimple w:instr=" REF bm1 \\h "><w:moveFrom w:id="4" w:author="a"><w:r><w:t>옛 참조</w:t></w:r></w:moveFrom><w:r><w:t>참조 글</w:t></w:r></w:fldSimple></w:p>
+      <w:p><w:hyperlink r:id="rIdLink"><w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r></w:hyperlink></w:p>
+    `, { relationships: `<Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>` })
+
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.ok(result.markdown.includes("[옮긴 자리 링크](https://example.com)"), result.markdown)
+    assert.ok(result.markdown.includes("참조 글"), result.markdown)
+    assert.ok(result.markdown.includes("[漢字](https://example.com)"), result.markdown)
+    assert.ok(!result.markdown.includes("옮기기 전 자리"), result.markdown)
+    assert.ok(!result.markdown.includes("옛 참조"), result.markdown)
+    assert.ok(!result.markdown.includes("かんじ"), result.markdown)
+  })
+
+  it("줄 나눔 없는 하이픈(w:noBreakHyphen)은 \"-\" 로, 선택 하이픈(w:softHyphen)은 내지 않는다", async () => {
+    const buffer = await createDocx(`
+      <w:p><w:r><w:t>문의 02</w:t><w:noBreakHyphen/><w:t>1234</w:t><w:noBreakHyphen/><w:t>5678</w:t></w:r></w:p>
+      <w:p><w:r><w:t>COVID</w:t></w:r><w:r><w:noBreakHyphen/></w:r><w:r><w:t>19 대응</w:t><w:softHyphen/><w:t>계획</w:t></w:r></w:p>
+    `)
+
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.ok(result.markdown.includes("문의 02-1234-5678"), result.markdown)
+    assert.ok(result.markdown.includes("COVID-19 대응계획"), result.markdown)
+  })
+
+  it("위치 탭(w:ptab)은 tab 처럼 공백 — 앞뒤 글이 붙지 않는다", async () => {
+    const ptab = (alignment: string): string =>
+      `<w:r><w:ptab w:relativeTo="margin" w:alignment="${alignment}" w:leader="none"/></w:r>`
+    const buffer = await createDocx(`
+      <w:p><w:r><w:t>기획조정실</w:t></w:r>${ptab("center")}<w:r><w:t>대외비</w:t></w:r>${ptab("right")}<w:r><w:t>2026. 12. 7.</w:t></w:r></w:p>
+    `)
+
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.ok(result.markdown.includes("기획조정실 대외비 2026. 12. 7."), result.markdown)
+  })
+
+  it("숨긴 글(w:vanish)은 내지 않고 경고를 낸다 — w:val=\"0\" 은 보이는 글", async () => {
+    const hidden = (t: string, val = ""): string => `<w:r><w:rPr><w:vanish${val ? ` w:val="${val}"` : ""}/></w:rPr><w:t xml:space="preserve">${t}</w:t></w:r>`
+    const buffer = await createDocx(`
+      <w:p><w:r><w:t xml:space="preserve">보이는 글 </w:t></w:r>${hidden("작성 요령: 이 칸은 지우세요 ")}<w:r><w:t>다음 글</w:t></w:r></w:p>
+      <w:p>${hidden("문단 전체가 숨긴 글")}</w:p>
+      <w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr><w:r><w:t xml:space="preserve">표지만 숨긴 문단 </w:t></w:r>${hidden("다시 보임", "0")}</w:p>
+    `)
+
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.ok(result.markdown.includes("보이는 글 다음 글"), result.markdown)
+    assert.ok(!result.markdown.includes("작성 요령"), result.markdown)
+    assert.ok(!result.markdown.includes("문단 전체가 숨긴 글"), result.markdown)
+    assert.ok(result.markdown.includes("표지만 숨긴 문단 다시 보임"), result.markdown)
+    assert.equal(result.warnings?.filter(w => w.code === "HIDDEN_TEXT_FILTERED").length, 1, JSON.stringify(result.warnings))
+  })
+
+  it("숨긴 글이 없으면 숨김 경고도 없다 — 문단 표지만 숨긴 문서", async () => {
+    const buffer = await createDocx(`<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr><w:r><w:t>보이는 글</w:t></w:r></w:p>`)
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.ok(result.markdown.includes("보이는 글"), result.markdown)
+    assert.ok(!result.warnings?.some(w => w.code === "HIDDEN_TEXT_FILTERED"), JSON.stringify(result.warnings))
+  })
+
+  it("윗주(w:ruby)는 본 글을 내고 위에 단 글은 내지 않는다", async () => {
+    const ruby = (rt: string, base: string): string =>
+      `<w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>${rt}</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>${base}</w:t></w:r></w:rubyBase></w:ruby></w:r>`
+    const buffer = await createDocx(`
+      <w:p><w:r><w:t>회의 </w:t></w:r>${ruby("かん", "漢")}<w:r><w:t>字 표기와 </w:t></w:r>${ruby("한자", "漢字")}<w:r><w:t> 병기</w:t></w:r></w:p>
+    `)
+
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.ok(result.markdown.includes("회의 漢字 표기와 漢字 병기"), result.markdown)
+    assert.ok(!result.markdown.includes("かん"), result.markdown)
+  })
+
   it("테이블 파싱", async () => {
     const buffer = await createDocx(`
       <w:tbl>
@@ -224,6 +372,26 @@ describe("DOCX 파서", () => {
     // blocks에 스타일 정보 있는지 확인
     const styledBlock = result.blocks.find(b => b.style?.bold || b.style?.italic)
     assert.ok(styledBlock, "스타일 정보가 있어야 함")
+  })
+
+  it("w:b·w:i 의 w:val 이 0·false·off 면 굵게·기울임이 아니다", async () => {
+    const run = (rPr: string, t: string): string => `<w:r><w:rPr>${rPr}</w:rPr><w:t>${t}</w:t></w:r>`
+    const buffer = await createDocx(`
+      <w:p>${run(`<w:b w:val="0"/><w:i w:val="false"/>`, "끈 서식")}</w:p>
+      <w:p>${run(`<w:b w:val="off"/>`, "끈 굵게")}</w:p>
+      <w:p>${run(`<w:b w:val="1"/>`, "켠 굵게")}</w:p>
+      <w:p>${run(`<w:i w:val="true"/>`, "켠 기울임")}</w:p>
+      <w:p>${run(`<w:b w:val="on"/>`, "on 굵게")}</w:p>
+    `)
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    const styleOf = (t: string) => result.blocks.find(b => b.text === t)?.style
+    assert.equal(styleOf("끈 서식"), undefined)
+    assert.equal(styleOf("끈 굵게"), undefined)
+    assert.equal(styleOf("켠 굵게")?.bold, true)
+    assert.equal(styleOf("켠 기울임")?.italic, true)
+    assert.equal(styleOf("on 굵게")?.bold, true)
   })
 
   it("포맷이 docx로 감지", async () => {
@@ -580,6 +748,37 @@ describe("DOCX 과학 문서 보충자료 (#104·#105·#107·#108)", () => {
   })
 })
 
+describe("DOCX SVG 그림", () => {
+  it("a:blip 에 r:embed 가 없으면 확장의 asvg:svgBlip r:embed 로 읽고, 대신 그림(PNG)이 있으면 종전처럼 그것", async () => {
+    const SVG_EXT = `<a:extLst><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rIdSvg"/></a:ext></a:extLst>`
+    const pic = (blip: string) => `<w:p><w:r><w:drawing><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData>${blip}</a:graphicData></a:graphic></w:drawing></w:r></w:p>`
+    const IMG = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+    const zip = await JSZip.loadAsync(await createDocx(`${pic(`<a:blip>${SVG_EXT}</a:blip>`)}<w:p><w:r><w:t>사이</w:t></w:r></w:p>${pic(`<a:blip r:embed="rIdImg">${SVG_EXT}</a:blip>`)}`, {
+      relationships: `<Relationship Id="rIdSvg" Type="${IMG}" Target="media/image1.svg"/><Relationship Id="rIdImg" Type="${IMG}" Target="media/image2.png"/>`,
+    }))
+    zip.file("word/media/image1.svg", `<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>`)
+    zip.file("word/media/image2.png", new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    const r = await parse(await zip.generateAsync({ type: "arraybuffer" }), { images: false })
+    assert.equal(r.success, true)
+    if (!r.success) return
+    assert.deepEqual(r.blocks.map(b => [b.type, b.text]), [["image", "image_001.svg"], ["paragraph", "사이"], ["image", "image_002.png"]])
+  })
+
+  it("svgBlip 만 있는 그림도 스크립트·이벤트 속성이 든 SVG 는 image/svg+xml 로 내지 않는다(HWPX 와 같다)", async () => {
+    const ext = (id: string) => `<a:extLst><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="${id}"/></a:ext></a:extLst>`
+    const pic = (id: string) => `<w:p><w:r><w:drawing><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData><a:blip>${ext(id)}</a:blip></a:graphicData></a:graphic></w:drawing></w:r></w:p>`
+    const IMG = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+    const zip = await JSZip.loadAsync(await createDocx(pic("rIdA") + pic("rIdB"), {
+      relationships: `<Relationship Id="rIdA" Type="${IMG}" Target="media/a.svg"/><Relationship Id="rIdB" Type="${IMG}" Target="media/b.svg"/>`,
+    }))
+    zip.file("word/media/a.svg", `<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>`)
+    zip.file("word/media/b.svg", `<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>`)
+    const r = await parseDocxDocument(await zip.generateAsync({ type: "arraybuffer" }))
+    assert.deepEqual(r.blocks.filter(b => b.type === "image").map(b => b.text), ["image_001.bin", "image_002.svg"])
+    assert.deepEqual(r.images?.map(i => [i.filename, i.mimeType]), [["image_001.bin", "application/octet-stream"], ["image_002.svg", "image/svg+xml"]])
+  })
+})
+
 describe("DOCX 쪽 번호 — Word 조판 표지(w:lastRenderedPageBreak)", () => {
   const IMG_REL = `<Relationship Id="rId200" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>`
   const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -675,6 +874,22 @@ describe("DOCX 미주", () => {
     assert.doesNotMatch(r.markdown, /구분선/)
   })
 
+  it("각주·미주 글도 본문처럼 읽는다 — 문단 사이 띄움, 탭·줄바꿈·하이픈, 윗주 본 글만", async () => {
+    const W = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`
+    const ruby = `<w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>한자</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r>`
+    const note = `<w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> 출처: 통계청.</w:t></w:r></w:p>`
+      + `<w:p><w:r><w:t>문의</w:t><w:tab/><w:t>02</w:t><w:noBreakHyphen/><w:t>1234</w:t><w:noBreakHyphen/><w:t>5678</w:t><w:br/><w:t xml:space="preserve">표기 </w:t></w:r>${ruby}</w:p>`
+    const buffer = await createDocx(`<w:p><w:r><w:t>본문</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p>`, {
+      footnotes: `<?xml version="1.0"?><w:footnotes ${W}><w:footnote w:id="1">${note}</w:footnote></w:footnotes>`,
+      files: { "word/endnotes.xml": `<?xml version="1.0"?><w:endnotes ${W}><w:endnote w:id="1"><w:p><w:r><w:t>미주 첫 문단</w:t></w:r></w:p><w:p><w:r><w:t>미주 둘째 문단</w:t></w:r></w:p></w:endnote></w:endnotes>` },
+    })
+    const r = await parse(buffer)
+    assert.ok(r.success)
+    if (!r.success) return
+    // 종전: "출처: 통계청.문의0212345678표기 한자漢字 미주 첫 문단미주 둘째 문단" — 문단이 붙고 하이픈·탭·줄바꿈이 빠지고 윗주(한자)가 섞였다
+    assert.equal(r.blocks[0].footnoteText, "출처: 통계청. 문의 02-1234-5678 표기 漢字 미주 첫 문단 미주 둘째 문단")
+  })
+
   it("한 문단에 각주와 미주가 같이 있으면 둘 다 남긴다", async () => {
     const W = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`
     const buffer = await createDocx(`<w:p><w:r><w:t>본문</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p>`, {
@@ -686,5 +901,63 @@ describe("DOCX 미주", () => {
     if (!r.success) return
     assert.match(r.blocks[0].footnoteText ?? "", /각주 글/)
     assert.match(r.blocks[0].footnoteText ?? "", /미주 글/)
+  })
+})
+
+describe("DOCX 그림 대체 텍스트(imageAlt)", () => {
+  const IMG_REL = `<Relationship Id="rId200" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>`
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const files = { "word/media/image1.png": PNG }
+  const WP = `xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"`
+  const A = `xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"`
+  /** wp:inline(글자처럼) 또는 wp:anchor(떠 있는) 그림 — descr 가 없으면 속성을 빼고 */
+  const pic = (descr?: string, kind: "inline" | "anchor" = "inline") =>
+    `<w:r><w:drawing><wp:${kind} ${WP}><wp:docPr id="1" name="그림 1"${descr === undefined ? "" : ` descr="${descr}"`}/>` +
+    `<a:graphic ${A}><a:graphicData><a:blip r:embed="rId200"/></a:graphicData></a:graphic></wp:${kind}></w:drawing></w:r>`
+  const doc = (body: string) => createDocx(body, { relationships: IMG_REL, files })
+  const md = async (body: string, opts?: Record<string, unknown>) => {
+    const r = await parse(await doc(body), opts)
+    assert.ok(r.success)
+    if (!r.success) throw new Error("parse 실패")
+    return r
+  }
+
+  it("켜면 wp:docPr@descr 를 그림 다음 줄 *그림: 설명* 과 블록 alt 로 낸다 — 글자처럼·떠 있는 그림 모두", async () => {
+    for (const kind of ["inline", "anchor"] as const) {
+      const r = await md(`<w:p>${pic("세포막의 인지질 이중층", kind)}</w:p>`, { imageAlt: true })
+      assert.match(r.markdown, /!\[image\]\(image_001\.png\)\n\*그림: 세포막의 인지질 이중층\*/, kind)
+      assert.equal(r.blocks.find(b => b.type === "image")?.alt, "세포막의 인지질 이중층", kind)
+    }
+  })
+
+  it("기본(끔)이면 설명이 있어도 출력이 설명 없는 문서와 같다", async () => {
+    const off = await md(`<w:p><w:r><w:t>본문</w:t></w:r>${pic("세포막 그림")}</w:p>`)
+    const none = await md(`<w:p><w:r><w:t>본문</w:t></w:r>${pic()}</w:p>`)
+    assert.equal(off.markdown, none.markdown)
+    assert.equal(off.blocks.find(b => b.type === "image")?.alt, undefined)
+  })
+
+  it("켜도 자동 생성 설명·경로·파일 이름·기본 이름은 내지 않는다", async () => {
+    for (const descr of [
+      "텍스트, 스크린샷이(가) 표시된 사진 자동 생성된 설명",
+      "C:\\Users\\kim\\Desktop\\표지.png",
+      "image3.jpeg",
+      "Picture 2",
+    ]) {
+      const r = await md(`<w:p>${pic(descr)}</w:p>`, { imageAlt: true })
+      assert.doesNotMatch(r.markdown, /\*그림:/, descr)
+      assert.equal(r.blocks.find(b => b.type === "image")?.alt, undefined, descr)
+    }
+  })
+
+  it("표 칸 안 그림(문서 끝에 붙는 그림)도 설명을 단다", async () => {
+    const r = await md(`<w:tbl><w:tr><w:tc><w:p>${pic("칸 안 그림 설명")}</w:p></w:tc></w:tr></w:tbl>`, { imageAlt: true })
+    assert.match(r.markdown, /!\[image\]\(image_001\.png\)\n\*그림: 칸 안 그림 설명\*/)
+  })
+
+  it("images: false 여도 내고, 리터럴 $ 는 \\$ 로 담는다", async () => {
+    const r = await md(`<w:p>${pic("가격 $5 안내도")}</w:p>`, { imageAlt: true, images: false })
+    assert.equal(r.blocks.find(b => b.type === "image")?.alt, "가격 \\$5 안내도")
+    assert.match(r.markdown, /\*그림: 가격 \\\$5 안내도\*/)
   })
 })

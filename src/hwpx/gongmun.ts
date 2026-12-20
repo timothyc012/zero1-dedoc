@@ -15,10 +15,11 @@ import { KordocError } from "../utils.js"
 import { applyAgency, agencyWarnings, type ResolvedAgency } from "./agency.js"
 import { CHECKLIST_ITEMS } from "./gen-frame-seoul-front.js"
 import { hangulOrdinal, circledNumber, circledHangul } from "../shared/numbering.js"
+import { markerOrdinal, numberClass } from "./hangul-marker.js"
 
 // ─── 옵션 타입 ──────────────────────────────────────
 
-export type GongmunPreset = "official" | "report" | "plan" | "notice" | "minutes" | "gaejosik" | "press" | "ministry" | "bangchim"
+export type GongmunPreset = "official" | "report" | "plan" | "notice" | "minutes" | "gaejosik" | "press" | "ministry" | "bangchim" | "gwangjin"
 export type GongmunNumbering = "standard" | "report" | "gaejosik"
 /** 2단계 항목부호 */
 export type Bullet2 = "ㅇ" | "○" | "◦" | "❍"
@@ -60,9 +61,9 @@ export interface GongmunOptions {
   preset?: GongmunPresetInput
   /** 본문 글꼴. 'myeongjo'=함초롬바탕(명조, 보고서·대외공문 관행) / 'gothic'=맑은 고딕(전자결재 기본) */
   bodyFont?: GongmunFont
-  /** 본문 글자 크기(pt). 기본: 기안문 12, 보고서·계획서·통지 15 */
+  /** 본문 글자 크기(pt). 기본: 기안문·통지·회의록 12, 보고서·계획서 15 */
   bodyPt?: number
-  /** 본문 줄간격(%). 기본 160 (회의록 130) */
+  /** 본문 줄간격(%). 기본: 기안문·통지·회의록 160 */
   lineSpacing?: number
   /** 항목부호 체계. 'standard'=법정 8단계(1. 가. 1) …) / 'report'=보고서 불릿(□ ○ - ㆍ) / 'gaejosik'=개조식(□ ○ - ㆍ + 부호별 폰트) */
   numbering?: GongmunNumbering
@@ -157,6 +158,8 @@ export interface GongmunOptions {
   }
   /** 요약 박스(제목표·개조식 본문 첫 쪽 제목 상자 아래 #DFE6F7 상자, 서울 실결재) — 마크다운 제목 직후 인용문(>)으로도 지정 가능 */
   summary?: string
+  /** 요약 박스 바탕: "#RRGGBB" 또는 "none"(바탕 없음, 광진구 보고서). 미지정이면 프리셋 값 */
+  summaryFill?: string
   /** 보고서 표지 문서정보표 — 문서번호·결재일자·공개여부·방침번호 (cover와 함께) */
   docInfo?: { docNum?: string; date?: string; disclosure?: string; policyNo?: string }
   /**
@@ -202,6 +205,8 @@ export interface ResolvedGongmun {
   bodyFontExplicit: boolean
   /** 보고서 요약 박스 텍스트 — null이면 마크다운 인용문 자동 */
   summary: string | null
+  /** 요약 박스 바탕: "#RRGGBB"·"none"(바탕 없음), null 이면 프리셋 값 */
+  summaryFill: string | null
   /** 보고서 표지 문서정보표 */
   docInfo: NonNullable<GongmunOptions["docInfo"]> | null
   /** 사전 검토항목 점검표 — 문항 번호(1부터)별 표시·비고, null 이면 없음 */
@@ -264,6 +269,10 @@ const GAEJOSIK_MARGINS = { top: 15, bottom: 15, left: 20, right: 20 }
 const SEOUL_REPORT_MARGINS = { top: 13, bottom: 13, left: 18, right: 18 }
 const SEOUL_REPORT_HEADER_FOOTER = 3600
 
+/** 광진구 보고서 여백(mm): 사람이 쓴 23건 최빈값 좌18·우18·위15·아래15, 머리말 3mm(꼬리말 0은 머리말과 한 값이라 3mm) */
+const GWANGJIN_MARGINS = { top: 15, bottom: 15, left: 18, right: 18 }
+const GWANGJIN_HEADER_FOOTER = 850
+
 /** 개조식 머리말·꼬리말 영역(HWPUNIT) — 실측 4251(15mm). 쪽번호가 이 영역에 렌더 */
 const GAEJOSIK_HEADER_FOOTER = 4251
 
@@ -283,8 +292,10 @@ const PRESET_DEFAULTS: Record<
   report: { bodyPt: 15, lineSpacing: 160, numbering: "report" },
   // 실측 추진계획안: □ → ㅇ → * 계층.
   plan: { bodyPt: 15, lineSpacing: 160, numbering: "report" },
-  notice: { bodyPt: 15, lineSpacing: 160, numbering: "standard" },
-  minutes: { bodyPt: 14, lineSpacing: 130, numbering: "standard" },
+  // 통지·회의록은 기안문과 같은 법정형 스킴(굴림체 12pt 160%). 통지 꼴 실결재(알림·안내·통지) 23건 본문 최빈 12pt 16건·13pt 6건·15pt 1건,
+  // 줄간격 160% 12건. 회의록은 코퍼스 원본이 없어 법정형 값. 종전 15pt·14pt/130% 는 v5 이전 계획값(스펙 (e))이라 스킴과 달랐다
+  notice: { bodyPt: 12, lineSpacing: 160, numbering: "standard" },
+  minutes: { bodyPt: 12, lineSpacing: 160, numbering: "standard" },
   gaejosik: { bodyPt: 15, lineSpacing: 160, numbering: "gaejosik" },
   // 보도자료 — 실측(국토부 실물): 본문 바탕 14pt 160%, □→ㅇ→*(각주) 부호
   press: { bodyPt: 14, lineSpacing: 160, numbering: "report" },
@@ -292,6 +303,8 @@ const PRESET_DEFAULTS: Record<
   ministry: { bodyPt: 15, lineSpacing: 145, numbering: "report" },
   // 서울 방침서 — 실측(시장방침 「청년취업사관학교 2.0」 추진계획 외 4건): □ HY견고딕 17 · ㅇ 한컴돋움 15b · - 휴먼명조 14, 줄간격 200%
   bangchim: { bodyPt: 15, lineSpacing: 190, numbering: "report" },
+  // 광진구 보고서: 사람이 쓴 23건 실측: □ HY견고딕 16 · ○ 신명 태명조 15 · - 14, 줄간격 160~200%(gongmun-scheme.ts gwangjinScheme)
+  gwangjin: { bodyPt: 15, lineSpacing: 180, numbering: "report" },
 }
 
 /** 프리셋 별칭(한글/영문) → 내부 preset 키. CLI·라이브러리 공용 */
@@ -305,6 +318,7 @@ export const PRESET_ALIAS: Record<string, GongmunPreset> = {
   press: "press", 보도자료: "press",
   ministry: "ministry", 업무보고: "ministry", 부처업무보고: "ministry", 중앙부처보고서: "ministry",
   bangchim: "bangchim", 서울방침: "bangchim", 방침서: "bangchim", 방침: "bangchim",
+  gwangjin: "gwangjin", 광진구: "gwangjin", 광진구보고서: "gwangjin", 광진: "gwangjin",
 }
 
 /** 프리셋 입력(영문 키 또는 한글 별칭)을 내부 GongmunPreset로 정규화. 미상은 'official'.
@@ -322,7 +336,7 @@ export function normalizeGongmunPreset(preset?: string): GongmunPreset {
  * (전자결재·일반 공문 관행).
  */
 export function usesReportFonts(preset: GongmunPreset): boolean {
-  return preset === "gaejosik" || preset === "report" || preset === "plan" || preset === "bangchim"
+  return preset === "gaejosik" || preset === "report" || preset === "plan" || preset === "bangchim" || preset === "gwangjin"
 }
 
 /** 3단계 부호로 *(참고)를 쓰는 프리셋인지 — 실측: 추진계획안·보도자료 공통 □→ㅇ→* 계층.
@@ -446,7 +460,7 @@ export function incompatibleGongmunWarnings(opts: GongmunOptions): string[] {
 }
 
 /** 서울 보고서형 골격(제목표·간이기안 표지·사전 검토 점검표)을 쓰는 프리셋 */
-const SEOUL_REPORT_PRESETS = new Set<GongmunPreset>(["report", "plan", "bangchim"])
+const SEOUL_REPORT_PRESETS = new Set<GongmunPreset>(["report", "plan", "bangchim", "gwangjin"])
 
 function resolveChecklist(c: GongmunOptions["checklist"], preset: GongmunPreset): ResolvedGongmun["checklist"] {
   if (!c || !SEOUL_REPORT_PRESETS.has(preset)) return null
@@ -465,6 +479,15 @@ function hexColorOption(name: string, value: string | undefined): string | undef
   const v = value.trim()
   if (!/^#[0-9a-fA-F]{6}$/.test(v)) throw new KordocError(`${name} must be a #RRGGBB color (got "${value}")`)
   return v.toUpperCase()
+}
+
+/**
+ * 날짜 표기 맞추기(편람 "2026. 12. 11."): 숫자를 같은 구분자(- / .)로만 이은 "2026-12-11"·"2026/12/11"·"2026.12.11." 을 온점 뒤 한 칸,
+ * 월·일 앞 0 없이. 공고 날짜·시행·접수·표지 날짜·결재일자 같은 구조 자리에만 쓴다(스펙 (d): 본문 자유 글 전역 치환은 오탐 위험)
+ */
+export function normalizeDateText(s: string): string {
+  return s.replace(/(?<![\d.])(\d{4})([-./])(\d{1,2})\2(\d{1,2})\.?(?![\d.])/g, (m, y: string, _sep: string, mo: string, d: string) =>
+    (+mo >= 1 && +mo <= 12 && +d >= 1 && +d <= 31 ? `${y}. ${+mo}. ${+d}.` : m))
 }
 
 export function resolveGongmun(input: GongmunOptions): ResolvedGongmun {
@@ -492,18 +515,19 @@ export function resolveGongmun(input: GongmunOptions): ResolvedGongmun {
     bodyHeight: Math.round(bodyPt * 100),
     lineSpacing: opts.lineSpacing ?? d.lineSpacing,
     numbering: opts.numbering ?? d.numbering,
-    margins: opts.margins ?? (ministry ? MINISTRY_MARGINS : preset === "report" || preset === "plan" || preset === "bangchim" ? SEOUL_REPORT_MARGINS : reportFamily ? GAEJOSIK_MARGINS : OFFICIAL_MARGINS),
+    margins: opts.margins ?? (ministry ? MINISTRY_MARGINS : preset === "gwangjin" ? GWANGJIN_MARGINS : preset === "report" || preset === "plan" || preset === "bangchim" ? SEOUL_REPORT_MARGINS : reportFamily ? GAEJOSIK_MARGINS : OFFICIAL_MARGINS),
     centerTitle: opts.centerTitle ?? true,
     autoFitMinRatio,
     ...(typeof opts.autoFit === "object" && opts.autoFit.safety !== undefined ? { autoFitSafety: opts.autoFit.safety } : {}),
     // 보도자료는 머리박스가 1페이지 최상단을 차지하는 서식이라 표지·목차와 양립 불가 —
     // 켜면 머리박스가 표지에 얹히고 25pt 제목·부제가 유실된다 (docHead 프리셋 게이팅과 동일 관례)
-    cover: coverOn && preset !== "press" ? { date: coverOpts.date ?? null, org: coverOpts.org ?? "", ...(coverOpts.dept ? { dept: coverOpts.dept } : {}), ...(coverOpts.label ? { label: coverOpts.label } : {}) } : null,
+    cover: coverOn && preset !== "press" ? { date: coverOpts.date != null ? normalizeDateText(coverOpts.date) : null, org: coverOpts.org ?? "", ...(coverOpts.dept ? { dept: coverOpts.dept } : {}), ...(coverOpts.label ? { label: coverOpts.label } : {}) } : null,
     bodyPtExplicit: opts.bodyPt !== undefined,
     lineSpacingExplicit: opts.lineSpacing !== undefined,
     bodyFontExplicit: opts.bodyFont !== undefined,
     summary: opts.summary?.trim() || null,
-    docInfo: opts.docInfo ?? null,
+    summaryFill: opts.summaryFill === undefined ? null : opts.summaryFill.trim().toLowerCase() === "none" ? "none" : hexColorOption("summaryFill", opts.summaryFill)!,
+    docInfo: opts.docInfo ? { ...opts.docInfo, ...(opts.docInfo.date ? { date: normalizeDateText(opts.docInfo.date) } : {}) } : null,
     checklist: resolveChecklist(opts.checklist, preset),
     // 개조식 목차는 표지와 함께(표지 없는 개조식은 첫 쪽이 제목 상자 — 목차 쪽만 앞에 서지 않게)
     toc: preset !== "press" && (opts.toc ?? (gaejosik ? coverOn : ministry)),
@@ -515,11 +539,13 @@ export function resolveGongmun(input: GongmunOptions): ResolvedGongmun {
     // 머리말·꼬리말 — 실측: 보고서 계열 15mm(GT3·t2·춘천·브라더), 공고·보도 10mm,
     // 기안문 0(실결재 41/60건 h0/f0)
     headerFooter: ministry ? MINISTRY_HEADER_FOOTER
+      : preset === "gwangjin" ? GWANGJIN_HEADER_FOOTER
       : preset === "report" || preset === "plan" || preset === "bangchim" ? SEOUL_REPORT_HEADER_FOOTER
       : usesReportFonts(preset) ? GAEJOSIK_HEADER_FOOTER
       : preset === "notice" || preset === "press" ? 2835 : 0,
-    // "끝." — 기안문 규정(본문 끝 2타+"끝."). 그 외는 opt-in
-    endMark: opts.endMark ?? preset === "official",
+    // "끝.": 기안문 규정(본문 끝 2타+"끝."). 통지(시행문)도 기본: 알림·안내·통지 실결재 21건 중 20건이 끝 표시(19건 2타).
+    // 공고 두문(noticeHead)이 있는 공고문 꼴은 날짜·발신명의로 끝나 쓰지 않는다(코퍼스 공고·공모안내 2건). 그 외는 opt-in
+    endMark: opts.endMark ?? (preset === "official" || (preset === "notice" && !opts.noticeHead)),
     approval: opts.approval && opts.approval.length > 0 ? opts.approval : null,
     // 본문 제목박스 — 실측(GT3·GT12): 목차 뒤 본문 시작에 제목 반복. 표지 켜진 개조식 기본
     // 표지 없는 개조식은 맨 앞 h1 하나를 이 상자로 그린다(실측: 표지 없는 □ 문서 139건 중 73건이 제목을 상자 표에)
@@ -527,21 +553,27 @@ export function resolveGongmun(input: GongmunOptions): ResolvedGongmun {
     chapterFit: opts.chapterFit ?? false,
     // h2 말머리 — 실측: 보고서 양식 □ 대항목(QA-2), 공고문 아라비아("1. 사업개요", 바이오헬스 실측)
     // v5 라운드 3: 보고서·계획서 기본 band(띠 표) — 서울 plan 7/19·교육청 7/18 실측, 실무자 요청
-    h2Marker: opts.h2Marker ?? (preset === "report" || preset === "plan" ? "band" : preset === "bangchim" ? "square" : preset === "notice" ? "number" : "none"),
+    h2Marker: opts.h2Marker ?? (preset === "report" || preset === "plan" ? "band" : preset === "bangchim" || preset === "gwangjin" ? "square" : preset === "notice" ? "number" : "none"),
     // 띠 제목 색 — 실측 최다 #003366/흰 글자(계획서 띠 표 14개). 교육청형 밝은 띠는 옵션으로
     bandColor: hexColorOption("bandColor", opts.bandColor) ?? "#003366",
     bandTextColor: hexColorOption("bandTextColor", opts.bandTextColor) ?? "#FFFFFF",
     // 2단계 부호 — 실결재 기안문·공고문 ㅇ 지배(60건 중 ㅇ134:○5), 보고서 양식 계열 ○
     // v5: 서울 실결재 ㅇ(이응) 지배 — 보고서·계획서·통지·보도자료 ㅇ, 중앙부처 개조식 양식만 ○
-    bullet2: opts.bullet2 ?? (preset === "gaejosik" ? "○" : "ㅇ"),
+    // 광진구 보고서는 ○ 가 대부분(ㅇ·❍ 는 일부 부서)
+    bullet2: opts.bullet2 ?? (preset === "gaejosik" || preset === "gwangjin" ? "○" : "ㅇ"),
     // 단일 형제 부호 생략 — 규정이지만 부호 없는 계단이 실무 눈에 어색 (실무자 QA)
     suppressSingle: opts.suppressSingle ?? false,
     // 합계 행 — 공문 표는 머리행 바로 아래가 실무 관행(구청 실무자 확인 2026-10-21, gongmunseo-reference §7.4)
     totalRow: opts.totalRow ?? null,
     docHead: preset === "official" && opts.docHead ? opts.docHead : null,
-    docFoot: preset === "official" && opts.docFoot ? opts.docFoot : null,
+    // 결문 시행·접수란과 공고 날짜는 날짜 표기를 맞춘다(스펙 (d) 구조 자리)
+    docFoot: preset === "official" && opts.docFoot ? {
+      ...opts.docFoot,
+      ...(opts.docFoot.docNum ? { docNum: normalizeDateText(opts.docFoot.docNum) } : {}),
+      ...(opts.docFoot.receive ? { receive: normalizeDateText(opts.docFoot.receive) } : {}),
+    } : null,
     reportInfo: opts.reportInfo?.trim() || null,
-    noticeHead: preset === "notice" && opts.noticeHead ? opts.noticeHead : null,
+    noticeHead: preset === "notice" && opts.noticeHead ? { ...opts.noticeHead, ...(opts.noticeHead.date ? { date: normalizeDateText(opts.noticeHead.date) } : {}) } : null,
     // 보도자료 머리박스는 프리셋 자체가 요구 — 옵션 미지정이어도 빈 객체
     press: preset === "press" ? (opts.press ?? {}) : null,
     agency,
@@ -667,17 +699,31 @@ export function computeSuppression(depths: number[]): boolean[] {
  */
 export class GongmunNumberer {
   private counts: number[] = []
+  /** 단계별 직전 항목의 원고 번호 부호 */
+  private written: Array<string | undefined> = []
   constructor(
     private numbering: GongmunNumbering,
     private bullet2: Bullet2 = "○",
     private asteriskThird = false,
   ) {}
 
-  /** depth 항목 하나에 대한 마커. suppress=true면 빈 문자열(부호 없음) */
-  next(depth: number, suppress: boolean): string {
+  /**
+   * depth 항목 하나에 대한 마커. suppress=true면 빈 문자열(부호 없음).
+   * written = 원고에 적힌 번호 부호. 원고 번호대로 낸다: 설명 문단 뒤 "2."·"3." 부터 시작한 목록·건너뛴 번호·다시 "1." 로 시작한 목록.
+   * 같은 번호를 되풀이한 목록(모두 "1.")과, 한 단계에 다른 꼴 부호("1."·"가.")나 부호 없는 항목이 섞인 자리는 차례대로 센다.
+   * 가나다 단계는 84자까지만 나타낼 수 있다
+   */
+  next(depth: number, suppress: boolean, written?: string): string {
     // 하위 depth 카운터 리셋
     this.counts.length = depth + 1
-    const n = (this.counts[depth] ?? 0)
+    this.written.length = depth + 1
+    const seq = this.counts[depth] ?? 0
+    const last = this.written[depth]
+    const no = markerOrdinal(written) ?? 0, lastNo = markerOrdinal(last)
+    const own = no > 0 && (no <= 84 || depth === 0 || depth === 2 || depth === 4)
+      && (seq === 0 || (!!last && numberClass(last) === numberClass(written!) && (no > seq || (lastNo === seq && no !== lastNo))))
+    const n = own ? no - 1 : seq
+    this.written[depth] = written
     this.counts[depth] = n + 1
     if (suppress) return ""
     if (this.numbering === "gaejosik") return gaejosikMarker(depth, this.bullet2)
@@ -686,8 +732,9 @@ export class GongmunNumberer {
       : standardMarker(depth, n)
   }
 
-  reset(): void {
-    this.counts = []
+  /** 번호 재시작: keep 단계 위(0..keep-1, 헤딩이 차지한 장·절 번호)의 카운터는 둔다 */
+  reset(keep = 0): void {
+    this.counts.length = Math.min(this.counts.length, keep)
   }
 }
 

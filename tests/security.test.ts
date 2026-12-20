@@ -15,15 +15,17 @@ import type { CellContext } from "../src/types.js"
 // ─── readRecords: MAX_RECORDS 제한 ─────────────────────
 
 describe("readRecords — MAX_RECORDS 제한", () => {
-  it("500,000개 초과 레코드는 잘림 + 잘림 전 데이터 정합성", () => {
+  it("상한(maxRecords) 초과 레코드는 잘림 + truncated 표시 + 잘림 전 데이터 정합성", () => {
     const recordCount = 500_001
     const buf = Buffer.alloc(recordCount * 4)
     for (let i = 0; i < recordCount; i++) {
       // tagId = i의 하위 10비트, level=0, size=0
       buf.writeUInt32LE((i & 0x3ff) | (0 << 10) | (0 << 20), i * 4)
     }
-    const records = readRecords(buf)
+    const info: { truncated?: boolean } = {}
+    const records = readRecords(buf, info, 500_000)
     assert.equal(records.length, 500_000)
+    assert.equal(info.truncated, true)
     // 잘림 전 데이터 정합성 — 첫 번째와 마지막 레코드의 tagId 검증
     assert.equal(records[0].tagId, 0)
     assert.equal(records[499_999].tagId, 499_999 & 0x3ff)
@@ -43,9 +45,10 @@ describe("buildTable — 악성 span 값 방어", () => {
     assert.ok(table.cols >= 1)
   })
 
-  it("MAX_ROWS 초과 행은 잘림", () => {
+  it("칸 예산(MAX_ROWS × MAX_COLS)을 넘는 행은 잘림", () => {
+    // 줄 수 상한은 칸 예산으로 잰다(열이 적은 긴 명부는 1만 줄을 넘어도 지킨다): 열 200개 너비 표는 MAX_ROWS 에서 자른다
     const rows: CellContext[][] = Array.from({ length: MAX_ROWS + 1 }, () => [
-      { text: "x", colSpan: 1, rowSpan: 1 },
+      { text: "x", colSpan: 200, rowSpan: 1 },
     ])
     const table = buildTable(rows)
     assert.equal(table.rows, MAX_ROWS)

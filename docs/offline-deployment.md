@@ -95,19 +95,21 @@ MCP 서버는 기동 시 적용된 제한을 stderr 에 한 줄 남긴다:
 
 ## 5. 아웃바운드 통신 전량 목록
 
-소스 전체에서 `fetch` 를 호출하는 지점은 세 곳뿐이고, 바깥으로 나가는 것은 앞의 두 곳이다.
+소스 전체에서 요청을 보내는 지점은 세 곳뿐이고(`fetch` 두 곳, `node:http`·`node:https` 의 `request` 한 곳), 바깥으로 나가는 것은 앞의 두 곳이다.
 
-| # | 위치 | 목적지 | 발생 조건 | 차단 |
-|---|------|--------|-----------|------|
-| 1 | `src/pdf/formula/models.ts` | `huggingface.co` | OCR/수식 기능, `redact --model` 사용 + 모델 미캐시 (최초 1회) | `KORDOC_OFFLINE=1` |
-| 2 | `src/watch.ts` | 운영자가 지정한 URL | `kordoc watch --webhook <url>` 명시 시에만 | `KORDOC_OFFLINE=1` |
-| 3 | `src/pdf/hayro.ts` | 패키지 안 자기 파일(`hayro-pdf.wasm`, 번들과 같은 출처) | 브라우저에서 PDF 를 읽을 때. Node 는 파일로 읽어 `fetch` 를 부르지 않는다 | 바깥 통신 아님 |
+| # | 위치 | 호출 | 목적지 | 발생 조건 | 차단 |
+|---|------|------|--------|-----------|------|
+| 1 | `src/pdf/formula/models.ts` | `fetch` | `huggingface.co` | OCR/수식 기능, `redact --model` 사용 + 모델 미캐시 (최초 1회) | `KORDOC_OFFLINE=1` |
+| 2 | `src/watch.ts` | `node:http`·`node:https` 의 `request` (검증한 DNS 주소로 바로 연결) | 운영자가 지정한 URL | `kordoc watch --webhook <url>` 명시 시에만 | `KORDOC_OFFLINE=1` |
+| 3 | `src/pdf/hayro.ts` | `fetch` | 패키지 안 자기 파일(`hayro-pdf.wasm`, 번들과 같은 출처) | 브라우저에서 PDF 를 읽을 때. Node 는 파일로 읽어 `fetch` 를 부르지 않는다 | 바깥 통신 아님 |
 
 검증(재현 가능):
 
 ```bash
-grep -rnE '\bfetch\(' src --include='*.ts'          # 소스 기준 3건
-grep -rn 'await fetch(' dist/*.js dist/*.cjs        # 빌드 산출물 기준(ESM/CJS 중복 포함)
+grep -rnE '\bfetch\(' src --include='*.ts'                                        # fetch 2건 (models.ts·hayro.ts)
+grep -rnE 'from "(node:)?(http|https|http2|net|tls|dgram)"' src --include='*.ts'   # watch.ts(웹훅 request)·serve/server.ts(받는 쪽 createServer·주소 판정 isIP)
+grep -rn 'await fetch(' dist/*.js dist/*.cjs                                      # 빌드 산출물 기준(ESM/CJS 중복 포함)
+grep -lE '"(node:)?(http|https|http2|net|tls|dgram)"' dist/*.js dist/*.cjs        # 빌드 산출물에서 네트워크 모듈을 쓰는 파일(watch·serve 조각)
 ```
 
 인쇄·렌더 PDF의 Chromium 페이지는 `launchLockedPage`에서 JavaScript를 끄고
@@ -160,7 +162,7 @@ SDK 에서 엔진을 쓸 때는 번들 안의 `node_modules/kordoc/dist/cli.js` 
 
 ## 7. 의존성
 
-런타임 필수 의존성은 4개(`@modelcontextprotocol/sdk`, `jszip`, `markdown-it`, `zod`)이다.
+런타임 필수 의존성은 5개(`@modelcontextprotocol/sdk`, `commander`, `jszip`, `markdown-it`, `zod`)이다. `commander` 는 CLI(`dist/cli.js`)가 불러온다.
 `cfb` 도 `dependencies` 에 선언되어 있으나 빌드 시 번들에 인라인되어 배포본에는 모듈 참조가
 남지 않는다. XML 파서(quick-xml)는 wasm 으로 빌드해 배포본에 실려 있어 따로 설치하지 않는다. OCR·PDF·인쇄 기능은
 optional dependency 로 분리되어, 쓰지 않으면 설치할 필요가 없다

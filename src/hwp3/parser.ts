@@ -23,18 +23,23 @@
 import { inflateRawSync } from "zlib"
 import type { DocumentMetadata, IRBlock, InternalParseResult, ParseOptions, ParseWarning } from "../types.js"
 import { KordocError } from "../utils.js"
-import { blocksToMarkdown, escapeLiteralDollar, flattenLayoutTables } from "../table/builder.js"
+import {
+  blocksToMarkdown, claimTableCells, escapeLiteralDollar, flattenLayoutTables, MAX_COLS, MAX_TABLE_CELLS, newTableCellBudget,
+  tableBudgetWarning, type TableCellBudget,
+} from "../table/builder.js"
 import { escapeLiteralTags } from "../script-tags.js"
 import { hwpEquationToLatex } from "../hwp5/equation.js"
+import { mathSpan } from "../math-span.js"
 import { formatNumber, type NumFmt } from "../hwp5/numbering.js"
 import {
-  INLINE_TABLE_MARK, blocksPlainText, buildAddressedTable, cellTextFromBlocks, emitParagraphBlocks,
+  INLINE_TABLE_MARK, addressedGridSize, blocksPlainText, buildAddressedTable, cellTextFromBlocks, emitParagraphBlocks,
   type AddressedCell, type ParaObject,
 } from "../hwp5/ir-assemble.js"
 import { collectDrawingTextBoxLists } from "./drawing.js"
 import { decodeHwp3String, decodeJohabText } from "./johab.js"
 import { resolveImageBlocks } from "../hwp5/images.js"
-import { inlineImagesIntoMarkdown } from "../image/transcode.js"
+import { pushCapped } from "../shared/warning-cap.js"
+import { inlineImagesIntoMarkdown, type PixelBudget } from "../image/transcode.js"
 import { Reader } from "./reader.js"
 import { readHeader } from "./records.js"
 import { decryptHwp3Document, isEncryptedHwp3 } from "./crypto.js"
@@ -130,6 +135,10 @@ interface ParaContext {
   picIds: Map<string, number>
   /** 지금까지 만난 그림 개체(ch=11, 그리기 개체 제외) 수 — 그림 캡션 자동 번호는 이 순번이다 */
   pictures: number
+  /** 문서 표 격자 칸 예산 (HWP5·HWPX 와 같은 규칙, table/builder claimTableCells) */
+  tableBudget: TableCellBudget
+  /** 읽은 문단 수(깊이 무관). 본문이 있는데 0 이면 깨진 파일 */
+  paragraphs: number
 }
 
 /** 문단 1개의 파싱 누적 — 파싱이 중간에 깨져도 모은 만큼 방출한다 */
@@ -149,10 +158,12 @@ export interface Hwp3ParseOptions extends ParseOptions {
 /**
  * HWP3 buffer → InternalParseResult.
  * 암호 문서는 options.password 로 복호한다 — 없으면 ENCRYPTED 코드로 throw.
+ * budget 은 그림 인라인(inlineImages)이 쓰는 문서 그림 화소 예산(parse 가 문서마다 하나).
  */
 export function parseHwp3Document(
   buffer: ArrayBuffer,
   options?: Hwp3ParseOptions,
+  budget?: PixelBudget,
 ): InternalParseResult {
   let source = Buffer.from(buffer)
 
@@ -193,7 +204,8 @@ export function parseHwp3Document(
   }
 
   const bodyReader = new Reader(body)
-  const ctx: ParaContext = { warnings, headerBlocks: [], footerBlocks: [], headerTexts: new Set(), pageNumbers: 0, noteSeq: [0, 0], depth: 0, picIds: new Map(), pictures: 0 }
+  const ctx: ParaContext = { warnings, headerBlocks: [], footerBlocks: [], headerTexts: new Set(), pageNumbers: 0, noteSeq: [0, 0], depth: 0, picIds: new Map(), pictures: 0,
+    tableBudget: newTableCellBudget(), paragraphs: 0 }
   const bodyBlocks: IRBlock[] = []
   let binData = new Map<number, { data: Buffer; name: string }>()
   try {
@@ -206,6 +218,12 @@ export function parseHwp3Document(
       code: "PARTIAL_PARSE",
       message: `HWP3 paragraph stream 도중 파싱 중단: ${err instanceof Error ? err.message : String(err)}`,
     })
+  }
+  const budgetWarning = tableBudgetWarning(ctx.tableBudget)
+  if (budgetWarning) warnings.push(budgetWarning)
+  // 본문 바이트가 있는데 읽은 문단이 0 이면 서명 뒤가 깨진 파일로 본다(경고 없는 빈 성공이었다. 코퍼스 HWP3 101건은 이 경고 0)
+  if (!ctx.paragraphs && body.length && !warnings.some(w => w.code === "PARTIAL_PARSE")) {
+    warnings.push({ code: "PARTIAL_PARSE", message: `HWP3 본문 ${body.length}바이트에서 문단을 하나도 읽지 못했습니다. 손상된 파일이거나 HWP3 문서가 아닐 수 있습니다` })
   }
 
   // 그림 — 이름으로 짝지은 포함 그림 바이트를 HWP5 BinData 와 같은 경로로(image_NNN.ext). 바이트가 없는 그림은 경고만
@@ -230,7 +248,7 @@ export function parseHwp3Document(
   // 이미지 인라인 옵션 — HWP5 와 같다 (BMP→PNG 압축 후 base64 data URI)
   if (options?.inlineImages && options.images !== false && images.length > 0) {
     try {
-      markdown = inlineImagesIntoMarkdown(markdown, images, { compress: true })
+      markdown = inlineImagesIntoMarkdown(markdown, images, { compress: true, budget })
     } catch (inlineErr) {
       warnings.push({ message: `이미지 인라인 실패 — 원본 파일 참조로 폴백: ${inlineErr instanceof Error ? inlineErr.message : "알 수 없는 오류"}`, code: "SKIPPED_IMAGE" })
     }
@@ -273,7 +291,7 @@ function dropMissingPictures(blocks: IRBlock[], binData: Map<number, unknown>, n
     const b = blocks[k]
     if (b.type === "image" && b.text && !binData.has(Number(b.text))) {
       const name = names.get(Number(b.text)) ?? ""
-      warnings.push({ page: b.pageNumber, message: `HWP3 그림 데이터 없음(외부 연결 그림·OLE 개체)${name ? `: ${name}` : ""}`, code: "SKIPPED_IMAGE" })
+      pushCapped(warnings, "HWP3 그림", "그림 데이터 없음(외부 연결 그림·OLE 개체)", { page: b.pageNumber, message: `HWP3 그림 데이터 없음(외부 연결 그림·OLE 개체)${name ? `: ${name}` : ""}`, code: "SKIPPED_IMAGE" })
       blocks.splice(k, 1)
       continue
     }
@@ -327,6 +345,7 @@ function parseParagraphs(reader: Reader, ctx: ParaContext, sink: IRBlock[]): voi
       reader.skip(40)
       return
     }
+    ctx.paragraphs++
     const lineCount = reader.readU16()
     // 방어: 한 paragraph 의 line 수가 4096 을 넘는 건 stream 어긋남으로 간주.
     if (charCount > 60000 || lineCount > 4096) {
@@ -634,7 +653,7 @@ function parseTableLike(reader: Reader, ctx: ParaContext, para: Hwp3Para): void 
   if (info.readUInt16LE(78) === OBJ_EQUATION) {
     const script = (cellBlocks[0] ?? []).map(b => b.text ?? "").join("\n").trim()
     const latex = script ? hwpEquationToLatex(script) : ""
-    if (latex) para.text += `$${latex.replace(/\$/g, "\\$")}$`
+    if (latex) para.text += mathSpan(latex)
     if (caption) para.objects.push({ blocks: [{ type: "paragraph", text: caption }], table: false, inline: false })
     return
   }
@@ -646,7 +665,17 @@ function parseTableLike(reader: Reader, ctx: ParaContext, para: Hwp3Para): void 
     return
   }
 
+  /** 표를 세우지 않을 때: 셀 글·캡션을 문단으로 낸다(글 손실 금지) */
+  const asParagraphs = (): void => { para.objects.push({ blocks: [...cellBlocks.flat(), ...captionBlocks], table: false, inline: false }) }
+  // 칸 예산: 격자(행 × 열)가 셀 수의 SPARSE_GRID_RATIO 배를 넘거나(grid null, 이웃 탐색 전에 그만둔다) 문서 누계가 MAX_TABLE_CELLS 를
+  // 넘으면 표를 세우지 않고 칸 글을 문단으로 낸다. 종전엔 계단꼴 셀 1만 개 표 하나가 1만×200 격자(칸 200만)였고 문서 단위 예산이 없어
+  // 표 수만큼 곱해졌다(표 8개 351KB 가 최대 RSS 2.5GB·13.9초)
   const grid = hwp3CellGrid(cellInfo, cellCount)
+  if (!grid) {
+    ctx.tableBudget.refused++
+    asParagraphs()
+    return
+  }
   const cells: AddressedCell[] = cellBlocks.map((blocks, k) => {
     const pos = grid.cells[k]
     const { text, hasStructure } = cellTextFromBlocks(blocks)
@@ -656,10 +685,19 @@ function parseTableLike(reader: Reader, ctx: ParaContext, para: Hwp3Para): void 
   })
   // 셀 스트림은 시각 배치 순서라 병합 행에서 행 우선이 깨질 수 있다 — 행 우선으로 (겹침 정리의 "먼저 나온 셀")
   cells.sort((a, b) => a.rowAddr! - b.rowAddr! || a.colAddr! - b.colAddr!)
-  const table = buildAddressedTable(cells, grid.rows, grid.cols)
+  const size = addressedGridSize(cells, grid.rows, grid.cols)
+  if (!claimTableCells(ctx.tableBudget, size.rows * size.cols, cellCount)) {
+    asParagraphs()
+    return
+  }
+  // 격자 상한(열 MAX_COLS·칸 예산) 밖 칸 글은 마지막 칸에 합쳐진다: 표 모양이 원본과 달라졌음을 알린다(HWP5 와 같은 경고)
+  const folded = (n: number): void => {
+    ctx.warnings.push({ message: `표 칸 ${n}개가 격자 상한(열 ${MAX_COLS}·칸 ${MAX_TABLE_CELLS}) 밖이라 마지막 칸에 글을 합쳤습니다`, code: "TRUNCATED_TABLE" })
+  }
+  const table = buildAddressedTable(cells, grid.rows, grid.cols, undefined, undefined, folded)
   if (!table) {
     // 표를 못 세우면 셀 글을 문단으로 — 글 손실 금지
-    para.objects.push({ blocks: [...cellBlocks.flat(), ...captionBlocks], table: false, inline: false })
+    asParagraphs()
     return
   }
   if (caption) table.caption = caption

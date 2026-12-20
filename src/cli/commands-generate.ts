@@ -1,20 +1,15 @@
 /** kordoc CLI 명령 — 생성·검수 — generate·profile·lint·redact */
 
-import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync } from "fs"
-import { basename, dirname, resolve } from "path"
+import { writeFileSync, mkdirSync, statSync, existsSync } from "fs"
+import { basename, dirname, extname, resolve } from "path"
 import type { numberBlocksFromIR } from "../hwpx/number-lint.js"
-import { runLintSuite } from "../hwpx/lint-suite.js"
-import { lintBlocks } from "../hwpx/lint-blocks.js"
-import { extractLevelStyles } from "../hwpx/level-styles.js"
-import { detectFormat, markdownToHwpx, hwpxToHwp, loadAgencyPack, packTemplate, resolvePackKind, packRoleWarnings, hwpxToProfile, PRESET_ALIAS, unknownFontWarnings, incompatibleGongmunWarnings, gongmunLintWarnings, muncheLintWarnings, usesGaejosikMunche, slopLintWarnings, logicLintWarnings, usesLogicStructure, gongmunGate, formatGateFinding } from "../index.js"
-import { parseFormatProfileJson } from "../hwpx/profile-io.js"
-import { loadGenerationImages } from "../shared/generate-images.js"
-import { measurePdfLayout } from "../pdf/layout-measure.js"
-import { applyMeasuredLayout } from "../hwpx/layout-options.js"
-import { buildGongmunOptions, BODY_FONTS, H2_MARKERS, BULLET2_CHARS, TOTAL_ROWS, parseLevelsSpec, levelFontRecord, templateConflictMessage } from "../hwpx/gongmun-surface.js"
+import type { DocType, WritingProfile } from "../hwpx/writing-profile.js"
+import { buildGongmunOptions, BODY_FONTS, H2_MARKERS, BULLET2_CHARS, TOTAL_ROWS, parseLevelsSpec, levelFontRecord, templateConflictMessage, GONGMUN_ONLY_KEYS, gongmunOnlyMessage } from "../hwpx/gongmun-surface.js"
 import type { FormatProfile } from "../hwpx/gen-profile.js"
-import { toArrayBuffer, sanitizeError } from "../utils.js"
+import { toArrayBuffer, sanitizeError, KordocError } from "../utils.js"
+import { readInputFile, readInputStdin } from "../shared/input-file.js"
 import type { Command } from "commander"
+import { createOutputGuard } from "./output-path.js"
 
 /** --template 과 함께 못 쓰는 옵션 (commander 키) — 서식·쪽·이미지는 견본이 정한다 */
 const TEMPLATE_CLI_CONFLICTS = [
@@ -31,7 +26,7 @@ export function registerGenerateCommands(program: Command): void {
     .alias("gen")
     .description("마크다운 → 공문서 HWPX 생성 — kordoc generate 보고서.md -o 보고서.hwpx --preset 보고서 (markdown에 '-' 지정 시 stdin)")
     .option("-o, --output <path>", "출력 HWPX 경로 (기본: <입력>.hwpx) — .hwp 로 끝나면 HWP 로 저장 (optional peer dep @rhwp/core 필요)")
-    .option("--preset <name>", "공문서 프리셋: 기안문(official)·보고서(report)·계획서(plan)·통지(notice)·회의록(minutes)·개조식(gaejosik — 표지·목차·장헤더 자동)·업무보고(ministry — 중앙부처 업무보고: 장 띠·절 숫자칸·소제목 박스·① 항목 띠·성과 요약박스·별첨 띠)·서울방침(bangchim — 서울시 방침서: 제목표·파랑 부제·요약박스·[Ⅰ] 장 상자·절 띠·❶ 과제)·보도자료(press)", "기안문")
+    .option("--preset <name>", "공문서 프리셋: 기안문(official)·보고서(report)·계획서(plan)·통지(notice)·회의록(minutes)·개조식(gaejosik: 표지·목차·장헤더 자동)·업무보고(ministry: 중앙부처 업무보고: 장 띠·절 숫자칸·소제목 박스·① 항목 띠·성과 요약박스·별첨 띠)·서울방침(bangchim: 서울시 방침서: 제목표·파랑 부제·요약박스·[Ⅰ] 장 상자·절 띠·❶ 과제)·광진구(gwangjin: 광진구 보고서: 머리 표(제목·날짜·담당)·바탕 없는 요지 상자·Ⅰ 장 제목 밑줄·⇒ 결론 상자·본문 > 인용은 ※ 참고 상자)·보도자료(press)", "기안문")
     .option("--font <type>", "본문 글꼴: myeongjo(함초롬바탕) 또는 gothic(맑은 고딕)")
     .option("--pt <size>", "본문 글자 크기(pt)")
     .option("--line-spacing <percent>", "본문 줄간격(%)")
@@ -55,6 +50,7 @@ export function registerGenerateCommands(program: Command): void {
     .option("--h2-marker <type>", "h2 장 제목 표기: band(로마자 채움 칸 + 제목 띠 표 — 보고서·계획서 기본)·roman(Ⅰ. 텍스트)·number(1. — 통지 기본)·box(장 없이 □ 대항목)·none")
     .option("--band-color <hex>", "띠 제목 번호칸 채움색 #RRGGBB (기본 #003366 — 실측 최다. 교육청형 밝은 띠: #DFE6F7)")
     .option("--band-text-color <hex>", "띠 제목 번호 글자색 #RRGGBB (기본 #FFFFFF — 밝은 띠면 #000000)")
+    .option("--summary-fill <color>", "요약 박스 바탕: #RRGGBB 또는 none(바탕 없음, 광진구 프리셋 기본)")
     .option("--summary <text>", "요약 박스 — 보고서·계획서·개조식·서울방침 (제목표·개조식 본문 첫 쪽 제목 상자 아래 음영 상자 — 마크다운 제목 직후 인용문(>)으로도 지정)")
     .option("--doc-info <spec>", "보고서 표지 문서정보표: docNum=스마트도시과-123,date=2026. 9. 6.,disclosure=공개,policyNo= (--cover와 함께)")
     .option("--dept <name>", "표지 부서명 (기관명 아래 괄호)")
@@ -91,6 +87,12 @@ export function registerGenerateCommands(program: Command): void {
     .option("--silent", "진행 메시지 숨기기")
     .action(async (markdown: string, opts, cmd: Command) => {
       try {
+        const {
+          markdownToHwpx, hwpxToHwp, loadAgencyPack, packTemplate, resolvePackKind, packRoleWarnings, PRESET_ALIAS,
+          unknownFontWarnings, incompatibleGongmunWarnings, gongmunLintWarnings, muncheLintWarnings, usesGaejosikMunche,
+          slopLintWarnings, logicLintWarnings, usesLogicStructure, gongmunGate, formatGateFinding, applyMeasuredLayout,
+          measurePdfLayout,
+        } = await import("../index.js")
         const rootOpts = program.opts()
         const output: string | undefined = opts.output ?? rootOpts.output
         const silent: boolean = opts.silent ?? rootOpts.silent
@@ -100,10 +102,10 @@ export function registerGenerateCommands(program: Command): void {
         let md: string
         let baseName = "document"
         if (markdown === "-") {
-          md = readFileSync(0, "utf-8")
+          md = (await readInputStdin()).toString("utf-8")
         } else {
           const inPath = resolve(markdown)
-          md = readFileSync(inPath, "utf-8")
+          md = (await readInputFile(inPath)).toString("utf-8")
           baseName = basename(inPath).replace(/\.(md|markdown|txt)$/i, "")
         }
 
@@ -137,11 +139,11 @@ export function registerGenerateCommands(program: Command): void {
           const warnings: string[] = []
           try {
             if (opts.pack) {
-              const p = await loadAgencyPack(readFileSync(tplPath))
+              const p = await loadAgencyPack(await readInputFile(tplPath))
               const kind = resolvePackKind(p, opts.packKind)
               tplBytes = packTemplate(p, kind)
               warnings.push(...packRoleWarnings(p.manifest.kinds[kind], md))
-            } else tplBytes = readFileSync(tplPath)
+            } else tplBytes = await readInputFile(tplPath)
           } catch (err) {
             process.stderr.write(`[kordoc] ${sanitizeError(err)}\n`)
             process.exit(1)
@@ -159,8 +161,10 @@ export function registerGenerateCommands(program: Command): void {
             process.stderr.write(`[kordoc] 출력 경로가 견본과 같습니다. 견본을 덮어쓰지 않습니다. -o 로 다른 경로를 지정하세요\n`)
             process.exit(1)
           }
+          // -o 가 원고 마크다운(또는 그 별칭)이면 원고를 HWPX 로 덮었다
+          createOutputGuard(markdown === "-" ? [] : [markdown])([outPath])
           const asHwp = /\.hwp$/i.test(outPath)
-          const bytes = asHwp ? await hwpxToHwp(buf, { warnings }) : new Uint8Array(buf)
+          const bytes = asHwp ? await hwpxToHwp(buf, { warnings, worker: true }) : new Uint8Array(buf)
           if (!silent) for (const w of warnings) process.stderr.write(`[kordoc] ⚠ ${w}\n`)
           mkdirSync(dirname(outPath), { recursive: true })
           writeFileSync(outPath, Buffer.from(bytes))
@@ -173,6 +177,15 @@ export function registerGenerateCommands(program: Command): void {
           process.stderr.write("[kordoc] --layout 은 --plain 과 함께 쓸 수 없습니다\n")
           process.exit(1)
         }
+        // 공문서 옵션은 프리셋이 있을 때만 쓰인다. 종전엔 --plain 이 말없이 버리고 범용으로 성공했다(MCP generate_document 와 같은 목록)
+        if (plain) {
+          const keys = ["preset", ...GONGMUN_ONLY_KEYS.flatMap((k) => k === "bodyPt" ? ["pt"] : k === "press" ? ["pressHead", "pressSub", "pressPeople"] : [k]), "levelsFrom"]
+          const clash = keys.filter((k) => cmd.getOptionValueSource(k) === "cli")
+          if (clash.length) {
+            process.stderr.write(`[kordoc] ${gongmunOnlyMessage(clash.map((k) => `--${opts[k] === false ? "no-" : ""}${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`), "cli")}\n`)
+            process.exit(1)
+          }
+        }
 
         // 공문서 옵션 구성 — 값 검증(열거)과 조립은 gongmun-surface SSOT, 여기는
         // commander 표면 사정(kv 파싱·--no-x 기본값)을 중립 입력으로 정돈하는 어댑터만
@@ -181,7 +194,7 @@ export function registerGenerateCommands(program: Command): void {
           const presetKey = String(opts.preset).trim()
           const preset = Object.hasOwn(PRESET_ALIAS, presetKey) ? PRESET_ALIAS[presetKey] : undefined
           if (!preset) {
-            process.stderr.write(`[kordoc] 알 수 없는 프리셋: ${opts.preset} (기안문/보고서/계획서/통지/회의록/개조식/업무보고/서울방침/보도자료)\n`)
+            process.stderr.write(`[kordoc] 알 수 없는 프리셋: ${opts.preset} (기안문/보고서/계획서/통지/회의록/개조식/업무보고/서울방침/광진구/보도자료)\n`)
             process.exit(1)
           }
           const enumCheck = <T extends readonly string[]>(flag: string, value: unknown, allowed: T): (typeof allowed)[number] | undefined => {
@@ -195,7 +208,8 @@ export function registerGenerateCommands(program: Command): void {
           // 견본 HWPX 단계별 서식 — 대표값이 정해진 단계·속성만 (--levels 가 우선)
           let learnedLevels: Record<string, { font?: string; pt?: number; bold?: boolean }> | undefined
           if (opts.levelsFrom) {
-            const learned = await extractLevelStyles(toArrayBuffer(readFileSync(resolve(String(opts.levelsFrom)))))
+            const { extractLevelStyles } = await import("../hwpx/level-styles.js")
+            const learned = await extractLevelStyles(toArrayBuffer(await readInputFile(resolve(String(opts.levelsFrom)))))
             learnedLevels = learned.levels
             if (!silent) process.stderr.write(learned.spec
               ? `[kordoc] 견본 단계별 서식: ${learned.spec}\n`
@@ -251,6 +265,7 @@ export function registerGenerateCommands(program: Command): void {
             docFoot: opts.docFoot ? parseKv(String(opts.docFoot), "--doc-foot") : undefined,
             reportInfo: opts.reportInfo ? String(opts.reportInfo) : undefined,
             summary: opts.summary ? String(opts.summary) : undefined,
+            summaryFill: opts.summaryFill ? String(opts.summaryFill) : undefined,
             docInfo: opts.docInfo ? parseKv(String(opts.docInfo), "--doc-info") : undefined,
             checklist: opts.checklist === undefined ? undefined : opts.checklist === true ? true : { na: String(opts.checklist).split(",").map((x) => Number(x.trim())).filter((x) => x !== 0) },
             dept: opts.dept ? String(opts.dept) : undefined,
@@ -277,7 +292,7 @@ export function registerGenerateCommands(program: Command): void {
 
         // 보고서 PDF 에서 잰 모양 — 직접 준 옵션이 비운 자리만 채운다
         if (gongmun && opts.layout) {
-          const measured = applyMeasuredLayout(gongmun, await measurePdfLayout(readFileSync(resolve(String(opts.layout)))))
+          const measured = applyMeasuredLayout(gongmun, await measurePdfLayout(await readInputFile(resolve(String(opts.layout)))))
           gongmun = measured.gongmun
           if (!silent) {
             process.stderr.write(`[kordoc] PDF 모양 적용: ${measured.applied.join(" · ") || "없음"}\n`)
@@ -297,9 +312,9 @@ export function registerGenerateCommands(program: Command): void {
         }
         // 공문서 표기법 검수 (편람 기준, 조언용) — 생성은 진행, stderr 경고만
         if (gongmun && !silent) {
-          for (const w of gongmunLintWarnings(md, 5)) process.stderr.write(`[kordoc] ⚠ ${w}\n`)
+          for (const w of gongmunLintWarnings(md, 5, { refEnDash: gongmun.preset === "gwangjin" })) process.stderr.write(`[kordoc] ⚠ ${w}\n`)
         }
-        // 개조식 문체 검수 — 보고서·계획서·개조식 프리셋만. 기안문(경어)·통지·보도자료는
+        // 개조식 문체 검수: 보고서·계획서·개조식·업무보고·광진구 보고서 프리셋만. 기안문(경어)·통지·보도자료는
         // 문체 관행이 달라 적용하지 않는다 (범위를 좁히는 것이 오탐을 막는다)
         if (gongmun && !silent && usesGaejosikMunche(gongmun.preset)) {
           for (const w of muncheLintWarnings(md, 5)) process.stderr.write(`[kordoc] ⚠ ${w}\n`)
@@ -322,7 +337,8 @@ export function registerGenerateCommands(program: Command): void {
         // 서식 프로필 (이슈 #41) — 경계 zod 검증 후 라이브러리에 전달 (MCP와 공유 스키마)
         let profile: FormatProfile | undefined
         if (opts.profile) {
-          profile = parseFormatProfileJson(readFileSync(resolve(String(opts.profile)), "utf-8"))
+          const { parseFormatProfileJson } = await import("../hwpx/profile-io.js")
+          profile = parseFormatProfileJson((await readInputFile(resolve(String(opts.profile)))).toString("utf-8"))
           if (!silent) process.stderr.write(`[kordoc] 서식 프로필 적용: 표 ${profile.tables.length}개 (${opts.profile})\n`)
         }
 
@@ -347,6 +363,7 @@ export function registerGenerateCommands(program: Command): void {
         // MCP와 같은 Unicode·실경로 검증을 적용한다.
         let imageBytes: Record<string, Uint8Array> | undefined
         if (opts.imageDir) {
+          const { loadGenerationImages } = await import("../shared/generate-images.js")
           const dir = resolve(String(opts.imageDir))
           const loaded = await loadGenerationImages(md, dir)
           imageBytes = loaded.images
@@ -367,8 +384,10 @@ export function registerGenerateCommands(program: Command): void {
           }
           : undefined)
         const outPath = resolve(output ?? (markdown === "-" ? `${baseName}.hwpx` : markdown.replace(/\.(md|markdown|txt)$/i, "") + ".hwpx"))
+        // 출력이 원고·서식 프로필·견본(--levels-from)·모양 PDF(--layout) 가운데 하나(또는 그 별칭)면 쓰지 않는다: 종전엔 -o 원고.md 가 원고를 덮었다
+        createOutputGuard([...(markdown === "-" ? [] : [markdown]), ...[opts.profile, opts.levelsFrom, opts.layout].filter((p): p is string => typeof p === "string")])([outPath])
         const asHwp = /\.hwp$/i.test(outPath)
-        const bytes = asHwp ? await hwpxToHwp(buf, { warnings: genWarnings }) : new Uint8Array(buf)
+        const bytes = asHwp ? await hwpxToHwp(buf, { warnings: genWarnings, worker: true }) : new Uint8Array(buf)
         if (!silent) for (const w of genWarnings) process.stderr.write(`[kordoc] ⚠ ${w}\n`)
         mkdirSync(dirname(outPath), { recursive: true })
         writeFileSync(outPath, Buffer.from(bytes))
@@ -394,7 +413,8 @@ export function registerGenerateCommands(program: Command): void {
     .option("--preset <name>", "이 프리셋에 적용될 값도 보이기 (기본: 보고서)", "보고서")
     .action(async (file: string, opts) => {
       try {
-        const spec = await measurePdfLayout(readFileSync(resolve(file)))
+        const { applyMeasuredLayout, measurePdfLayout, PRESET_ALIAS } = await import("../index.js")
+        const spec = await measurePdfLayout(await readInputFile(resolve(file)))
         const presetKey = String(opts.preset).trim()
         const preset = Object.hasOwn(PRESET_ALIAS, presetKey) ? PRESET_ALIAS[presetKey] : "report"
         const result = applyMeasuredLayout({ preset }, spec)
@@ -402,7 +422,8 @@ export function registerGenerateCommands(program: Command): void {
           process.stdout.write(JSON.stringify({ spec, preset, gongmun: result.gongmun, applied: result.applied, warnings: result.warnings }, null, 2) + "\n")
           return
         }
-        process.stdout.write(`쪽 ${spec.pageCount}개 중 ${spec.measuredPages.length}개를 쟀습니다 (${spec.page.widthMm}×${spec.page.heightMm}mm)\n`)
+        const sampled = spec.sampledPages < spec.pageCount ? ` 앞 ${spec.sampledPages}쪽을 훑어` : ""
+        process.stdout.write(`쪽 ${spec.pageCount}개 중${sampled} ${spec.measuredPages.length}개를 쟀습니다 (${spec.page.widthMm}×${spec.page.heightMm}mm)\n`)
         if (spec.edges) process.stdout.write(`가장자리 위 ${spec.edges.top}·아래 ${spec.edges.bottom}·왼쪽 ${spec.edges.left}·오른쪽 ${spec.edges.right}mm\n`)
         for (const lv of spec.levels) process.stdout.write(`${lv.depth}단계 ${lv.marker} ${lv.font ?? `(알 수 없는 글꼴 ${lv.pdfFont})`} ${lv.pt}pt · 부호 ${lv.markerMm}mm·글 ${lv.textMm}mm · ${lv.lines}줄\n`)
         if (spec.ref) process.stdout.write(`※ ${spec.ref.font ?? `(알 수 없는 글꼴 ${spec.ref.pdfFont})`} ${spec.ref.pt}pt\n`)
@@ -422,7 +443,8 @@ export function registerGenerateCommands(program: Command): void {
     .option("--json", "추출 결과(levels·spec·stats·deviations)를 JSON 으로 stdout 출력")
     .action(async (file: string, opts) => {
       try {
-        const r = await extractLevelStyles(toArrayBuffer(readFileSync(resolve(file))))
+        const { extractLevelStyles } = await import("../hwpx/level-styles.js")
+        const r = await extractLevelStyles(toArrayBuffer(await readInputFile(resolve(file))))
         if (opts.json) {
           process.stdout.write(JSON.stringify(r, null, 2) + "\n")
           return
@@ -454,8 +476,11 @@ export function registerGenerateCommands(program: Command): void {
         const output: string | undefined = opts.output ?? rootOpts.output
         const silent: boolean = opts.silent ?? rootOpts.silent
         const absPath = resolve(file)
-        const profile = await hwpxToProfile(readFileSync(absPath))
+        const { hwpxToProfile } = await import("../hwpx/extract-profile.js")
+        const profile = await hwpxToProfile(await readInputFile(absPath))
         const outPath = resolve(output ?? absPath.replace(/\.hwpx$/i, "") + ".profile.json")
+        // -o 가 입력 HWPX(또는 그 별칭)이면 원본을 JSON 으로 덮었다
+        createOutputGuard([absPath])([outPath])
         mkdirSync(dirname(outPath), { recursive: true })
         writeFileSync(outPath, JSON.stringify(profile, null, 2))
         if (!silent) process.stderr.write(`[kordoc] 서식 프로필 추출: 표 ${profile.tables.length}개 → ${outPath}\n`)
@@ -477,15 +502,22 @@ export function registerGenerateCommands(program: Command): void {
     .option("--budget", "예산 문서 검수 병행 — 산출근거 곱셈 검산·표 합계 재계산(틀리면 error, exit 1)·합계 행 위치·외화 표기(원화 먼저·환율 기준)·증감 기준(본예산/최종예산)")
     .option("--gate", "공문서 게이트 — 표기법·문체 error 와 윤문·구성 지적(경고 포함)이 하나라도 있으면 exit 1 (결재 올리기 전 최종 점검)")
     .option("--preset <name>", "게이트 범위를 프리셋에 맞춤 — 개조식 계열이면 문체, 보고서·계획서 계열이면 구성 검수를 켬")
+    .option("--pack <kpack>", "기관팩 견본과 견주기: 구성 순서·빠진 절·□·ㅇ 개수·끝맺음·(소제목) 비율·표기 (exit 코드에는 영향 없음)")
+    .option("--pack-kind <kind>", "--pack 의 문서 종류 (기본: 종류가 하나면 그것)")
+    .option("--writing <name>", "내장 글쓰기 프로필과 견주기 (예: 광진구). --pack 과 같은 검수")
+    .option("--doc-type <type>", "--pack·--writing 견주기의 문서 종류: 원페이퍼·계획·검토·결과·착수·기본계획·사업별쪽 (없으면 제목·쪽수·□ 개수로 가름)")
     .action(async (file: string, opts) => {
       try {
-        const raw = file === "-" ? readFileSync(0) : readFileSync(resolve(file))
+        const { detectFormat, PRESET_ALIAS, runLintSuite, usesGaejosikMunche } = await import("../index.js")
+        const { DOC_TYPES } = await import("../hwpx/writing-profile.js")
+        const raw = file === "-" ? await readInputStdin() : await readInputFile(resolve(file))
         // 문서 파일은 파싱한 본문 마크다운을 검사한다 — UTF-8 텍스트로 읽으면 압축 바이트가 본문으로 둔갑해
         // 위반 수백~수천 건이 쏟아졌다("보고서.hwpx" 실측 1,193건)
         const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer
         const kind = detectFormat(ab)
         let text: string
         let irBlocks: Parameters<typeof numberBlocksFromIR>[0] | undefined
+        let pages: number | undefined
         if (kind === "unknown") text = raw.toString("utf-8")
         else {
           const { parse } = await import("../index.js")
@@ -496,6 +528,8 @@ export function registerGenerateCommands(program: Command): void {
           }
           text = parsed.markdown
           irBlocks = parsed.blocks
+          // 쪽 수는 실제 쪽일 때만(HWPX 줄 배치 정보·PDF). 원페이퍼 가르기
+          if (parsed.metadata?.pageMode !== "section") pages = parsed.metadata?.pageCount
         }
         // 문체 검수는 옵트인 — 축이 다르고(표기법 vs 종결·수사), 개조식이 아닌 원고에는
         // 적용하면 안 되기 때문에 기본 동작은 종전 그대로 둔다 (판정은 MCP lint_document 와 같은 runLintSuite)
@@ -505,12 +539,34 @@ export function registerGenerateCommands(program: Command): void {
           process.stderr.write(`[kordoc] 알 수 없는 프리셋: ${opts.preset}\n`)
           process.exit(1)
         }
+        if (opts.pack && opts.writing) {
+          process.stderr.write(`[kordoc] --pack 과 --writing 은 함께 쓸 수 없습니다\n`)
+          process.exit(1)
+        }
+        let writing: WritingProfile | undefined
+        if (opts.pack) {
+          const { loadAgencyPack, packWriting } = await import("../hwpx/agency-pack.js")
+          writing = packWriting(await loadAgencyPack(await readInputFile(resolve(String(opts.pack)))), opts.packKind)
+        } else if (opts.writing) {
+          const { builtinWriting, builtinWritingNames } = await import("../hwpx/writing-builtin.js")
+          const b = builtinWriting(String(opts.writing))
+          if (!b) {
+            process.stderr.write(`[kordoc] 내장 글쓰기 프로필이 없습니다: ${opts.writing} (있는 것: ${builtinWritingNames().join("·")})\n`)
+            process.exit(1)
+          }
+          writing = b.profile
+        }
+        if (opts.docType !== undefined && !(DOC_TYPES as readonly string[]).includes(String(opts.docType))) {
+          process.stderr.write(`[kordoc] 알 수 없는 문서 종류: ${opts.docType} (${DOC_TYPES.join("·")})\n`)
+          process.exit(1)
+        }
         const suite = runLintSuite(text, {
-          parsed: kind !== "unknown", irBlocks, preset,
+          parsed: kind !== "unknown", irBlocks, preset, writing, writingDocType: opts.docType as DocType | undefined, pages,
           munche: opts.munche, numbers: opts.numbers, budget: opts.budget, slop: opts.slop, logic: opts.logic, gate: opts.gate,
         })
         const { findings, numbers } = suite
         const munche = suite.munche ?? [], slop = suite.slop ?? [], logic = suite.logic ?? [], budget = suite.budget ?? []
+        const { extractLevelStyles } = await import("../hwpx/level-styles.js")
         const styles = opts.styles && kind === "hwpx" ? (await extractLevelStyles(ab)).deviations : undefined
         if (opts.styles && kind !== "hwpx") process.stderr.write(`[kordoc] --styles 는 HWPX 문서만 — 건너뜀\n`)
         const failed = !suite.summary.ok
@@ -540,6 +596,7 @@ export function registerGenerateCommands(program: Command): void {
           if (opts.slop || opts.gate) section("윤문 검수", slop)
           if (opts.logic || opts.gate) section("구성 검수", logic)
           if (opts.budget) section("예산 검수", budget)
+          if (writing) section("견본 대비 검수", suite.writing ?? [])
           if (munche.length || opts.munche || (opts.gate && preset && usesGaejosikMunche(preset))) {
             const me = munche.filter((f) => f.severity === "error").length
             process.stderr.write(`[kordoc] 문체 검수: 위반 ${munche.length}건 (error ${me}, warning ${munche.length - me})\n`)
@@ -561,20 +618,25 @@ export function registerGenerateCommands(program: Command): void {
     .description("블록 단위 검수 — JSON {blocks:[{id,text,table?:{id,row,col}}], options?:{munche,slop,logic,numbers,budget,gate,preset}} 를 받아 지적마다 block·offset·length 로 (열린 문서 편집 도구용, '-'=stdin). 결과 JSON 은 stdout, error 있으면 exit 1")
     .action(async (file: string) => {
       try {
-        const raw = (file === "-" ? readFileSync(0) : readFileSync(resolve(file))).toString("utf-8")
-        const input = JSON.parse(raw) as { blocks?: unknown; options?: Record<string, unknown> }
-        if (!Array.isArray(input.blocks)) throw new Error("blocks 배열이 없습니다")
-        const blocks = input.blocks.map((b, i) => {
-          const o = b as { id?: unknown; text?: unknown; table?: { id?: unknown; row?: unknown; col?: unknown } }
-          if (typeof o.id !== "string" || typeof o.text !== "string") throw new Error(`blocks[${i}] 에 문자열 id·text 가 필요합니다`)
-          const t = o.table
-          if (t !== undefined && (typeof t.id !== "string" || !Number.isInteger(t.row) || !Number.isInteger(t.col))) throw new Error(`blocks[${i}].table 은 {id, row, col}`)
-          return { id: o.id, text: o.text, ...(t ? { table: { id: t.id as string, row: t.row as number, col: t.col as number } } : {}) }
-        })
+        const { lintBlocks, PRESET_ALIAS } = await import("../index.js")
+        const raw = (file === "-" ? await readInputStdin() : await readInputFile(resolve(file))).toString("utf-8")
+        // 입력 잘못은 할 일이 보이는 문구로(KordocError). 일반 Error 는 sanitizeError 가 "문서 처리 중 오류" 로 가린다
+        let input: { blocks?: unknown; options?: Record<string, unknown> } | null
+        try {
+          input = JSON.parse(raw)
+        } catch {
+          throw new KordocError(`입력이 JSON 이 아닙니다. {"blocks":[{"id":"p1","text":"검수할 글"}]} 꼴로 주세요`)
+        }
+        if (!input || !Array.isArray(input.blocks)) throw new KordocError(`blocks 배열이 없습니다. {"blocks":[{"id":"p1","text":"검수할 글"}]} 꼴로 주세요`)
+        // 블록 범위는 MCP lint_document·워커 lint_blocks·라이브러리와 한 곳(lint-blocks-schema.ts). 음수 행 번호를 받아 그 칸 글을 검수하지 않은 채 exit 0 이었다
+        const { lintBlockListSchema, lintBlockIssues } = await import("../hwpx/lint-blocks-schema.js")
+        const checked = lintBlockListSchema.safeParse(input.blocks)
+        if (!checked.success) throw new KordocError(lintBlockIssues(checked.error, "blocks"))
+        const blocks = checked.data
         const opt = input.options ?? {}
         const presetKey = typeof opt.preset === "string" ? opt.preset.trim() : undefined
         const preset = presetKey !== undefined && Object.hasOwn(PRESET_ALIAS, presetKey) ? PRESET_ALIAS[presetKey] : undefined
-        if (presetKey !== undefined && !preset) throw new Error(`알 수 없는 프리셋: ${presetKey}`)
+        if (presetKey !== undefined && !preset) throw new KordocError(`알 수 없는 프리셋: ${presetKey}`)
         const flag = (k: string) => opt[k] === true
         const result = lintBlocks(blocks, { preset, munche: flag("munche"), slop: flag("slop"), logic: flag("logic"), numbers: flag("numbers"), budget: flag("budget"), gate: flag("gate") })
         process.stdout.write(JSON.stringify(result) + "\n")
@@ -591,6 +653,8 @@ export function registerGenerateCommands(program: Command): void {
     .option("--rules <csv>", "적용 룰 (기본: rrn,phone,email,card,account,brn,passport,driver — crn(법인등록번호),ip,name(인명),address(주소)는 opt-in)")
     .option("--model [variant]", "인명·주소를 학습 모델(schift-ko-pii-ax-v1)로도 탐지 — name·address 룰을 함께 켬. variant: int8(기본, 처음 151MB 받음)·q4(81MB). onnxruntime-node 필요, 모델은 Schift License v2.0")
     .option("--mask-char <ch>", "마스크 문자 1글자 (기본: ●)")
+    .option("--keep <text>", "가리지 않고 남길 글 (기관 대표번호·담당자 이름 등, 여러 번 줄 수 있음). 걸린 글이 이 글과 같거나(띄어쓰기·하이픈 무시) 이 글 안에 낱말째 들어 있으면 남긴다",
+      (v: string, prev: string[]) => [...prev, v], [] as string[])
     .option("-o, --output <path>", "출력 경로 (단일 파일 시)")
     .option("-d, --out-dir <dir>", "출력 디렉토리 (다중 파일 시)")
     .option("--dry-run", "탐지 리포트만 출력, 파일 미생성")
@@ -605,7 +669,7 @@ export function registerGenerateCommands(program: Command): void {
       const outDir: string | undefined = opts.outDir ?? rootOpts.outDir
       const silent: boolean = opts.silent ?? rootOpts.silent
       const KNOWN_RULES = new Set<string>(ALL_REDACT_RULES)
-      const rules = opts.rules
+      const rules = opts.rules !== undefined
         ? String(opts.rules).split(",").map((r: string) => r.trim()).filter(Boolean)
         : [...DEFAULT_REDACT_RULES]
       // --model 의 값은 생략할 수 있어 "redact --model a.hwpx b.hwpx" 면 첫 파일이 값으로 들어온다. 있는 파일이면 파일로 돌려놓는다
@@ -619,14 +683,21 @@ export function registerGenerateCommands(program: Command): void {
         process.exit(1)
       }
       if (modelVariant) for (const r of ["name", "address"]) if (!rules.includes(r)) rules.push(r)
+      // 빈 규칙("," 나 빈 변수)은 아무것도 찾지 않는데 "0건"·exit 0 으로 끝났다 (MCP rules: [] 와 같은 거절)
+      if (rules.length === 0) {
+        process.stderr.write(`[kordoc] --rules ${JSON.stringify(opts.rules)} 에 규칙이 없어 찾을 개인정보가 없습니다. 기본 규칙으로 찾으려면 --rules 를 빼고, 골라 쓰려면 하나 이상 주세요 (허용: ${[...KNOWN_RULES].join(", ")})\n`)
+        process.exit(1)
+      }
       const badRule = rules.find((r: string) => !KNOWN_RULES.has(r))
       if (badRule) {
         process.stderr.write(`[kordoc] 알 수 없는 룰: ${badRule} (허용: ${[...KNOWN_RULES].join(", ")})\n`)
         process.exit(1)
       }
       const maskChar: string = opts.maskChar ?? "●"
-      try { redactText("", { maskChar }) } catch (err) {
-        process.stderr.write(`[kordoc] ${sanitizeError(err)}\n`)
+      const keepList: string[] = opts.keep ?? []
+      // 라이브러리 규칙으로 보고 옵션 이름을 적어 거절한다(MCP mask_char 와 같은 안내). 종전엔 "문서 처리 중 오류가 발생했습니다" 로만 끝났다
+      try { redactText("", { maskChar }) } catch {
+        process.stderr.write(`[kordoc] --mask-char ${JSON.stringify(maskChar)} 는 쓸 수 없습니다. 가린 자리가 다시 번호·전자우편으로 읽히지 않게 영숫자·공백·구분 기호(| \\ < > & " ' . _ - @ + : / , ;)가 아닌 보이는 1글자를 주세요(기본 ●, 예: ■ ○ *)\n`)
         process.exit(1)
       }
       if (output && files.length > 1) {
@@ -639,7 +710,7 @@ export function registerGenerateCommands(program: Command): void {
         // 파일 이름은 _ 로 낱말을 잇는다("민원_010-2345-6789") — 탐지만 공백으로 보고 같은 자리를 가린다
         const probe = name.replace(/_/g, " ")
         const out = [...name]
-        for (const h of redactText(probe, { rules: rules as never, maskChar: nameMask }).hits) {
+        for (const h of redactText(probe, { rules: rules as never, maskChar: nameMask, ...(keepList.length ? { keep: keepList } : {}) }).hits) {
           for (let k = 0; k < h.length; k++) if (h.masked[k] !== probe[h.index + k]) out[h.index + k] = nameMask
         }
         return out.join("")
@@ -673,11 +744,22 @@ export function registerGenerateCommands(program: Command): void {
           continue
         }
         try {
-          const buffer = readFileSync(absPath)
+          const buffer = await readInputFile(absPath)
           const r = await redactDocument(toArrayBuffer(buffer), {
             rules: rules as never, maskChar, filePath: absPath, dryRun: opts.dryRun,
             model: modelVariant ? { variant: modelVariant as "int8" | "q4" } : undefined,
+            ...(keepList.length ? { keep: keepList } : {}),
           })
+          // 결과 형식은 정해져 있다: HWPX/HWP 는 원본 형식, 그 외는 마크다운 (MCP redact_document·patch -o 와 같은 검사). 종전엔 "-o 공문.pdf" 에
+          // 마크다운 글을, "-o 공문.hwp" 에 HWPX 를 써서 열리지 않는 파일을 만들고 exit 0 이었다
+          if (output && files.length === 1 && !opts.dryRun) {
+            const allowed = r.format === "hwp" ? [".hwp"] : r.format === "hwpx" ? [".hwpx"] : [".md", ".markdown", ".txt"]
+            if (!allowed.includes(extname(output).toLowerCase())) {
+              process.stderr.write(`[kordoc] ERROR: ${fileName}: -o 확장자(${extname(output) || "없음"})가 결과 형식과 다릅니다. ${r.data ? "결과는 원본 형식으로 나오니" : `${r.format} 는 가린 마크다운으로 나오니`} ${allowed.join("·")} 로 저장하세요\n`)
+              process.exitCode = 1
+              continue
+            }
+          }
           // 리포트 기준: HWPX/HWP 는 파일 안 위치(본문·머리말·미리보기 …), 그 외 포맷은 본문 마크다운
           const listed = r.fileHits.length > 0
             ? r.fileHits.map((h) => ({ rule: h.rule, masked: h.masked, at: `${h.where} @ ${h.part}` }))
@@ -710,10 +792,11 @@ export function registerGenerateCommands(program: Command): void {
             jsonReports.push({
               file: shown(absPath), format: r.format, rules, hits: r.markdownHits, fileHits: r.fileHits,
               residual: r.residual, unscanned: r.unscanned, warnings: r.warnings, output: outPath,
+              ...(r.kept !== undefined ? { kept: r.kept } : {}),
             })
           }
           if (!silent) {
-            process.stderr.write(`[kordoc] ${fileName}: ${ruleSummary}${outPath ? ` → ${outPath}` : opts.dryRun ? " (dry-run)" : ""}${note}\n`)
+            process.stderr.write(`[kordoc] ${fileName}: ${ruleSummary}${r.kept ? ` (남긴 곳 ${r.kept}건)` : ""}${outPath ? ` → ${outPath}` : opts.dryRun ? " (dry-run)" : ""}${note}\n`)
             // 같은 값·같은 위치는 한 줄로 (미리보기·메타데이터에 같은 번호가 반복되는 경우), 너무 길면 자른다
             const grouped = new Map<string, number>()
             for (const h of listed) {

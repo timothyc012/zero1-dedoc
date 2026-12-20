@@ -10,10 +10,10 @@
  *   - 셀의 오른쪽 끝 = 같은 행에 걸친 오른쪽 이웃 셀의 왼쪽 변(없으면 표 오른쪽 끝), 아래쪽 끝 = 아래 이웃의 위쪽 변
  *     (저장 좌표 1단위 어긋남으로 병합 폭이 한 칸 모자라지 않게 — sample16 인력 투입표)
  * 이 규칙은 rhwp(양쪽 변 + 허용치 40HU)와 다르다 — rhwp 규칙은 같은 120개 중 4개 표의 행·열이 어긋난다.
- * 겹침·빈 칸 처리는 호출측(ir-assemble.buildAddressedTable)이 맡는다.
+ * 겹침·빈 칸 처리는 호출측(ir-assemble.buildAddressedTable)이 맡는다. 격자가 셀 수에 비해 지나치게 크면 표로 세우지 않는다(null).
  */
 
-import { MAX_COLS, MAX_ROWS } from "../table/builder.js"
+import { MAX_COLS, MAX_ROWS, SPARSE_GRID_RATIO } from "../table/builder.js"
 
 /** 이웃 판정 허용치 — 이웃 셀 왼쪽 변이 이 셀 오른쪽 변보다 조금 안쪽에 있어도(저장 반올림) 이웃으로 본다 */
 const NEIGHBOR_SLACK = 10
@@ -96,8 +96,8 @@ function nextStarts(geo: Geo[], axis: "x" | "y"): Array<number | undefined> {
   })
 }
 
-/** 셀 정보 블록(27바이트 × count) → 행·열 수와 셀별 좌표·병합 (셀 스트림 순서 그대로) */
-export function hwp3CellGrid(info: Buffer, count: number): Hwp3Grid {
+/** 셀 정보 블록(27바이트 × count) → 행·열 수와 셀별 좌표·병합 (셀 스트림 순서 그대로). 격자가 셀 수의 SPARSE_GRID_RATIO 배를 넘으면 null */
+export function hwp3CellGrid(info: Buffer, count: number): Hwp3Grid | null {
   const geo: Geo[] = []
   let right = 0, bottom = 0 // 셀 수가 수만일 수 있어 Math.max(...spread) 대신 누적 (인자 수 한도)
   for (let k = 0; k < count; k++) {
@@ -110,14 +110,17 @@ export function hwp3CellGrid(info: Buffer, count: number): Hwp3Grid {
   }
   const xs = uniqSorted([...geo.map(g => g.x), right])
   const ys = uniqSorted([...geo.map(g => g.y), bottom])
+  // 행·열·병합 상한은 HWP5 표와 같은 값 (손상 파일의 쓰레기 기하가 격자를 폭주시키지 않게)
+  const rows = Math.min(Math.max(1, ys.length - 1), MAX_ROWS), cols = Math.min(Math.max(1, xs.length - 1), MAX_COLS)
+  // 성긴 격자는 이웃 탐색(셀마다 시작 좌표 묶음을 2,048개까지 훑는다) 전에 그만둔다
+  if (rows * cols > SPARSE_GRID_RATIO * count) return null
   const nextX = nextStarts(geo, "x")
   const nextY = nextStarts(geo, "y")
   const cells = geo.map((g, k) => {
     const col = edgeAt(xs, g.x), row = edgeAt(ys, g.y)
     const c2 = nextX[k] !== undefined ? edgeAt(xs, nextX[k]!) : xs.length - 1
     const r2 = nextY[k] !== undefined ? edgeAt(ys, nextY[k]!) : ys.length - 1
-    // 행·열·병합 상한은 HWP5 표와 같은 값 (손상 파일의 쓰레기 기하가 격자를 폭주시키지 않게)
     return { row, col, rowSpan: Math.min(Math.max(1, r2 - row), MAX_ROWS), colSpan: Math.min(Math.max(1, c2 - col), MAX_COLS) }
   })
-  return { rows: Math.min(Math.max(1, ys.length - 1), MAX_ROWS), cols: Math.min(Math.max(1, xs.length - 1), MAX_COLS), cells }
+  return { rows, cols, cells }
 }

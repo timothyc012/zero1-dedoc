@@ -6,10 +6,14 @@
  * SmartArt 는 데이터 파트의 노드 글(dgm:pt 의 dgm:t)을 연결(dgm:cxn parOf)대로 중첩 목록으로 옮긴다.
  */
 import { DOMParser } from "../xml/dom.js"
+import { chartChild, chartChildren, isChartText, MAX_CHART_POINTS, parseChartPart } from "./chart-render-xml.js"
 import { localName, elementChildren, findChildByLocalName, childrenByLocalName } from "./xml.js"
-import { buildTable } from "../table/builder.js"
+import { buildTable, escapeLiteralDollar } from "../table/builder.js"
+import { escapeLiteralTags } from "../script-tags.js"
 import { stripDtd } from "../utils.js"
 import type { IRBlock } from "../types.js"
+import { MAX_COLS } from "../table/builder.js"
+import type { ParseWarning } from "../types.js"
 
 export interface ChartData {
   title?: string
@@ -17,6 +21,12 @@ export interface ChartData {
   categories: string[]
   series: Array<{ name: string; values: string[] }>
 }
+
+interface CachedChartData extends ChartData {
+  series: Array<ChartData["series"][number] & { x?: string[] }>
+}
+
+type ChartPart = Pick<NonNullable<ReturnType<typeof parseChartPart>>, "chart" | "plot">
 
 const KIND_LABEL: Record<string, string> = {
   barChart: "막대형", bar3DChart: "3차원 막대형", lineChart: "꺾은선형", line3DChart: "3차원 꺾은선형",
@@ -33,6 +43,9 @@ const parse = (xml: string): Document | null => {
   }
 }
 
+/** 파트 글이 XML 로 읽히는가(루트 요소가 있는가). 차트·SmartArt 블록이 비었을 때 깨진 파트인지 가려 알리는 데 쓴다 */
+export const readsAsXml = (xml: string): boolean => parse(xml)?.documentElement != null
+
 /** 하위에서 이름이 name 인 첫 요소(깊이 우선) */
 function findDeep(el: Element, name: string): Element | null {
   for (const c of elementChildren(el)) {
@@ -44,77 +57,117 @@ function findDeep(el: Element, name: string): Element | null {
 }
 const textOf = (el: Element | null): string => (el?.textContent ?? "").replace(/\s+/g, " ").trim()
 
-/** 계열 하나에서 읽는 점 상한. ptCount·idx 는 파일이 정한 값이라 그대로 배열 길이로 쓰면
- *  400바이트 차트(ptCount 5천만, idx 42억)가 수 GB 를 잡거나 엔진을 죽인다 */
-const MAX_CHART_POINTS = 10_000
+/** 계열 하나에서 읽는 점 상한(chart-render-xml.ts 정본, ODT 차트도 쓴다) */
+export { MAX_CHART_POINTS }
+
+/** 차트 하나에서 읽는 계열 상한: 표 열 상한(MAX_COLS)에서 항목 열 하나를 뺀 수. 종전엔 상한이 없어 빈 계열 "<c:ser/>" 3천 개 +
+ *  항목 1만 개 차트(HWPX 53KB)가 항목 × 계열 칸을 다 만들어 RSS 2.5GB 를 넘었다(표 빌더는 그 뒤에야 200열로 자른다) */
+export const MAX_CHART_SERIES = MAX_COLS - 1
 
 /** 값 캐시(c:strCache·c:numCache·c:multiLvlStrCache) → idx 자리 값. 다단 항목은 단을 「 / 」로 잇는다 */
-function cacheValues(ref: Element | null): string[] {
+export function chartCacheValues(ref: Element | null, overflow: "truncate" | "reject"): string[] | null {
   if (!ref) return []
-  const direct = findChildByLocalName(ref, "v")
-  if (direct && !findDeep(ref, "pt")) return [textOf(direct)]
-  const levels = childrenByLocalName(findDeep(ref, "multiLvlStrCache") ?? ref, "lvl")
-  const groups = levels.length ? levels : [findDeep(ref, "strCache") ?? findDeep(ref, "numCache") ?? findDeep(ref, "strLit") ?? findDeep(ref, "numLit") ?? ref]
-  const count = Math.max(0, ...groups.map(g => Number(findChildByLocalName(g, "ptCount")?.getAttribute("val") ?? 0)))
-  const cols: string[][] = groups.map(g => {
+  const direct = chartChild(ref, "v")
+  if (direct) return [textOf(direct)]
+  const descendant = (name: string) => ref.getElementsByTagNameNS(ref.namespaceURI, name)[0]
+  const multi = descendant("multiLvlStrCache")
+  const levels = chartChildren(multi ?? ref, "lvl")
+  const groups = levels.length ? levels : [descendant("strCache") ?? descendant("numCache") ?? descendant("strLit") ?? descendant("numLit") ?? ref]
+  const pointCount = (el: Element) => Number(chartChild(el, "ptCount")?.getAttribute("val") ?? 0)
+  if (overflow === "reject" && multi && pointCount(multi) > MAX_CHART_POINTS) return null
+  let count = 0
+  const cols: string[][] = []
+  for (const g of groups) {
+    const declared = pointCount(g)
+    if (overflow === "reject" && declared > MAX_CHART_POINTS) return null
+    count = Math.max(count, declared)
+    const numeric = g.localName === "numCache" || g.localName === "numLit"
     const out: string[] = []
-    for (const pt of childrenByLocalName(g, "pt")) {
+    for (const pt of chartChildren(g, "pt")) {
       const idx = Number(pt.getAttribute("idx") ?? out.length)
-      if (Number.isInteger(idx) && idx >= 0 && idx < MAX_CHART_POINTS) out[idx] = fmtNum(textOf(findChildByLocalName(pt, "v")))
+      if (!Number.isInteger(idx) || idx < 0) continue
+      if (idx >= MAX_CHART_POINTS) {
+        if (overflow === "reject") return null
+        continue
+      }
+      const value = textOf(chartChild(pt, "v"))
+      out[idx] = numeric ? fmtNum(value) : value
     }
-    return out
-  })
-  const n = Math.min(MAX_CHART_POINTS, Math.max(Number.isFinite(count) ? count : 0, ...cols.map(c => c.length)))
+    cols.push(out)
+  }
+  const n = Math.min(MAX_CHART_POINTS, cols.reduce((m, c) => Math.max(m, c.length), Number.isFinite(count) ? count : 0))
   // 다단 항목: 첫 lvl 이 가장 안쪽 단이다. 바깥 단 이름은 그 묶음의 첫 칸에만 있어 앞 값을 이어 쓴다
   const filled = cols.map(c => { let last = ""; return Array.from({ length: n }, (_, i) => (c[i] ? (last = c[i]) : levels.length ? last : "")) })
   return Array.from({ length: n }, (_, i) => filled.slice().reverse().map(c => c[i]).filter(Boolean).join(" / "))
 }
 
-/** 0.52000000000000002 같은 부동소수 꼬리를 12자리로 정리. 숫자가 아니면 그대로 */
-function fmtNum(v: string): string {
+/** 0.30000000000000004 같은 이진 부동소수 꼬리를 유효숫자 15자리(배정밀도가 지키는 자리)로 정리. 12자리로 자르면 1000000000001 같은
+ *  13자리 시각 값이 서로 같아졌다. 숫자가 아니면 그대로 */
+export function fmtNum(v: string): string {
   if (!/^-?\d+(\.\d+)?(e[-+]?\d+)?$/i.test(v)) return v
   const n = Number(v)
-  return Number.isFinite(n) ? String(Number(n.toPrecision(12))) : v
+  return Number.isFinite(n) ? String(Number(n.toPrecision(15))) : v
+}
+
+export function chartDataFromPart(
+  { chart, plot }: ChartPart,
+  limits: { maxCells: number } | { maxSeries: number; warnings?: ParseWarning[] },
+): CachedChartData | null {
+  const titleEl = chartChild(chart, "title")
+  const runText = (el: Element) => [...el.getElementsByTagName("*")].filter(e => isChartText(e, chart.namespaceURI)).map(e => e.textContent ?? "").join("").replace(/\s+/g, " ").trim()
+  const titleParas = titleEl ? [...titleEl.getElementsByTagName("*")].filter(e => e.localName === "p") : []
+  let title = titleEl ? (titleParas.length ? titleParas.map(runText).filter(Boolean).join(" ") : runText(titleEl)) : ""
+  const kinds: string[] = []
+  let categories: string[] = []
+  const series: CachedChartData["series"] = []
+  const overflow = "maxCells" in limits ? "reject" : "truncate"
+  let firstName = "", cells = 0, seriesCut = 0
+  for (const group of chartChildren(plot)) {
+    const kind = group.localName
+    if (!/Chart$/.test(kind)) continue
+    const barDir = chartChild(group, "barDir")?.getAttribute("val")
+    kinds.push(kind === "barChart" || kind === "bar3DChart" ? `${barDir === "bar" ? "가로" : "세로"} ${KIND_LABEL[kind]}` : KIND_LABEL[kind] ?? kind)
+    for (const ser of chartChildren(group, "ser")) {
+      if ("maxSeries" in limits && series.length >= limits.maxSeries) { seriesCut++; continue }
+      const scatter = kind === "scatterChart" || kind === "bubbleChart"
+      const cat = chartCacheValues(chartChild(ser, scatter ? "xVal" : "cat"), overflow)
+      const values = chartCacheValues(chartChild(ser, scatter ? "yVal" : "val"), overflow)
+      // c:tx 는 c:strRef(c:f 수식 + 캐시) 또는 c:v 다. textContent 로 읽으면 수식 「Sheet1!$B$1」까지 붙는다
+      const labels = chartCacheValues(chartChild(ser, "tx"), overflow)
+      if (!cat || !values || !labels) return null
+      if (cat.length > categories.length) categories = cat
+      cells += Math.max(1, cat.length, values.length, labels.length)
+      if ("maxCells" in limits && cells > limits.maxCells) return null
+      const name = labels.filter(Boolean).join(" ")
+      if (!series.length) firstName = name
+      series.push({ name: name || `계열 ${series.length + 1}`, values, ...(scatter ? { x: cat } : {}) })
+    }
+  }
+  if (seriesCut && "maxSeries" in limits) limits.warnings?.push({ code: "TRUNCATED_TABLE", message: `차트 계열 ${series.length + seriesCut}개 가운데 앞 ${series.length}개만 표로 냈습니다(차트 표 열 상한 ${MAX_COLS})` })
+  if (!series.length) return null
+  // 글 없는 c:title 은 자동 제목이다: 계열이 하나면 그 계열 이름을 제목으로 그린다
+  if (!title && titleEl && !chartChild(titleEl, "tx") && series.length === 1) title = firstName
+  return { title: title || undefined, kinds: [...new Set(kinds)], categories, series }
 }
 
 /** c:chartSpace XML → 제목·종류·항목·계열. 계열이 없으면 null */
-export function parseChartXml(xml: string): ChartData | null {
-  const doc = parse(xml)
-  const chart = doc?.documentElement ? findDeep(doc.documentElement, "chart") : null
-  if (!chart) return null
-  const titleEl = findChildByLocalName(chart, "title")
-  let title = titleEl ? [...titleEl.getElementsByTagName("*")].filter(e => localName(e) === "t" || localName(e) === "v").map(textOf).join("").trim() : ""
-  const plot = findChildByLocalName(chart, "plotArea")
-  if (!plot) return null
-  const kinds: string[] = []
-  let categories: string[] = []
-  const series: Array<ChartData["series"][number] & { named: boolean; x?: string[] }> = []
-  for (const group of elementChildren(plot)) {
-    const kind = localName(group)
-    if (!/Chart$/.test(kind)) continue
-    const barDir = findChildByLocalName(group, "barDir")?.getAttribute("val")
-    kinds.push(kind === "barChart" || kind === "bar3DChart" ? `${barDir === "bar" ? "가로" : "세로"} ${KIND_LABEL[kind]}` : KIND_LABEL[kind] ?? kind)
-    for (const ser of childrenByLocalName(group, "ser")) {
-      const scatter = kind === "scatterChart" || kind === "bubbleChart"
-      const cat = cacheValues(findChildByLocalName(ser, scatter ? "xVal" : "cat"))
-      const values = cacheValues(findChildByLocalName(ser, scatter ? "yVal" : "val"))
-      if (cat.length > categories.length) categories = cat
-      // c:tx 는 c:strRef(c:f 수식 + 캐시) 또는 c:v 다. textContent 로 읽으면 수식 「Sheet1!$B$1」까지 붙는다
-      const name = cacheValues(findChildByLocalName(ser, "tx")).filter(Boolean).join(" ")
-      series.push({ name: name || `계열 ${series.length + 1}`, values, named: !!name, ...(scatter ? { x: cat } : {}) })
-    }
-  }
-  if (!series.length) return null
+export function parseChartXml(xml: string, warnings?: ParseWarning[]): ChartData | null {
+  const part = parseChartPart(xml)
+  const data = part && chartDataFromPart(part, { maxSeries: MAX_CHART_SERIES, warnings })
+  if (!data) return null
+  let { categories } = data
+  const { title, kinds, series } = data
   // 분산형 계열마다 x 가 다르면 가장 긴 계열의 x 아래에 다른 계열 값을 두면 틀린다. x 값마다 한 행에 맞춘다
   // (한 계열에 같은 x 가 또 나오면 새 행)
-  if (series.every(s => s.x) && series.some(s => s.x!.some((v, i) => v !== categories[i]))) {
+  if (series.every(s => s.x) && series.some(s => s.x?.some((v, i) => v !== categories[i]))) {
     const rows: string[] = []
     const rowsOf = new Map<string, number[]>()
     const cols = series.map(() => [] as string[])
     series.forEach((s, j) => {
       const used = new Map<string, number>()  // 이 계열이 x 마다 쓴 행 수
-      for (let i = 0; i < Math.max(s.x!.length, s.values.length); i++) {
-        const x = s.x![i] ?? ""
+      const xs = s.x ?? []
+      for (let i = 0; i < Math.max(xs.length, s.values.length); i++) {
+        const x = xs[i] ?? ""
         const same = rowsOf.get(x) ?? []
         const n = used.get(x) ?? 0
         if (n === same.length) { same.push(rows.length); rows.push(x); rowsOf.set(x, same) }
@@ -125,9 +178,9 @@ export function parseChartXml(xml: string): ChartData | null {
     categories = rows
     series.forEach((s, j) => { s.values = Array.from({ length: rows.length }, (_, k) => cols[j][k] ?? "") })
   }
-  // 글 없는 c:title 은 자동 제목이다: 계열이 하나면 그 계열 이름을 제목으로 그린다
-  if (!title && titleEl && !findChildByLocalName(titleEl, "tx") && series.length === 1 && series[0].named) title = series[0].name
-  return { title: title || undefined, kinds: [...new Set(kinds)], categories, series: series.map(({ name, values }) => ({ name, values })) }
+  // 차트 글(제목·항목·계열 이름·값)의 리터럴 $·태그 모양 글자는 본문 글처럼 \$·\<sub>: 그대로 두면 "$10 ~ $20" 항목이 마크다운 수식이 된다
+  const lit = (s: string) => escapeLiteralTags(escapeLiteralDollar(s))
+  return { title: title ? lit(title) : undefined, kinds, categories: categories.map(lit), series: series.map(({ name, values }) => ({ name: lit(name), values: values.map(lit) })) }
 }
 
 /** 차트 → 캡션 달린 표 블록. 항목이 없으면 1, 2, 3 … */
@@ -162,14 +215,18 @@ export function smartArtBlocks(xml: string, pageNumber?: number): IRBlock[] {
     if (type !== "node" && type !== "asst") continue
     const t = findChildByLocalName(pt, "t")
     const body = t ? childrenByLocalName(t, "p").map(textOf).filter(Boolean).join(" ") : ""
-    if (body) text.set(id, body)
+    // 노드 글도 차트 글·본문 글처럼 리터럴 $ 는 \$, 태그 모양 글자는 \<sub>: 그대로 두면 "$10 ~ $20" 이 마크다운 수식이 됐다
+    if (body) text.set(id, escapeLiteralTags(escapeLiteralDollar(body)))
   }
   const kids = new Map<string, Array<{ id: string; ord: number }>>()
   const cxnList = findDeep(root, "cxnLst")
   for (const cxn of cxnList ? childrenByLocalName(cxnList, "cxn") : []) {
     if ((cxn.getAttribute("type") ?? "parOf") !== "parOf") continue
     const src = cxn.getAttribute("srcId") ?? ""
-    kids.set(src, [...(kids.get(src) ?? []), { id: cxn.getAttribute("destId") ?? "", ord: Number(cxn.getAttribute("srcOrd") ?? 0) }])
+    // 제자리에 더한다: 연결마다 배열을 펼쳐 복사하면 한 부모를 가리키는 연결 32만 개가 118초였다(제곱)
+    let list = kids.get(src)
+    if (!list) kids.set(src, (list = []))
+    list.push({ id: cxn.getAttribute("destId") ?? "", ord: Number(cxn.getAttribute("srcOrd") ?? 0) })
   }
   const seen = new Set<string>()
   const build = (id: string, depth: number): IRBlock[] => {
@@ -180,13 +237,14 @@ export function smartArtBlocks(xml: string, pageNumber?: number): IRBlock[] {
       seen.add(k.id)
       const children = build(k.id, depth + 1)
       const t = text.get(k.id)
-      if (t) out.push({ type: "list", text: t, listType: "unordered", ...(children.length ? { children } : {}), ...(pageNumber ? { pageNumber } : {}) })
-      else out.push(...children)
+      // 부호(listMarker "-")를 단다: 부호 없는 목록은 마크다운이 둘째 단까지만 그려 조직도 셋째 단(팀)부터 글이 빠졌다
+      if (t) out.push({ type: "list", text: t, listType: "unordered", listMarker: "-", ...(children.length ? { children } : {}), ...(pageNumber ? { pageNumber } : {}) })
+      else for (const c of children) out.push(c) // 펼침 인자로 넘기면 자식 수십만 개에서 호출 스택이 넘친다
     }
     return out
   }
   const tree = docId ? build(docId, 0) : []
   // 연결이 없거나 끊긴 노드는 나온 차례대로 덧붙인다
-  for (const [id, t] of text) if (!seen.has(id)) tree.push({ type: "list", text: t, listType: "unordered", ...(pageNumber ? { pageNumber } : {}) })
+  for (const [id, t] of text) if (!seen.has(id)) tree.push({ type: "list", text: t, listType: "unordered", listMarker: "-", ...(pageNumber ? { pageNumber } : {}) })
   return tree
 }

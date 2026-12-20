@@ -9,20 +9,20 @@
  */
 
 import type { BorderVariants } from "./border-variants.js"
-import type { IRTable, PatchSkip } from "../types.js"
+import type { IRCell, IRTable, PatchSkip } from "../types.js"
 import {
   buildParagraphSplices, buildRangeSplices, paraTText,
-  type SectionScan, type ScanTable, type SpliceEdit,
+  type SectionScan, type ScanCell, type ScanTable, type SpliceEdit,
 } from "./source-map.js"
 import {
-  normForMatch, noScriptTags, sanitizeText, escapeGfm, unescapeGfm, summarize,
-  replicateGfmTable, parseGfmTable, unescapeGfmCell, isInlineColumnTable, replicateColumnTable,
+  normForMatch, noScriptTags, sanitizeText, unescapeGfm, summarize,
+  replicateGfmTable, parseGfmTable, unescapeGfmCell, isInlineColumnTable, oneCellLines, replicateColumnTable,
   replicateHtmlTable, replicateTableToHtml, parseHtmlTable, htmlCellInnerToLines, extractTopLevelTables,
   splitCellNote, type MdUnit, type HtmlRowInfo, type MappedCell,
 } from "./markdown-units.js"
 import { patchTableRows, type InsertCell } from "./table-rows.js"
 import { buildEmbeddedLineSplices } from "./embedded-line-patch.js"
-import { minimalTextSplices, styledInline, flagsPerChar, restyledKept, type InsertStyle } from "./inline-edit.js"
+import { minimalTextSplices, styledInline, trimStyled, flagsPerChar, restyledKept, type InsertStyle } from "./inline-edit.js"
 import type { CharPrBook } from "./char-pr.js"
 import { isDatePlaceholder } from "../form/recognize.js"
 import { hasInlineCellBlocks } from "../table/builder.js"
@@ -110,6 +110,12 @@ function gfmCellLines(md: string): string[] {
   return stripCellTokens(md).split(/(?<!\\)<br\s*\/?>/i).map(l => styledInline(l).plain.trim()).filter(Boolean)
 }
 
+/** 새 행 칸 줄: gfmCellLines 와 같은 평문 줄과 줄마다 서식 조각 (styledInline) */
+function styledCellLines(lines: string[]): Pick<InsertCell, "lines" | "styles"> {
+  const st = lines.map(l => trimStyled(styledInline(l))).filter(s => s.plain)
+  return { lines: st.map(s => s.plain), styles: st.map(s => ({ segs: s.segs, flags: s.flags })) }
+}
+
 /** 칸 마크다운 → 줄(<br>·줄바꿈)마다 강조 표지·첨자 태그를 걷은 평문과 서식 비트 (빈 줄 제외) — 새 글 서식과 강조 변경 알림의 줄 단위 */
 export function cellStyledLines(md: string): Array<{ plain: string; segs: string[]; flags: number[] }> {
   return md.split(/\n|(?<!\\)<br\s*\/?>/i).map(l => styledInline(stripCellTokens(l))).filter(l => l.plain.trim())
@@ -124,6 +130,30 @@ export function cellEmphasisMissed(
   return !applied || !style || !!style.missed || restyledKept(b, a, b.plain, a.plain)
 }
 
+/** 글은 그대로고 강조·첨자만 바뀐 칸 줄인가. 글자 모양은 안 고치므로 알린다 (본문 문단의 "텍스트 외 변경"과 같다) */
+export function cellLineRestyled(b: { plain: string; segs: string[]; flags: number[] } | undefined, a: { plain: string; segs: string[]; flags: number[] } | undefined): boolean {
+  return !!b && !!a && b.plain === a.plain && restyledKept(b, a, b.plain, a.plain)
+}
+
+/**
+ * 줄 수가 바뀐 칸 편집(restructureCellLines·stageCellLines)에서 못 옮긴 강조·첨자가 있는가. 남은 줄(같은 글)은 글자 모양이 그대로라 표지가 바뀌었으면
+ * 못 옮긴 것이다. 글을 고친 줄은 옛 줄의 글자 모양을 물려받는다: 없어진 옛 줄과 서식 꼴이 같으면 맞게 들어갔다. plainNew 는 새 줄을 평문으로 넣는
+ * 경로(HWP)라 짝 없는 강조 줄도 못 옮긴 것으로 본다
+ */
+export function cellLinesRestyled(before: ReturnType<typeof cellStyledLines>, after: ReturnType<typeof cellStyledLines>, plainNew: boolean): boolean {
+  const text = (l: { plain: string }): string => l.plain.trim()
+  const kept = new Set(after.map(text)), gone = before.filter(l => !kept.has(text(l)))
+  return after.some(a => {
+    const same = before.filter(b => text(b) === text(a))
+    if (same.length) return same.every(b => restyledKept(b, a, b.plain, a.plain))
+    if (!plainNew || !a.flags.some(Boolean)) return false
+    const k = gone.findIndex(b => b.flags.join() === a.flags.join() && !restyledKept(b, a, b.plain, a.plain))
+    if (k >= 0) gone.splice(k, 1)
+    return k < 0
+  })
+}
+
+export const STYLE_ONLY_SKIP = "텍스트 외 변경(헤딩 레벨/서식)만 감지 — 스타일 변경은 미지원"
 export const EMPHASIS_NOTE = "강조(굵게·밑줄 등) 추가·삭제는 미지원: 글만 적용, 원문 글자 모양 유지"
 
 /** GFM 표 행 추가/삭제 — table-rows 엔진에 GFM 도메인을 연결 */
@@ -152,8 +182,7 @@ function patchGfmTableRows(
       const cells: InsertCell[] = []
       for (const cellMd of editedRows[ei]) {
         if (extractCellTokens(cellMd)) return null
-        const lines = gfmCellLines(cellMd)
-        cells.push({ lines, colSpan: 1, rowSpan: 1 })
+        cells.push({ ...styledCellLines(stripCellTokens(cellMd).split(/(?<!\\)<br\s*\/?>/i)), colSpan: 1, rowSpan: 1 })
       }
       return cells
     },
@@ -284,7 +313,8 @@ function patchHtmlTableRows(
       for (const cell of editedRows[ei].cells) {
         const content = htmlCellInnerToLines(cell.inner)
         if (content.hadNonText) return null
-        cells.push({ lines: content.lines.map(l => unescapeGfm(l)), colSpan: cell.colSpan, rowSpan: cell.rowSpan })
+        // 강조·첨자 표지는 걷어 조각 서식으로 (글자로 쓰면 "<sup>" 가 칸 글에 남았다)
+        cells.push({ ...styledCellLines(content.lines), colSpan: cell.colSpan, rowSpan: cell.rowSpan })
       }
       return cells
     },
@@ -301,13 +331,15 @@ function patchNestedTables(
   const irCell = table.cells[oc.gridR!]?.[oc.gridC!]
   const scanCell = scanTable.cellByAnchor.get(`${oc.gridR},${oc.gridC}`)
   const nestedIRs = (irCell?.blocks ?? []).filter(b => b.type === "table" && b.table).map(b => b.table!)
-  if (!scanCell || nestedIRs.length !== origTables.length || scanCell.tables.length !== origTables.length) {
+  // 변경 추적으로 지운 중첩표는 IR 에 없다 (#287)
+  const scanNested = scanCell?.tables.filter(t => !t.deleted) ?? []
+  if (!scanCell || nestedIRs.length !== origTables.length || scanNested.length !== origTables.length) {
     return skip("중첩표 소스맵 매핑 실패")
   }
   let applied = 0
   for (let k = 0; k < origTables.length; k++) {
     if (origTables[k] === editedTables[k]) continue
-    applied += patchHtmlTableRaw(nestedIRs[k], scanCell.tables[k], origTables[k], editedTables[k], ctx, skip, depth + 1)
+    applied += patchHtmlTableRaw(nestedIRs[k], scanNested[k], origTables[k], editedTables[k], ctx, skip, depth + 1)
   }
   return applied
 }
@@ -335,29 +367,43 @@ export function stripCellTokens(text: string): string {
 
 // ── 1x1 / 1열 표 (텍스트 청크 렌더) ──
 
+/**
+ * 1×1 표 번호 줄의 장식 굵게를 뗀다. builder 는 칸 글에서 "7. " 꼴로 시작하는 줄을 **…** 로 감싸 내는데 원문 글자 모양과 무관한
+ * 표시라, 줄 머리의 그 짝(안이 번호 줄 꼴)은 뒤에 글을 붙였어도 강조가 아니다. 종전엔 짝 뒤에 글을 붙인 줄의 ** 가 글자로 들어가고
+ * ("**7. 제출서류** (붙임 참조)"), 안 낱말만 고쳐도 새 낱말이 굵은 글자 모양으로 들어갔다 (48차 리뷰, HWPX·HWP 공용)
+ */
+function undecorateNumberLine(line: string): string {
+  if (!line.startsWith("**")) return line
+  for (let j = line.indexOf("**", 2); j >= 0; j = line.indexOf("**", j + 1)) {
+    let bs = 0
+    for (let q = j - 1; q >= 0 && line[q] === "\\"; q--) bs++
+    if (bs % 2) continue // 이스케이프된 별표
+    const inner = line.slice(2, j)
+    return /^\d+\.\s/.test(unescapeGfm(inner)) ? inner + line.slice(j + 2) : line
+  }
+  return line
+}
+
+/** 1×1 평문 표 유닛의 원본·편집 줄 → 장식을 뗀 칸 마크다운(줄은 "\n")과 강조 표지를 걷은 새 줄 (applyCellEdit 입력) */
+export function oneCellChunk(origLines: string[], editedLines: string[]): { before: string; after: string; newLines: string[] } {
+  const after = editedLines.map(undecorateNumberLine)
+  return {
+    before: origLines.map(undecorateNumberLine).join("\n"),
+    after: after.join("\n"),
+    newLines: after.map(l => styledInline(stripCellTokens(l)).plain.trim()).filter(Boolean),
+  }
+}
+
 export function patchTextChunkTable(
   table: IRTable, scanTable: ScanTable, orig: MdUnit, edited: MdUnit, ctx: TablePatchCtx,
   skip: (reason: string) => number,
 ): number {
   if (table.rows === 1 && table.cols === 1 && !isInlineColumnTable(table)) {
     // builder 1x1 경로 재현 (라인별 장식 포함, 유닛 분할 시 트림됨)
-    const content = sanitizeText(table.cells[0][0].text)
-    const replicaLines = content.split(/\n/).map(line => {
-      const t = line.trim()
-      if (!t) return ""
-      if (/^\d+\.\s/.test(t)) return `**${escapeGfm(t)}**`
-      return escapeGfm(t)
-    }).filter(Boolean)
-    if (replicaLines.join("\n") !== orig.lines.join("\n")) return skip("표 좌표 재현 불일치 — 매핑 신뢰 불가")
+    if (oneCellLines(table) !== orig.lines.join("\n")) return skip("표 좌표 재현 불일치 — 매핑 신뢰 불가")
     if (extractCellTokens(orig.raw) !== extractCellTokens(edited.raw)) return skip("셀 내 이미지 변경은 미지원")
-    const newLines = edited.lines.map(l => {
-      // builder는 /^\d+\.\s/ 라인에만 '**' 볼드를 부여 — 그 경우만 벗기고
-      // 리터럴 '**...**' 텍스트는 보존
-      const m = l.match(/^\*\*([\s\S]*)\*\*$/)
-      const unwrap = m && /^\d+\.\s/.test(unescapeGfm(m[1]))
-      return stripCellTokens(unescapeGfm(unwrap ? m![1] : l)).trim()
-    }).filter(Boolean)
-    return applyCellEdit(table, scanTable, 0, 0, newLines, ctx, orig.raw, edited.raw, orig.lines.length)
+    const chunk = oneCellChunk(orig.lines, edited.lines)
+    return applyCellEdit(table, scanTable, 0, 0, chunk.newLines, ctx, chunk.before, chunk.after, orig.lines.length)
   }
 
   if (table.cols === 1) {
@@ -385,6 +431,31 @@ export function patchTextChunkTable(
 }
 
 // ── 셀 공통 적용 ──
+
+/**
+ * 평탄화한 칸 글이 스캔 문단 글과 달라도 고칠 수 있는 칸인가: 칸 블록에서 중첩 표를 뺀 문단 글이 스캔 글과 같을 때. 둘 다 빈 글이면 중첩
+ * 표만 든 칸이어야 한다. 글이 개체 안에만 있는 칸(양식 선택 상자·수식·글상자)은 blocks 가 없어 빈 글끼리 같다고 나와, 옛 글을 남긴 채 새 글을
+ * 덧붙이고 적용으로 셌다("☐ 안전대책☑ 안전대책", form-002.hwp 한 문서에서 180칸, 65차 리뷰)
+ */
+export function matchesOutsideNested(irCell: IRCell, scanJoined: string): boolean {
+  const blocks = irCell.blocks ?? []
+  const flat = normForMatch(noScriptTags(blocks.filter(b => b.type === "paragraph" || b.type === "heading").map(b => b.text ?? "").join("\n")))
+  return normForMatch(scanJoined) === flat && (flat !== "" || blocks.some(b => b.type === "table"))
+}
+
+/** 칸에서 스캔 문단 글 합산(빈 문단 빼고) */
+export function scanCellText(cell: ScanCell): string {
+  return cell.paragraphs.map(p => p.text).filter(t => normForMatch(t)).join("\n")
+}
+
+/** 평탄화한 칸 글이 스캔 문단 글과 같은가. 첨자 태그·각주 표기·이미지 토큰은 원문 hp:t 에 없는 파서 표기라 떼고 맞댄다 */
+export function cellTextMatchesScan(irCell: IRCell, scanJoined: string): boolean {
+  // 각주 표기·번호를 뗀 칸 글. 맞대기도 본문끼리
+  const noteless = (text: string): string => text.split("\n").map(l => splitCellNote(l, l, []).before).join("\n")
+  return normForMatch(scanJoined) === normForMatch(noteless(noScriptTags(stripCellTokens(irCell.text))))
+}
+
+export const CELL_COMPLEX_SKIP = "셀 콘텐츠 구조 복잡 (중첩표/글상자) — 매핑 신뢰 불가"
 
 /**
  * 격자 좌표 (gridR, gridC)의 셀에 새 텍스트 라인들을 적용.
@@ -432,17 +503,12 @@ export function applyCellEdit(
   // 셀 콘텐츠 검증 — 스캔 문단 합산과 IR 셀 텍스트의 정규화 일치
   // (IR 셀 텍스트의 이미지 토큰은 스캔 문단에 없는 평탄화 산물이므로 제외)
   const irCell = table.cells[gridR]?.[gridC]
-  const scanJoined = cell.paragraphs.map(p => p.text).filter(t => normForMatch(t)).join("\n")
-  // 각주 표기·번호를 뗀 칸 글. 맞대기도 본문끼리
-  const noteless = (text: string): string => text.split("\n").map(l => splitCellNote(l, l, []).before).join("\n")
-  // IR 글의 첨자 태그는 파서 표기(원문 hp:t 엔 없다)라 떼고 맞댄다
-  if (irCell && normForMatch(scanJoined) !== normForMatch(noteless(noScriptTags(stripCellTokens(irCell.text))))) {
+  const scanJoined = scanCellText(cell)
+  if (irCell && !cellTextMatchesScan(irCell, scanJoined)) {
     // 중첩표/글상자 등 구조 셀 — 평탄화 텍스트가 섞여 1:1 치환 불가
     if (normForMatch(irCell.text) !== "" || normForMatch(scanJoined) !== "") {
-      const flatBlocks = (irCell.blocks ?? []).filter(b => b.type === "paragraph" || b.type === "heading")
-      const flatJoined = noScriptTags(flatBlocks.map(b => b.text ?? "").join("\n"))
-      if (normForMatch(scanJoined) !== normForMatch(flatJoined)) {
-        return skip("셀 콘텐츠 구조 복잡 (중첩표/글상자) — 매핑 신뢰 불가")
+      if (!matchesOutsideNested(irCell, scanJoined)) {
+        return skip(CELL_COMPLEX_SKIP)
       }
     }
   }
@@ -491,7 +557,11 @@ export function applyCellEdit(
   if (unstable) return skip("공백 정규화 불안정 텍스트 — 패치 시 원문 보존 불가로 미지원")
 
   if (ctx.structure && newLines.length > Math.max(nonEmpty.length, 1) || ctx.structure && nonEmpty.length > 1 && newLines.length < nonEmpty.length) {
-    const done = restructureCellLines(cell.paragraphs, newLines, ctx.scans, ctx.sectionSplices, normForMatch)
+    // 새 줄의 첨자·강조는 그 줄 마크다운 조각대로 (평문이 같은 줄만)
+    const st = cellStyledLines(after).map(trimStyled)
+    const styles = ctx.charBook && { book: ctx.charBook, lines: newLines.map((l, i) => (st[i]?.plain === l ? st[i] : undefined)) }
+    const done = restructureCellLines(cell.paragraphs, newLines, ctx.scans, ctx.sectionSplices, normForMatch, styles)
+    if (done && cellLinesRestyled(cellStyledLines(before), st, false)) ctx.skipped.push({ reason: EMPHASIS_NOTE, before: summarize(before), after: summarize(after), partial: true })
     if (done !== null) return done
   }
 
@@ -563,7 +633,10 @@ export function applyCellEdit(
     for (let i = 0; i < nonEmpty.length; i++) {
       // assigned는 sanitize된 마크다운 도메인, nonEmpty[i].text는 XML 원문 — 정규화
       // 동치면 미편집 문단이므로 재작성하지 않는다 (공백·run 서식 보존)
-      if (assigned[i] === nonEmpty[i].text || normForMatch(assigned[i]) === normForMatch(nonEmpty[i].text)) continue
+      if (assigned[i] === nonEmpty[i].text || normForMatch(assigned[i]) === normForMatch(nonEmpty[i].text)) {
+        if (cellLineRestyled(beforeStyled[i], afterStyled[i])) emphMissed = true
+        continue
+      }
       // 바뀐 자리만 고친다: 여러 색 run 제목 칸이 첫 run 하나로 합쳐지지 않게 (맞대지 못하면 문단 통째 쓰기).
       // 날짜 자리표시 칸("     년   월 -     년   월")의 앞뒤·사이 공백은 값이 들어갈 빈칸이라 남기지 않고 글 전체를 바꾼다 (#151)
       const xml = ctx.scans[nonEmpty[i].sectionIndex]?.xml
@@ -579,7 +652,7 @@ export function applyCellEdit(
     }
   }
 
-  if (splices.length === 0) return noteApplied ? 1 : 0
+  if (splices.length === 0) return emphMissed ? skip(STYLE_ONLY_SKIP) : noteApplied ? 1 : 0
   ctx.sectionSplices[sectionIndex].push(...splices)
   if (emphMissed) ctx.skipped.push({ reason: EMPHASIS_NOTE, before: summarize(before), after: summarize(after), partial: true })
   return 1

@@ -4,7 +4,8 @@
  * 정본 규칙은 공문서 생성기(구 gongmun.ts) 기준:
  *  - 원숫자는 50까지(① ~ ㊿), 초과는 순환 대신 "(51)" 괄호수
  *  - 원문자 가나다는 14자(㉮~㉻), 초과는 가나다 서수로 폴백
- * 파서 자동번호 폴백과 같은 규칙이라 왕복 시 마커가 어긋나지 않는다 (v4.0.4).
+ * 생성기는 항목부호를 자동 번호가 아니라 문단 글로 쓴다. 한/글 문서의 자동 번호(HWP5·HWPX 파서·렌더)는
+ * 표를 넘으면 처음 글자로 돌아가는 hwp5/numbering formatHwpNumber 를 쓴다(⑳ 다음 ①).
  */
 
 // 가나다 초성 14자(쌍자음 제외) — 0xAC00 음절 조합용 초성 인덱스
@@ -22,8 +23,7 @@ export function hangulOrdinal(n: number): string {
 
 /**
  * 0-based n → ① ② … ⑳ ㉑ … ㊿ (U+2460~ / U+3251~ / U+32B1~, 50까지).
- * 초과(실무 도달 불가)는 순환 대신 '(51)' 괄호수 — 파서 자동번호 폴백
- * (para-heading CIRCLED_DIGIT)과 같은 규칙이라 왕복 시 마커가 어긋나지 않는다 (v4.0.4)
+ * 초과(실무 도달 불가)는 순환 대신 '(51)' 괄호수 (v4.0.4). 생성기 항목부호·글자 겹치기(PUA) 원 숫자용
  */
 export function circledNumber(n: number): string {
   if (n < 20) return String.fromCodePoint(0x2460 + n)        // ①~⑳
@@ -33,8 +33,7 @@ export function circledNumber(n: number): string {
 }
 
 /**
- * 0-based n → ㉮ ㉯ ㉰ … ㉻ (U+326E~, 14자). 15번째+는 순환 대신 가나다 서수 —
- * 파서 자동번호 폴백(para-heading CIRCLED_HANGUL_SYLLABLE)과 동일 규칙 (v4.0.4).
+ * 0-based n → ㉮ ㉯ ㉰ … ㉻ (U+326E~, 14자). 15번째+는 순환 대신 가나다 서수 (v4.0.4, 생성기 항목부호).
  * 순환(mod 14)이면 15번째가 ㉮로 되돌아가 형제 순번 재유도가 모호해진다
  */
 export function circledHangul(n: number): string {
@@ -70,6 +69,50 @@ export function hangulAmount(n: number | string): string {
   return out
 }
 
+const NATIVE_ONES = ["", "하나", "둘", "셋", "넷", "다섯", "여섯", "일곱", "여덟", "아홉"]
+const NATIVE_TENS = ["", "열", "스물", "서른", "마흔", "쉰", "예순", "일흔", "여든", "아흔"]
+
+/** 1-based n → 고유어 수사 하나·둘·셋 … 열하나 … 아흔아홉 (Word koreanLegal·LibreOffice "하나, 둘, 셋, ..."). 100 이상·0 은 아라비아 숫자 */
+export function nativeKoreanNumber(n: number): string {
+  if (!Number.isInteger(n) || n < 1 || n > 99) return String(n)
+  return NATIVE_TENS[Math.floor(n / 10)] + NATIVE_ONES[n % 10]
+}
+
+/** 원 한자 숫자 ㊀~㊉ (HWP 번호 모양 14·HWPX CIRCLED_IDEOGRAPH) */
+export const CIRCLED_HANJA_DIGITS = "㊀㊁㊂㊃㊄㊅㊆㊇㊈㊉"
+/** 천간 한글 갑~계 (HWP 번호 모양 15·HWPX DECAGON_CIRCLE) */
+export const GAPEUL_HANGUL = "갑을병정무기경신임계"
+/** 천간 한자 甲~癸 (HWP 번호 모양 16·HWPX DECAGON_CIRCLE_HANJA·DOCX ideographTraditional·ODT "甲, 乙, 丙, ...") */
+export const GAPEUL_HANJA = "甲乙丙丁戊己庚辛壬癸"
+/** 지지 한자 子~亥 (DOCX ideographZodiac·ODT "子, 丑, 寅, ...") */
+export const ZODIAC_HANJA = "子丑寅卯辰巳午未申酉戌亥"
+
+/** 1-based n → 표 글자. 표를 다 쓰면 처음 글자로 돌아간다. 0 이하는 아라비아 숫자 */
+export function cycleTable(n: number, table: string): string {
+  const chars = [...table]
+  return n >= 1 ? chars[(n - 1) % chars.length] : String(n)
+}
+
+/** 1-based n → 표 글자. 표를 다 쓸 때마다 같은 글자를 하나씩 더 겹쳐 쓴다(ECMA-376 ST_NumberFormat: Z 다음 AA·BB, 하 다음 가가). 0 이하는 아라비아 숫자 */
+export function repeatTable(n: number, table: string): string {
+  const chars = [...table]
+  return n >= 1 ? chars[(n - 1) % chars.length].repeat(Math.floor((n - 1) / chars.length) + 1) : String(n)
+}
+
+/** 1-based n → 표 글자. 표를 넘거나 0 이하면 아라비아 숫자 */
+export function tableOrDigits(n: number, table: string): string {
+  const chars = [...table]
+  return n >= 1 && n <= chars.length ? chars[n - 1] : String(n)
+}
+
+export const HANGUL_DIGITS = "영일이삼사오육칠팔구"
+export const HANJA_DIGITS = "零一二三四五六七八九"
+
+/** n 의 아라비아 숫자를 자리마다 digits 의 글자로 — 자리 단위(십·十) 없이 10 은 "일영"·"一零" */
+export function digitByDigit(n: number, digits: string): string {
+  return String(n).replace(/\d/g, d => digits[Number(d)])
+}
+
 /** 1-based n → 로마 숫자 (범위 밖은 아라비아 숫자 폴백) */
 export function romanNumeral(n: number, upper: boolean): string {
   if (n <= 0 || n > 3999) return String(n)
@@ -83,4 +126,18 @@ export function romanNumeral(n: number, upper: boolean): string {
     while (num >= values[i]) { result += symbols[i]; num -= values[i] }
   }
   return result
+}
+
+const MONTH = String.raw`(?:0?[1-9]|1[0-2])`
+const DAY = String.raw`(?:0?[1-9]|[12]\d|3[01])`
+/**
+ * 월·일로 시작하는 글: "12. 31.(목)까지"·"9. 1. 기준"·"12. 30.까지"·"10. 28(수)"·"10. 28 ~ 11. 3", 두 자리 연도 "26. 10. 28.".
+ * "1. 10. 28.(수) 회의"·"1. 10. 28(수) 회의" 는 1번 항목 안의 날짜라 아니고, "2. 3.5% 인상"·"2. 3 ~ 5명" 처럼 뒤가 날 자리가 아닌 글도 번호 항목이다
+ */
+const DATE_LEAD_RE = new RegExp(
+  String.raw`^(?:[23]\d\.\s*${MONTH}\.\s*${DAY}\.(?!\d)|${MONTH}\.\s*${DAY}(?:\.(?!\d|\s*\d{1,2}(?:\.(?!\d)|\.?\s*\([월화수목금토일]\)|\s*[~∼～]\s*${MONTH}\.\s*\d))|\.?\s*\([월화수목금토일]\)|\s*[~∼～]\s*${MONTH}\.\s*\d))`, "u")
+
+/** 첫 "12. " 가 번호 부호 꼴이지만 항목이 아니라 날짜인 글: 생성기가 이 자리를 부호로 벗기면 월이 사라진다 */
+export function leadsWithDate(text: string): boolean {
+  return DATE_LEAD_RE.test(text)
 }

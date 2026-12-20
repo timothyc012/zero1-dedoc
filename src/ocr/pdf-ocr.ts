@@ -20,12 +20,15 @@ import type { LineSegment } from "../pdf/line-types.js"
 import { extractPageBlocksWithLines } from "../pdf/page-blocks.js"
 import { UNRULED_REGION_TABLES } from "../pdf/ocr-region-merge.js"
 import { detectRulingLines, rulingToPdfLines, type RulingLines } from "./ruling-lines.js"
-import { DEFAULT_OCR_TUNING, getOcrEngine, type OcrItem, type OcrPageStats, type OcrTuning } from "./engine.js"
+import { DEFAULT_OCR_TUNING, DET_MAX_LONG_SIDE, getOcrEngine, type OcrItem, type OcrPageStats, type OcrTuning } from "./engine.js"
 import { deskewPage, rotateQuarter, verticalsStraightened } from "./deskew.js"
 import type { PageImageSink, PageRaster } from "./page-images.js"
-import { copyOcrTextGaps } from "./text-gaps.js"
+import { copyOcrTextGaps, ocrTextGaps, rememberOcrTextGaps } from "./text-gaps.js"
+import { escapeLiteralDollar } from "../table/builder.js"
+import { escapeLiteralTags } from "../script-tags.js"
 import { similarity } from "../diff/text-diff.js"
-import { DEFAULT_OCR_MODELS, ensureOcrModelsFor, handwritingFallbackModels, ocrModelsCached, resolveOcrModels, type OcrModelSelection } from "./models.js"
+import { DEFAULT_OCR_MODELS, ensureOcrModelsFor, handwritingFallbackModels, resolveOcrModels, unreadyOcrModels, type OcrModelSelection } from "./models.js"
+import { ModelFetchGate, withPageTimeout } from "./fetch-gate.js"
 import { ocrLanguageOf, validateOcrOptions } from "./options.js"
 import { chartPlotItems } from "./ocr-chart-axes.js"
 import { splitOcrContactColumns } from "./ocr-contact-columns.js"
@@ -68,6 +71,10 @@ export interface BuiltinOcrConfig {
   /** 손글씨 rec 로 바꿀 문턱 — 쪽 평균 확신도 상한·확신도 상승 하한. lazy 면 모델을 미리 받지 않고 받기·인식 실패는 기본 rec 결과로 둔다.
    *  fetch 가 없으면(OCR 을 따로 켜지 않은 자동 OCR) 캐시에 있을 때만 쓴다 — 자동 OCR 은 내려받지 않는다 */
   autoRec?: { pageConf: number; gain: number; altConf?: number; sureGain?: number; minDiff?: number; minChars?: number; lazy?: true; fetch?: true }
+  /** 자동 OCR(PDF 에서 ocr 을 지정하지 않음): 모델을 받지 않고 캐시 파일을 SHA-256 으로 검증만 한다. 깨졌으면 OCR 하지 않는다 */
+  noFetch?: true
+  /** 문서 하나의 손글씨 rec 받기(autoRec.fetch). 없으면 부를 때마다 받아 본다 */
+  fetchGate?: ModelFetchGate
 }
 
 /** 저신뢰로 버린 줄이 많은 쪽을 큰 검출로 다시 읽는 문턱 (recognizeOcrPage) */
@@ -121,9 +128,10 @@ export async function recognizeOcrPage(
   // 쓴다. 하늘 수채화 바탕 손편지(640×920)는 960 검출에서 글줄이 획 조각으로 갈려 124줄 중 66줄을 버려 CER .51 이었고, 1600 검출 +
   // 손글씨 rec 면 버린 줄 0·CER .15. 검출 크기를 늘 키우면 손글씨 쪽 다수가 나빠졌다(1280 일괄 반려) — KoOCR 손글씨 108쪽 중 버린 줄
   // 15+·전체 줄 15%+ 인 쪽은 둘뿐(그 밖은 7줄 이하)
-  if (!tuning.redetect || stats.pageRotation || stats.droppedLowConf < REDETECT.minDropped || stats.droppedLowConf < (items.length + stats.droppedLowConf) * REDETECT.minShare) return items
+  // 큰 검출도 det 긴 변 상한(4096) 안에서. ocrDetLongSide 4096 에 5/3 을 곱하면 6827(검출 입력 3290만 화소)이었다. 이미 상한이면 다시 읽지 않는다
+  if (!tuning.redetect || stats.pageRotation || tuning.detLongSide >= DET_MAX_LONG_SIDE || stats.droppedLowConf < REDETECT.minDropped || stats.droppedLowConf < (items.length + stats.droppedLowConf) * REDETECT.minShare) return items
   const bigStats: OcrPageStats = { droppedLowConf: 0, ...(stats.dropped ? { dropped: [] } : {}) }
-  const big = await read({ ...tuning, detLongSide: Math.round(tuning.detLongSide * REDETECT.scale) }, bigStats)
+  const big = await read({ ...tuning, detLongSide: Math.min(DET_MAX_LONG_SIDE, Math.round(tuning.detLongSide * REDETECT.scale)) }, bigStats)
   if (bigStats.pageRotation || bigStats.droppedLowConf >= stats.droppedLowConf || meanConfidence(big) <= meanConfidence(items)) return items
   Object.assign(stats, bigStats)
   return big
@@ -136,14 +144,19 @@ async function withHandwritingRec(
   cellRules?: Array<{ x1: number; y1: number; y2: number; thicknessPx: number }>, rowRules?: Array<{ x1: number; x2: number; y1: number; thicknessPx: number }>,
 ): Promise<OcrItem[]> {
   if (!config.handwriting) return items
+  // 검출 상자가 없는 쪽(빈 쪽)은 다시 읽지 않는다. 같은 검출기로 다시 읽어도 글이 없는데, 글자 수 0 이라 평균 확신도가 0 으로 잡혀
+  // 손글씨 쪽처럼 보였다(빈 쪽마다 손글씨 rec 를 받으러 갔다)
+  if (stats.detected === 0) return items
   const auto: NonNullable<BuiltinOcrConfig["autoRec"]> = config.autoRec ?? AUTO_REC
   const base = meanConfidence(items)
   if (base >= auto.pageConf) return items
   const altStats: OcrPageStats = { droppedLowConf: 0, ...(stats.dropped ? { dropped: [] } : {}) }
   let alt: OcrItem[]
   try {
-    if (auto.lazy && !auto.fetch && !await ocrModelsCached(config.handwriting)) return items
-    if (auto.lazy) await ensureOcrModelsFor(config.handwriting, reportModelDownload)
+    // 받지 않는 설정(자동 OCR)은 캐시 파일이 있고 SHA-256 까지 맞을 때만. 크기만 보면 깨진 파일을 받으러 나갔다
+    if (auto.lazy && !auto.fetch && (await unreadyOcrModels(config.handwriting)).length) return items
+    // 받는 설정은 문서에 한 번만 받아 본다(실패도 기억). 받는 동안은 쪽 제한 시간이 흐르지 않는다(fetch-gate.ts)
+    if (auto.lazy && auto.fetch && !await (config.fetchGate ?? newModelFetchGate()).ensure(config.handwriting)) return items
     alt = await (await getOcrEngine(config.handwriting)).recognizePage(rgba, width, height, altStats, tuning, cellRules, rowRules)
   } catch (e) {
     // 기본 설정은 손글씨 rec 를 고르지 않았다 — 받기(오프라인)·인식 실패는 기본 rec 결과로 둔다
@@ -160,6 +173,11 @@ async function withHandwritingRec(
   }
   Object.assign(stats, altStats)
   return alt
+}
+
+/** 문서 하나의 손글씨 rec 받기 문지기(fetch-gate.ts). 문서마다 하나를 만들어 설정(fetchGate)에 싣는다 */
+export function newModelFetchGate(): ModelFetchGate {
+  return new ModelFetchGate(sel => ensureOcrModelsFor(sel, reportModelDownload))
 }
 
 /** 다운로드를 알린 모델 — 진행 콜백은 받은 조각마다 오고 첫 콜백도 downloaded > 0 이라, 종전 조건(downloaded === 0)으로는 안내가 나가지 않았다 */
@@ -230,9 +248,20 @@ export async function runPdfOcr(
     "@hyzyla/pdfium",
     () => import("@hyzyla/pdfium"),
   )
-  if (mode === "builtin") await ensureOcrModelsFor(config.models, reportModelDownload)
-  if (mode === "builtin" && config.handwriting && !config.autoRec?.lazy) await ensureOcrModelsFor(config.handwriting, reportModelDownload)
+  if (mode === "builtin" && config.noFetch) {
+    // 자동 OCR 은 받지 않는다. 캐시 파일이 깨졌으면 OCR 하지 않고 알린다(호출자가 NEEDS_OCR 폴백). 종전엔 크기만 보고 들어와 SHA-256 이 다르면 받으러 나갔다
+    const bad = [...await unreadyOcrModels(config.models), ...(config.handwriting && !config.autoRec?.lazy ? await unreadyOcrModels(config.handwriting) : [])]
+    if (bad.length) {
+      throw new KordocError(`OCR 모델 캐시 손상(${[...new Set(bad)].join(", ")}): 자동 OCR 은 모델을 받지 않습니다. ocr: true(CLI --ocr-mode on)로 다시 파싱하거나 kordoc models 로 다시 받으세요`)
+    }
+  } else {
+    if (mode === "builtin") await ensureOcrModelsFor(config.models, reportModelDownload)
+    if (mode === "builtin" && config.handwriting && !config.autoRec?.lazy) await ensureOcrModelsFor(config.handwriting, reportModelDownload)
+  }
   const engine = mode === "builtin" ? await getOcrEngine(config.models) : null
+  // 손글씨 rec 받기는 문서에 한 번, 받는 동안은 쪽 제한 시간 밖
+  const gate = config.fetchGate ?? newModelFetchGate()
+  config = { ...config, fetchGate: gate }
 
   const pdfium = await pdfiumMod.PDFiumLibrary.init()
   const doc = await pdfium.loadDocument(new Uint8Array(buffer))
@@ -245,10 +274,11 @@ export async function runPdfOcr(
       const page = doc.getPage(pageNo - 1)
       onProgress?.(++done, targets.size)
       try {
-        const { blocks, lines, raster } = await withTimeout(
+        const { blocks, lines, raster } = await withPageTimeout(
           ocrOnePage(page, pageNo, mode, engine, warnings, detectTables, vectorOps?.get(pageNo), imageRegions?.get(pageNo), config, !!rastersOut),
           PAGE_TIMEOUT_MS,
           `OCR 페이지 ${pageNo} 타임아웃 (${PAGE_TIMEOUT_MS / 1000}초)`,
+          gate,
         )
         // (Zero1 포크) 쪽 전체를 갈아 끼우는 OCR 의 빈 인식은 검증된 백지가 아니다 — 쪽 글을 지울 성공 결과로 넘기지 않고
         // 실패(OCR_FAILED)로 남긴다. 그림 영역만 읽는 쪽은 본문을 지우지 않으니 글 없는 그림이 정상이다
@@ -386,7 +416,7 @@ export async function ocrOnePage(
     // 벡터 글자 쪽: 표 구조는 그 쪽의 실제 괘선으로 (rhwp cairo 13쌍 46표 exact: 래스터 괘선 14 → 실제 괘선 20)
     if (vectorOps) return withLines(ocrItemsToBlocks(items, pageNo, pdfW, pdfH, scale, undefined, detectTables, vectorOps), items)
     // 래스터에서 표 괘선 감지 — 스캔본 병합셀 서식도 선 기반 표 파이프라인을 탄다
-    const extraLines = rulingToPdfLines(ruling!, scale, pdfH)
+    const extraLines = { ...rulingToPdfLines(ruling!, scale, pdfH), ...(angle === 0 ? { unrotated: true as const } : {}) }
     const blocks = ocrItemsToBlocks(items, pageNo, pdfW, pdfH, scale, extraLines, detectTables)
     if (pageRotation) restoreOcrPageOrientation(blocks, pageRotation, pdfW, pdfH)
     return withLines(blocks, items)
@@ -414,7 +444,7 @@ export async function ocrOnePage(
       const crop = cropRegion(rgba, rw, rh, pdfH, rh / pdfH, r)
       if (!crop) continue
       const text = (await mode(new Uint8Array(await encode(crop.rgba, crop.width, crop.height)), pageNo, "image/png")).trim()
-      if (text) blocks.push({ type: "paragraph", text, pageNumber: pageNo, bbox: { page: pageNo, x: r.x1, y: r.y1, width: r.x2 - r.x1, height: r.y2 - r.y1 } })
+      if (text) blocks.push({ type: "paragraph", text: ocrIrText(text), pageNumber: pageNo, bbox: { page: pageNo, x: r.x1, y: r.y1, width: r.x2 - r.x1, height: r.y2 - r.y1 } })
     }
     if (!blocks.length) warnings.push({ page: pageNo, message: `페이지 ${pageNo} 그림 영역 OCR 결과 없음`, code: "OCR_FAILED" })
     return { blocks, ...raster }
@@ -424,7 +454,7 @@ export async function ocrOnePage(
   const text = await mode(new Uint8Array(png), pageNo, "image/png")
   // 빈 결과는 위 runPdfOcr 가 OCR_FAILED 로 남긴다
   if (!text.trim()) return { blocks: [], ...raster }
-  return { blocks: [{ type: "paragraph", text: text.trim(), pageNumber: pageNo }], ...raster }
+  return { blocks: [{ type: "paragraph", text: ocrIrText(text.trim()), pageNumber: pageNo }], ...raster }
 }
 
 /**
@@ -651,13 +681,27 @@ export function groupOcrLines(items: OcrItem[], figureRegion = false): number[][
   return lines.filter(l => l.length > 0)
 }
 
+/** OCR 글의 IR 규약: 텍스트층(pdf/parser)과 같게 리터럴 $ 는 \$, 글자 "<sub>" 는 \<sub> */
+export const ocrIrText = (text: string): string => escapeLiteralTags(escapeLiteralDollar(text))
+
+/** 아이템 글을 IR 규약으로(블록을 짜기 전, 텍스트층과 같은 자리). 픽셀 빈 구간(text-gaps)의 글자 위치는 넣은 역슬래시만큼 민다 */
+function escapeOcrItem(item: NormItem): void {
+  const from = item.text, to = ocrIrText(from)
+  if (to === from) return
+  const gaps = ocrTextGaps(item)
+  const added: number[] = []
+  for (let i = 0, j = 0; i < from.length; i++, j++) if (to[j] !== from[i]) { added.push(i); j++ }
+  item.text = to
+  rememberOcrTextGaps(item, gaps.map(g => ({ ...g, at: g.at + added.filter(p => p < g.at).length })))
+}
+
 export function ocrItemsToBlocks(
   items: OcrItem[],
   pageNumber: number,
   pdfW: number,
   pdfH: number,
   scale: number,
-  extraLines?: { horizontals: LineSegment[]; verticals: LineSegment[] },
+  extraLines?: { horizontals: LineSegment[]; verticals: LineSegment[]; unrotated?: true },
   detectTables = true,
   opList: PageOps = { fnArray: [], argsArray: [] },
   figureRegion = false,
@@ -710,6 +754,7 @@ export function ocrItemsToBlocks(
       ...(xs[i].space ? { hasSpaceBefore: true } : {}),
     }
     copyOcrTextGaps(it, normalized, 1 / scale)
+    if (!it.math) escapeOcrItem(normalized)
     return normalized
   }).filter(it => it.text)
   // 글자 획이 이은 가짜 세로 괘선 — 줄 간격 좁은 두 줄 칸에서 위아래 줄 글자의 세로 획이 이어져 최소 괘선 길이를 넘었고(60px), 그 칸 열이

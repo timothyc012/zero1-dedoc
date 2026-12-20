@@ -9,6 +9,8 @@
  * v4.13.0: 하이픈 날짜(2026-07-18) 룰, 금액 한글 병기·하이픈 날짜는 실제 변환값을 제안.
  * v4.20.0: 기간 대시·요일·금액 한글 불일치·"끝."/붙임 2타·공공언어·맞춤법 룰.
  * 공공언어·맞춤법 낱말표는 행정안전부·국립국어원 행정용어 순화 자료와 표준국어대사전 표기에서 kordoc 이 직접 골랐다.
+ * 외래어·공공언어·맞춤법 낱말표 보강분은 국립국어원 자료(외래어 표기 용례의 오표기, 다듬은 말, 표준국어대사전,
+ * 한글 맞춤법·표준어 규정)에서 낱말마다 확인한 것만 넣었다 — 묶음별 출처는 각 표의 주석.
  */
 
 import { hangulAmount } from "../shared/numbering.js"
@@ -55,6 +57,13 @@ export const LOANWORD_FIXES: ReadonlyArray<readonly [string, string]> = [
   ["발란스", "밸런스"], ["매니아", "마니아"], ["코메디", "코미디"], ["판넬", "패널"], ["앵콜", "앙코르"],
   ["로보트", "로봇"], ["바베큐", "바비큐"], ["부페", "뷔페"], ["초코렛", "초콜릿"], ["카페트", "카펫"],
   ["케잌", "케이크"], ["도너츠", "도넛"], ["슈퍼마켙", "슈퍼마켓"], ["써비스", "서비스"], ["센타", "센터"],
+  // 국립국어원 외래어 표기 용례에서 '관련 표기(오표기)'로 오른 꼴만 (https://korean.go.kr/kornorms/example/exampleList.do?regltn_code=0003).
+  // 이 표는 낱말 경계 없이 글자 그대로 찾으므로 다른 낱말 속에 들어갈 수 있는 꼴("타올"→타오르다, "화일"→대화일지)은 넣지 않는다
+  ["데이타", "데이터"], ["비젼", "비전"], ["디지탈", "디지털"], ["심포지움", "심포지엄"], ["페스티발", "페스티벌"],
+  ["레크레이션", "레크리에이션"], ["메카니즘", "메커니즘"], ["매커니즘", "메커니즘"], ["엘레베이터", "엘리베이터"],
+  ["블럭", "블록"], ["멤버쉽", "멤버십"], ["마켓팅", "마케팅"], ["샷시", "새시"], ["레포트", "리포트"], ["쇼파", "소파"],
+  ["카운셀러", "카운슬러"], ["스티로폴", "스티로폼"], ["악세서리", "액세서리"], ["디렉토리", "디렉터리"],
+  ["컨테스트", "콘테스트"], ["로얄티", "로열티"],
 ]
 const LOANWORD_RE = new RegExp(LOANWORD_FIXES.map(([w]) => w).sort((a, b) => b.length - a.length).join("|"), "g")
 
@@ -77,12 +86,27 @@ export const PLAIN_FIXES: ReadonlyArray<readonly [string, string]> = [
   ["금번", "이번"], ["금일", "오늘"], ["명일", "내일"], ["작일", "어제"], ["익일", "다음 날"],
   ["금년", "올해"], ["명년", "내년"], ["익월", "다음 달"], ["익년", "다음 해"],
   ["하절기", "여름철"], ["동절기", "겨울철"], ["내방", "방문"], ["송부", "보냄"], ["차기", "다음"], ["제반", "여러"],
+  // 국립국어원 다듬은 말(https://www.korean.go.kr/front/imprv/refineList.do?mn_id=158)의 순화어 중에서 골랐다(바꿀 말은 그 목록 안에서).
+  // 다듬은 말과 다른 뜻으로 더 흔히 쓰는 꼴(지참: 遲參↔持參, 구비: 廐肥↔具備), 조사·어미가 붙은 다른 낱말로 읽히는 꼴
+  // ("일부인 경우", "자리를 내주는"), 업무보고 프리셋이 장 표지로 쓰는 '별첨'은 넣지 않는다
+  ["금회", "이번"], ["금반", "이번"], ["금월", "이달"], ["금명간", "오늘내일 사이"], ["금후", "앞으로"], ["차후", "앞으로"],
+  ["차년도", "다음 연도"], ["작금", "요즈음"], ["견양", "서식"], ["징구", "거두기"], ["상신", "올림"], ["요망", "바람"],
+  ["회람", "돌려 보기"], ["시말서", "경위서"], ["연인원", "총인원"], ["수범", "모범"], ["시건", "잠금"],
+  ["소정의", "정해진"], ["차제에", "이번 기회에"], ["여타", "그 밖의"],
 ]
 /** 맞춤법 오기 → 표준 표기 (표준국어대사전) — 어느 문맥에서도 틀린 꼴만("금새"·"구지"처럼 다른 낱말이기도 한 꼴은 뺌) */
 export const SPELLING_FIXES: ReadonlyArray<readonly [string, string]> = [
   ["몇일", "며칠"], ["갯수", "개수"], ["역활", "역할"], ["오랫만에", "오랜만에"], ["웬지", "왠지"],
   ["일일히", "일일이"], ["깨끗히", "깨끗이"], ["틈틈히", "틈틈이"], ["곰곰히", "곰곰이"],
   ["됬습니다", "됐습니다"], ["됬다", "됐다"], ["되요", "돼요"], ["할께요", "할게요"],
+  // 표준국어대사전(https://stdict.korean.go.kr)에서 바른 말로 이끄는(→) 비표준 표제어. 같은 꼴이 다른 표제어이기도 하면 뺀다("번번히"·"간간히"·"우뢰")
+  ["인삿말", "인사말"], ["짜집기", "짜깁기"], ["비로서", "비로소"], ["일찌기", "일찍이"], ["더우기", "더욱이"],
+  ["애시당초", "애당초"], ["안성마춤", "안성맞춤"], ["통채", "통째"], ["휴계실", "휴게실"], ["휴계소", "휴게소"],
+  ["뇌졸증", "뇌졸중"], ["절대절명", "절체절명"], ["윗어른", "웃어른"],
+  // 한글 맞춤법 제40항 [붙임 2](어간 끝 '하'가 아주 줄면 준 대로 — 익숙지·넉넉지·생각건대),
+  // 표준어 규정 제12항 다만 1(된소리·거센소리 앞은 '위-' — 위층·위쪽)·제17항('-읍니다'를 버리고 '-습니다') — https://korean.go.kr/kornorms/
+  ["익숙치", "익숙지"], ["넉넉치", "넉넉지"], ["생각컨대", "생각건대"], ["윗층", "위층"], ["윗쪽", "위쪽"],
+  ["있읍니다", "있습니다"], ["없읍니다", "없습니다"],
 ]
 /** 낱말 뒤에 붙어도 되는 조사 — 구성 검수(logic-lint JOSA)와 같은 묶음, 긴 것부터 */
 const TRAILING_JOSA = ["으로의", "으로", "에서", "에게", "까지", "부터", "이나", "과의", "와의", "의", "은", "는", "이", "가", "을", "를", "에", "로", "과", "와", "도", "만"]
@@ -110,6 +134,20 @@ let calcLineCache: { line: string; calc: boolean } | undefined
 function isCalcLine(line: string): boolean {
   if (calcLineCache?.line !== line) calcLineCache = { line, calc: /[×✕]|\s=\s/.test(line) }
   return calcLineCache.calc
+}
+
+/**
+ * 물결표 앞뒤가 모두 숫자 없는 빈 날짜 칸(단위 글자 년·월·일·시·분이 빈칸·괄호 뒤에 홀로 선 꼴)이면 null(지적 안 함), 아니면 "".
+ * "( 년 월 일 ~ 년 월 일)"·"( 월 일 ~ 월 일)" 은 채울 칸이고, "계약체결일 ~ 정년"·"2026년 ~ 년 월 일" 처럼 한쪽이라도 낱말·숫자가 붙으면 잡는다
+ */
+function blankDateRange(m: RegExpMatchArray): string | null {
+  const at = m.index ?? 0, input = m.input ?? ""
+  const end = at + m[0].length
+  // 첫 갈래(물결표 앞 빈칸)만 이 꼴이 된다. 둘째 갈래는 뒤가 숫자다
+  if (!/[∼~～]$/.test(m[0])) return ""
+  const before = input.slice(Math.max(0, at - 2), at)
+  const after = input.slice(end, end + 8)
+  return /(?:^|[^\d가-힣A-Za-z])[년월일시분]$/.test(before) && /^[ \t]*[년월일시분](?![\d가-힣A-Za-z])/.test(after) ? null : ""
 }
 
 const WEEKDAYS = "일월화수목금토"
@@ -183,7 +221,8 @@ const RULES: LintRule[] = [
   // 시간 ─ 24시각제, 쌍점 붙여쓰기
   { code: "TIME_AMPM", severity: "error", pattern: /(오전|오후|아침|밤|낮)\s*\d{1,2}\s*시/g,
     message: "24시각제 숫자로 표기(오전/오후 사용 안 함)", suggest: "예) 09:00, 15:30" },
-  { code: "TIME_24H", severity: "warning", pattern: /(?<!\d)24\s*시(?!각)/g,
+  // "24시간"(기간: 24시간 운영·24시간 이내)·"24시각제"는 시각 24시가 아니다 (코퍼스 487건 적중 25건이 모두 "24시간")
+  { code: "TIME_24H", severity: "warning", pattern: /(?<!\d)24\s*시(?![각간])/g,
     message: "'24시'보다 다음 날 00:00 또는 '18:00까지' 권장", suggest: "예) 18:00" },
   { code: "TIME_COLON_SP", severity: "error", pattern: /\b\d{1,2}\s+:\s*\d{2}\b|\b\d{1,2}:\s+\d{2}\b/g,
     message: "시와 분 사이 쌍점은 양쪽을 붙여 씀", suggest: "예) 13:20" },
@@ -215,8 +254,9 @@ const RULES: LintRule[] = [
     message: "쌍점은 앞말에 붙이고 뒤는 한 칸 띄움", suggest: "예) 원장: 김갑동" },
   // ── 편람 보강 (v4.12.1) — pyhwpxlib Gongmun 검사·hwpx-skill gonmun_lint 대조로 빈 축 보충 ──
   // 금액 한글 병기 — 규정 시행규칙 제2조: 아라비아 숫자 다음 괄호 안에 한글로 적는다
-  // 한글 금액은 글자 묶음 사이에만 공백 — 공백 수량자가 겹치면 닫는 괄호 없는 긴 공백 줄에서 폭주했다(160칸 9.8초)
-  { code: "MONEY_HANGUL_MISMATCH", severity: "error", pattern: /금\s?(\d[\d,]*)원\s*[(（]\s*(?:금\s*)?([일이삼사오육칠팔구십백천만억조영]+(?:\s+[일이삼사오육칠팔구십백천만억조영]+)*)\s*원?\s*[)）]/g,
+  // 한글 금액은 글자 묶음 사이에만 공백. 공백 수량자가 겹치면 닫는 괄호 없는 긴 공백 줄에서 폭주했다(160칸 9.8초).
+  // 끝 "원" 앞뒤 공백도 "원" 과 한 묶음으로(\s*원?\s* 는 "원" 이 없으면 공백 둘이 맞닿아 6.4만 칸 2.2초)
+  { code: "MONEY_HANGUL_MISMATCH", severity: "error", pattern: /금\s?(\d[\d,]*)원\s*[(（]\s*(?:금\s*)?([일이삼사오육칠팔구십백천만억조영]+(?:\s+[일이삼사오육칠팔구십백천만억조영]+)*)(?:\s*원)?\s*[)）]/g,
     check: moneyHangulCheck, message: "병기한 한글 금액이 숫자와 다름" },
   { code: "MONEY_NO_HANGUL", severity: "warning", pattern: /금\d[\d,]*원(?![\s]*[(（])/g,
     message: "금액은 숫자 다음 괄호 안에 한글 병기", suggest: "예) 금113,560원(금일십일만삼천오백육십원)" },
@@ -233,13 +273,16 @@ const RULES: LintRule[] = [
   { code: "WEEKDAY_MISMATCH", severity: "error",
     pattern: /(?<![\d.])(\d{4})\.\s*(\d{1,2})\.\s*\d{1,2}\.?\s*\([월화수목금토일]\)\s*[∼~～\-–]\s*(?!\d{4}\.)(?:(\d{1,2})\.\s*)?(\d{1,2})\.?\s*\(([월화수목금토일])\)/g,
     check: weekdayRangeCheck, message: "기간 끝 날짜와 요일이 맞지 않음(연도는 앞 날짜)" },
+  // 서식 기입란의 빈 날짜 칸 "( 년 월 일 ~ 년 월 일)" 은 범위 표기가 아니다(blankDateRange, 서식 615건에서 이 꼴 16건)
   { code: "TILDE_SPACE", severity: "warning", pattern: /(?<=[\d.)일월년시분’'])[ \t]+[∼~～]|[∼~～][ \t]+(?=[\d'’])/g,
-    message: "물결표(∼) 앞뒤는 붙여 씀", suggest: "예) 2. 20.∼2. 24., 09:00∼18:00" },
+    check: blankDateRange, message: "물결표(∼) 앞뒤는 붙여 씀", suggest: "예) 2. 20.∼2. 24., 09:00∼18:00" },
   // 두음법칙 — 어두의 "년도·년간·년말…" 은 "연도·연간·연말" (숫자 뒤 '2026년도' 는 정상). 서식의
   // 기입란("    년도", "( 년간)", "2026 년도")과 셀 하나가 "년도" 뿐인 표 머리글은 어두가 아니라
-  // 빈칸 뒤 접미라 제외한다 (v4.12.2, 별지서식 실측 28건 전부 이 꼴·기안문 0건)
+  // 빈칸 뒤 접미라 제외한다 (v4.12.2, 별지서식 실측 28건 전부 이 꼴·기안문 0건).
+  // 앞 낱말이 수량 표현("몇 년간"·"50여 년간"·"십여 년간")이거나 영문 자리표시("n년도")면 '년'은 의존 명사라 어두가 아니다
+  // (코퍼스 487건 적중 3건이 모두 이 꼴). "수" 는 명사(학생 수)이기도 해서 기간 꼴 "수 년간·년차·년내" 만 뺀다("학생 수 년도별" 은 그대로)
   { code: "DUEUM_ERROR", severity: "warning",
-    pattern: /(?<![가-힣\d])(?<!\d[ \t]{1,3})(?<![(（>|][ \t]*)(?<![ \t][ \t])년(?:도별|도|간|말|초|차|세|내)(?![가-힣])(?![ \t]*(?:<\/t[dh]>|\|))/g,
+    pattern: /(?<![가-힣A-Za-z\d])(?<!\d[ \t]{1,3})(?<!(?:^|[^가-힣])몇[ \t]{1,3})(?!(?<=(?:^|[^가-힣])수[ \t]{1,3})년[간차내])(?<![\d십백천만]여[ \t]{1,3})(?<![(（>|][ \t]*)(?<![ \t][ \t])년(?:도별|도|간|말|초|차|세|내)(?![가-힣])(?![ \t]*(?:<\/t[dh]>|\|))/g,
     message: "어두의 '년'은 두음법칙에 따라 '연'으로 적음", suggest: "예) 연도, 연간, 연말, 연초" },
   // 외래어 표기 — 국립국어원 표기법 기준 흔한 오기 (사전 매칭)
   { code: "LOANWORD_ERROR", severity: "warning", pattern: LOANWORD_RE,
@@ -268,20 +311,48 @@ const RULES: LintRule[] = [
 ]
 
 /**
+ * 파싱한 마크다운의 백슬래시 이스케이프(역슬래시 + ASCII 구두점) 가운데 풀어 글자로 볼 것: 물결표 ~, 목록 머리 "2026\." 의 . ) 등.
+ * 규칙이 마크다운 문법으로 가려 보는 글자(강조 * _, 표 |, 태그 < >)는 이스케이프된 채 둔다: 풀면 가림 글자로 채운 "연장기한:\*\*\*" 의
+ * * 를 굵게 닫힘으로 보고 쌍점 띄어쓰기를 놓친다(코퍼스 13건)
+ */
+const MD_ESCAPE = /\\([!-)+-\/:;=?@\[-^\x60{}~])/g
+
+/** 파싱한 마크다운 한 줄의 이스케이프를 푼 글과, 푼 글 자리 → 원래 줄 자리. 이스케이프가 없으면 null */
+function unescapeLine(raw: string): { text: string; rawAt: (at: number) => number } | null {
+  if (!raw.includes("\\")) return null
+  /** 지운 역슬래시마다 그 뒤 글자가 푼 글에서 놓인 자리(오름차순) */
+  const shifted: number[] = []
+  const text = raw.replace(MD_ESCAPE, (_m, ch: string, off: number) => { shifted.push(off - shifted.length); return ch })
+  if (!shifted.length) return null
+  // 푼 글 자리 at 의 원래 자리 = at + (at 자리까지 지운 역슬래시 수)
+  const rawAt = (at: number): number => {
+    let lo = 0, hi = shifted.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (shifted[mid] <= at) lo = mid + 1
+      else hi = mid
+    }
+    return at + lo
+  }
+  return { text, rawAt }
+}
+
+/**
  * 텍스트(마크다운 포함) 표기법 검수. 마크다운 펜스 코드블록(``` ~ ```) 안은
  * 건너뛴다 — 코드·URL이 날짜/쌍점 규칙에 오탐되는 것 방지.
  * opts.document: 완성 원고 검사(문서 단위 규칙 포함). opts.parsed: HWPX·HWP 등을 파싱한 글 — 연속 공백이 접히고
- * 원문 굵게가 `**` 로 옮겨져 원고 전용 규칙("끝."·붙임 2타, 강조 남발)은 판정할 수 없다(원문 "붙임  … 1부.  끝." 이 한 칸)
+ * 원문 굵게가 `**` 로 옮겨져 원고 전용 규칙("끝."·붙임 2타, 강조 남발)은 판정할 수 없다(원문 "붙임  … 1부.  끝." 이 한 칸).
+ * parsed 글은 줄마다 마크다운 이스케이프(\~ \. 등, MD_ESCAPE)를 풀어 판정하고, column·match 는 원래 줄 기준으로 돌려준다
  */
-export function lintGongmunText(text: string, opts?: { document?: boolean; parsed?: boolean }): GongmunLintFinding[] {
+export function lintGongmunText(text: string, opts?: { document?: boolean; parsed?: boolean; refEnDash?: boolean }): GongmunLintFinding[] {
   const findings: GongmunLintFinding[] = []
   // 펜스는 같은 마커 종류(``` 또는 ~~~)로만 닫힌다 — 다른 마커 줄이 안쪽에 있어도
   // 조기에 열리거나 닫히지 않게 여는 마커 종류를 기억한다.
   let fenceMarker: string | null = null
   const lines = text.split(/\r?\n/)
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    const fence = line.match(/^\s*(```+|~~~+)/)
+    const raw = lines[i]
+    const fence = raw.match(/^\s*(```+|~~~+)/)
     if (fence) {
       const kind = fence[1][0]
       if (fenceMarker === null) fenceMarker = kind
@@ -289,18 +360,29 @@ export function lintGongmunText(text: string, opts?: { document?: boolean; parse
       continue
     }
     if (fenceMarker !== null) continue
-    const tableLine = /^\s*\|/.test(line) || /<t[dhr][\s>]/i.test(line)
+    const tableLine = /^\s*\|/.test(raw) || /<t[dhr][\s>]/i.test(raw)
+    // 파싱한 글은 원문 글자 ~ 등이 마크다운 이스케이프(\~)로 와서 "2026. 6. 1.(월) \~ 6. 5.(목)" 의 요일·물결표 규칙이 안 걸렸다.
+    // 이스케이프를 푼 글로 판정하고 위치·지적 글은 원래 줄 자리로 바꿔 돌려준다. 표 줄·펜스 판정은 원래 줄(글자 "\|" 로 시작하는 문단은 표가 아니다)
+    const esc = opts?.parsed ? unescapeLine(raw) : null
+    const line = esc ? esc.text : raw
     for (const r of RULES) {
       if (r.skipTable && tableLine) continue
       if (r.documentOnly && !opts?.document) continue
       if (r.rawSource && opts?.parsed) continue
       r.pattern.lastIndex = 0
       for (const m of line.matchAll(r.pattern)) {
+        // 광진구 보고서 관행: ※ 줄은 「※ 참고 사례 – 타 자치구 …」처럼 반각 줄표(–)로 앞뒤를 잇는다(사람이 쓴 견본 여러 건).
+        // opts.refEnDash 면 ※ 줄 안의 띄어 쓴 「 – 」만 허용하고 긴 줄표(—)는 그대로 잡는다
+        if (r.code === "AI_EM_DASH" && opts?.refEnDash && m[0] === "–" && /^[\s>|]*※/.test(line)
+          && /\s/.test(line[(m.index ?? 0) - 1] ?? "") && /\s/.test(line[(m.index ?? 0) + 1] ?? "")) continue
         const checked = r.check ? r.check(m) : undefined
         if (checked === null) continue
         const lead = m[0].trim() ? m[0].length - m[0].trimStart().length : 0
+        const start = (m.index ?? 0) + lead
+        const match = m[0].trim() || m[0]
         findings.push({
-          line: i + 1, column: (m.index ?? 0) + lead + 1, match: m[0].trim() || m[0], rule: r.code,
+          line: i + 1, column: (esc ? esc.rawAt(start) : start) + 1,
+          match: esc ? raw.slice(esc.rawAt(start), esc.rawAt(start + match.length - 1) + 1) : match, rule: r.code,
           severity: r.severity, message: r.message, suggest: (checked || undefined) ?? dictSuggest(r.code, m[0]) ?? r.suggest,
         })
       }
@@ -332,8 +414,8 @@ function dictSuggest(code: string, match: string): string | undefined {
 }
 
 /** 검수 결과를 사람이 읽는 경고 문자열 배열로 — generate 경고 채널(A2와 동일)용 */
-export function gongmunLintWarnings(text: string, limit: number = 10): string[] {
-  const findings = lintGongmunText(text)
+export function gongmunLintWarnings(text: string, limit: number = 10, opts?: { refEnDash?: boolean }): string[] {
+  const findings = lintGongmunText(text, opts)
   const shown = findings.slice(0, limit).map(
     (f) => `표기법 [${f.rule}] L${f.line} "${f.match}" — ${f.message}${f.suggest ? ` (${f.suggest})` : ""}`,
   )

@@ -19,7 +19,7 @@ import { normalizeGongmunPreset } from "./gongmun.js"
 /** 논리 구조를 검사하는 프리셋 — 보고서·계획서 계열. 기안문·통지·회의록·보도자료는 법정·관행 서식이 따로 있다 */
 export function usesLogicStructure(preset?: string): boolean {
   const p = normalizeGongmunPreset(preset)
-  return p === "report" || p === "plan" || p === "gaejosik" || p === "ministry" || p === "bangchim"
+  return p === "report" || p === "plan" || p === "gaejosik" || p === "ministry" || p === "bangchim" || p === "gwangjin"
 }
 
 type Role = "basis" | "status" | "problem" | "plan" | "exec" | "effect"
@@ -51,7 +51,8 @@ function headingText(raw: string): string | null {
   const md = /^#{2,6}\s+(.+)$/.exec(t)
   if (md) t = md[1]
   else if (/^□/.test(t)) t = t.slice(1)
-  else if (!/^(?:[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+\s*[.．]?|\d{1,2}\s*[.．])\s*[^\s\d]/.test(t) || /^\s/.test(raw)) return null
+  // 마침표와 그 뒤 공백을 한 묶음으로. "Ⅰ" 뒤 마침표 없는 긴 공백이면 \s*[.．]?\s* 의 공백 둘이 맞닿아 제곱이었다
+  else if (!/^(?:[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+\s*(?:[.．]\s*)?|\d{1,2}\s*[.．]\s*)[^\s\d]/.test(t) || /^\s/.test(raw)) return null
   t = t.replace(/\*\*|__/g, "").replace(/^\s*(?:[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+\s*[.．]?|(?:\d{1,2}|[가-하])\s*[.．)])\s*/, "").trim()
   // 장 이름은 짧은 명사구 — 문장(종결·쉼표 나열)이나 긴 줄은 □ 소제목 본문이다
   if (t.length < 2 || t.length > 24 || /[.。]$|다$|함$|음$|,/.test(t)) return null
@@ -178,7 +179,13 @@ export function lintLogicText(text: string): GongmunLintFinding[] {
   if (sections.length < 3) return findings
   const why = sections.filter((s) => has(s, "basis", "status", "problem"))
   const what = sections.filter((s) => has(s, "plan"))
-  const how = sections.filter((s) => has(s, "exec"))
+  // 「추진계획(안)」처럼 내용 장이라도 본문 표 머리에 시기·일정 열이 있으면 언제 하는지가 들어 있다(광진구 원페이퍼 실측 구성:
+  // 현황 → 추진개요 → 추진계획(안)[구분·시기·내용 표] → 기대효과)
+  // 머리 줄(바로 다음 줄이 |---| 구분선)만 본다: 자료 줄의 「일정 금액」·「기간제」 같은 말은 일정 열이 아니다
+  const SCHEDULE_HEAD = /^\s*\|(?=[^\n]*(?:시\s*기|일\s*정|기\s*간|추진\s*시기|추진\s*일정))/
+  const RULE_ROW = /^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$/
+  const scheduled = (s: Section) => s.body.some((b, i) => SCHEDULE_HEAD.test(b.text) && RULE_ROW.test(s.body[i + 1]?.text ?? ""))
+  const how = sections.filter((s) => has(s, "exec") || (has(s, "plan") && scheduled(s)))
   const effect = sections.filter((s) => has(s, "effect"))
   const at = (s: Section | undefined) => s?.line ?? 1
   const add = (line: number, match: string, rule: string, severity: "error" | "warning", message: string, suggest?: string) =>

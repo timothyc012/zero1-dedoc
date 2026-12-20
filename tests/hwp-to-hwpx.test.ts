@@ -45,8 +45,8 @@ function paragraph(text: string, runs: Array<[number, number]> = [[0, 0]], level
     rec(0x44, level + 1, cs), rec(0x45, level + 1, seg)])
 }
 
-/** 2×2 표 앵커 문단 */
-function table2x2(cells: string[][]): Buffer {
+/** 2×2 표 앵커 문단 — extra 는 글자 모양 다음에 둘 문단 레코드(영역 태그 등) */
+function table2x2(cells: string[][], extra: Buffer = Buffer.alloc(0)): Buffer {
   const anchor = Buffer.alloc(16)
   anchor.writeUInt16LE(0x0b, 0)
   anchor.write(" lbt", 2, "ascii")
@@ -69,7 +69,7 @@ function table2x2(cells: string[][]): Buffer {
   table.writeUInt16LE(2, 18)
   table.writeUInt16LE(2, 20)
   table.writeUInt16LE(1, 22) // 테두리
-  const parts = [rec(0x42, 0, header), rec(0x43, 1, text), rec(0x44, 1, Buffer.alloc(8)), rec(0x47, 1, ctrl), rec(0x4d, 2, table)]
+  const parts = [rec(0x42, 0, header), rec(0x43, 1, text), rec(0x44, 1, Buffer.alloc(8)), extra, rec(0x47, 1, ctrl), rec(0x4d, 2, table)]
   for (let r = 0; r < 2; r++) for (let c = 0; c < 2; c++) {
     const lh = Buffer.alloc(34)
     lh.writeUInt16LE(1, 0)
@@ -262,7 +262,7 @@ describe("hwpToHwpx — 합성 문서", () => {
     assert.equal(await config(rec(0x20, 0, track)), "60")
   })
 
-  it("같은 문단에 똑같은 쪽 번호 위치가 둘이면 한글처럼 하나만 쓴다", async () => {
+  it("같은 문단에 똑같은 쪽 번호 위치가 둘이면 한글처럼 둘 다 쓴다", async () => {
     /** 쪽 번호 위치 컨트롤(아래 가운데, 줄표) n 개 뒤 글 */
     const pageNumPara = (n: number, tail: string): Buffer => {
       const ch = Buffer.alloc(16)
@@ -281,8 +281,8 @@ describe("hwpToHwpx — 합성 문서", () => {
     }
     const xml = await sectionOf(await hwpToHwpx(buildHwp(Buffer.concat([pageNumPara(2, "첫 문단"), pageNumPara(1, "둘째 문단")]))))
     const pageNum = '<hp:ctrl><hp:pageNum pos="BOTTOM_CENTER" formatType="DIGIT" sideChar="-"/></hp:ctrl>'
-    assert.equal(xml.split(pageNum).length - 1, 2)
-    assert.ok(xml.includes(`<hp:run charPrIDRef="0">${pageNum}<hp:t>첫 문단</hp:t></hp:run>`), xml)
+    assert.equal(xml.split(pageNum).length - 1, 3)
+    assert.ok(xml.includes(`<hp:run charPrIDRef="0">${pageNum}${pageNum}<hp:t>첫 문단</hp:t></hp:run>`), xml)
     assert.ok(xml.includes(`<hp:run charPrIDRef="0">${pageNum}<hp:t>둘째 문단</hp:t></hp:run>`), xml)
   })
 
@@ -345,6 +345,49 @@ describe("hwpToHwpx — 합성 문서", () => {
       + `<hh:trackChange type="ParaShape" date="${utc(36)}" authorID="1" hide="0" id="2" parashapeID="0"/>`
       + `<hh:trackChange type="CharShape" date="${utc(36)}" authorID="1" hide="0" id="3" charshapeID="0"/></hh:trackChanges>`
       + '<hh:trackChangeAuthors itemCnt="1"><hh:trackChangeAuthor name="user" mark="1" id="1"/></hh:trackChangeAuthors></hh:refList>'), header)
+  })
+
+  it("본문(BodyText)에 지움 구간이 남은 변경 추적 문서 — HWP 로 읽어도 HWPX 로 옮겨 읽은 것처럼 지운 글을 빼고 경고를 낸다", async () => {
+    const range = (s: number, e: number): Buffer => { const d = Buffer.alloc(12); d.writeUInt32LE(s, 0); d.writeUInt32LE(e, 4); d.writeUInt32LE(((0x11 << 24) | 1) >>> 0, 8); return rec(0x46, 1, d) }
+    const body = Buffer.concat([paragraph("옛 제목새 제목"), range(0, 4), paragraph("본문 글")])
+    const withFlags = (flags: number): Uint8Array => {
+      const cfb = CFB.read(Buffer.from(buildHwp(body)), { type: "buffer" })
+      const fh = CFB.find(cfb, "/FileHeader")
+      const hdr = Buffer.from(fh.content)
+      hdr.writeUInt32LE(hdr.readUInt32LE(36) | flags, 36)
+      fh.content = hdr
+      return new Uint8Array(CFB.write(cfb, { type: "buffer" }) as Buffer)
+    }
+    const tracked = withFlags(1 << 14)
+    const fromHwp = await parse(tracked)
+    const fromHwpx = await parse(await hwpToHwpx(tracked))
+    assert.equal(fromHwp.markdown.trim(), "새 제목\n\n본문 글")
+    assert.equal(fromHwp.markdown, fromHwpx.markdown)
+    assert.ok(fromHwp.warnings?.some(w => w.code === "HIDDEN_TEXT_FILTERED"), JSON.stringify(fromHwp.warnings))
+    // 변경 추적 문서가 아니면 영역 태그를 지움으로 읽지 않는다 — 종전대로 글을 모두 낸다
+    assert.equal((await parse(withFlags(0))).markdown.trim(), "옛 제목새 제목\n\n본문 글")
+  })
+
+  it("변경 추적으로 지운 표 — HWP 로 읽어도 HWPX 로 옮겨 읽은 것처럼 표를 내지 않는다", async () => {
+    const range = (s: number, e: number): Buffer => { const d = Buffer.alloc(12); d.writeUInt32LE(s, 0); d.writeUInt32LE(e, 4); d.writeUInt32LE(((0x11 << 24) | 1) >>> 0, 8); return rec(0x46, 1, d) }
+    const tracked = (body: Buffer): Uint8Array => {
+      const cfb = CFB.read(Buffer.from(buildHwp(body)), { type: "buffer" })
+      const fh = CFB.find(cfb, "/FileHeader")
+      const hdr = Buffer.from(fh.content)
+      hdr.writeUInt32LE(hdr.readUInt32LE(36) | (1 << 14), 36)
+      fh.content = hdr
+      return new Uint8Array(CFB.write(cfb, { type: "buffer" }) as Buffer)
+    }
+    // 표 컨트롤 문자(위치 0~7)가 지움 구간 안 — 표째 지운 문서
+    const deleted = tracked(Buffer.concat([paragraph("남는 글"), table2x2([["가", "나"], ["다", "라"]], range(0, 8))]))
+    const fromHwp = await parse(deleted)
+    const fromHwpx = await parse(await hwpToHwpx(deleted))
+    assert.equal(fromHwp.markdown.trim(), "남는 글")
+    assert.equal(fromHwp.markdown, fromHwpx.markdown)
+    assert.ok(fromHwp.warnings?.some(w => w.code === "HIDDEN_TEXT_FILTERED"), JSON.stringify(fromHwp.warnings))
+    // 지움 구간이 표 앞 글자에서 끝나면 표는 남는다
+    const kept = await parse(tracked(Buffer.concat([paragraph("남는 글"), table2x2([["가", "나"], ["다", "라"]], range(8, 9))])))
+    assert.match(kept.markdown, /가/)
   })
 
   it("형광펜 끝은 끝 앞 글자의 run 에서 닫고, 문단 끝 run 에서 닫힌 것이면 그 run 에 빈 글 마디를 둔다", async () => {
@@ -678,5 +721,25 @@ describe("convertToHwpx engine — 한/글 자체 저장", () => {
     for (const must of ["$env:TEMP", "SetMessageBoxMode(0x2FFF1)", "suspendpassword:TRUE", "versionwarning:FALSE", "RegisterModule('FilePathCheckDLL'", "Visible = $false", "SaveAs($tmpOut, 'HWPX'"]) {
       assert.ok(script.includes(must), must)
     }
+  })
+})
+
+describe("hwpToHwpx — 저장한 한글 판", () => {
+  /** HwpSummaryInformation — 속성 하나(9번, VT_LPWSTR) */
+  const summary = (s: string): Buffer => {
+    const str = Buffer.from(s + "\u0000", "utf16le"), val = Buffer.alloc(8 + str.length)
+    val.writeUInt32LE(31, 0); val.writeUInt32LE(s.length + 1, 4); str.copy(val, 8)
+    const set = Buffer.alloc(16); set.writeUInt32LE(16 + val.length, 0); set.writeUInt32LE(1, 4); set.writeUInt32LE(9, 8); set.writeUInt32LE(16, 12)
+    const head = Buffer.alloc(48); head.writeUInt16LE(0xfffe, 0); head.writeUInt32LE(1, 24); head.writeUInt32LE(48, 44)
+    return Buffer.concat([head, set, val])
+  }
+  it("HwpSummaryInformation 9번(한글 판)을 version.xml appVersion 에 적고, 렌더는 그 판으로 읽는다", async () => {
+    const { hwpxAppMajor } = await import("../src/render/head-styles.js")
+    const ver = async (extra: Record<string, Buffer>) => (await JSZip.loadAsync(await hwpToHwpx(buildHwp(paragraph("본문"), Buffer.alloc(0), extra)))).file("version.xml")!.async("string")
+    const v = await ver({ "/\u0005HwpSummaryInformation": summary("12, 0, 0, 4204 WIN32LEWindows_10") })
+    assert.match(v, /application="kordoc" appVersion="12, 0, 0, 4204 WIN32LEWindows_10"/)
+    assert.equal(hwpxAppMajor(v), 12)
+    // 판을 모르면 종전대로 kordoc 판 — 렌더는 판을 모르는 문서(2024 규칙)
+    assert.equal(hwpxAppMajor(await ver({})), undefined)
   })
 })

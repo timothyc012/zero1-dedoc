@@ -7,7 +7,7 @@
  * 변환 행렬은 단정밀도로 줄여 소수 여섯째 자리까지.
  */
 
-import { Cur, type RecNode, readParamSet, subSet, el, escText, color, pick, bit, bits, BORDER_TYPES } from "./util.js"
+import { Cur, type RecNode, type ParamSet, readParamSet, subSet, el, escText, color, pick, bit, bits, BORDER_TYPES } from "./util.js"
 import { fillBrushXml } from "./header.js"
 import { TAG, paragraphsXml } from "./section.js"
 import { type ConvertContext, type ObjCommon, readObjCommon, objHeadAttrs, objPlacementXml, subListAttrs, listGroups, captionXml } from "./controls.js"
@@ -51,7 +51,11 @@ function readComponent(node: RecNode): Component {
     return el(name, v.map((x, i) => [`e${i + 1}`, num6(x)]))
   }
   let rendering = matrix("hc:transMatrix")
-  for (let i = 0; i < n; i++) rendering += matrix("hc:scaMatrix") + matrix("hc:rotMatrix")
+  // 쌍(행렬 둘, 96바이트)은 레코드에 걸친 것까지만 쓰고 레코드 밖 쌍은 건너뛴다. 0 행렬로 채워 쓰면 54바이트 레코드의 쌍 수 65,535 가
+  // 구역 XML 7MB 였다. 뒤 선·채우기를 읽는 자리는 쌍 수대로 그대로 민다
+  const pairs = Math.min(n, Math.ceil(Math.max(0, c.rest) / 96))
+  for (let i = 0; i < pairs; i++) rendering += matrix("hc:scaMatrix") + matrix("hc:rotMatrix")
+  c.skip(96 * (n - pairs))
   return { kind, offsetX, offsetY, groupLevel, orgW, orgH, curW, curH, flip, angle, cx, cy, rendering: `<hp:renderingInfo>${rendering}</hp:renderingInfo>`, rest: c }
 }
 
@@ -114,7 +118,10 @@ function drawTextXml(comp: RecNode, ctx: ConvertContext): string {
   const lastWidth = c.u32()
   // 글상자 연결(제 목록 id·다음 id) — 사슬의 글은 sectionXml 이 줄 나눔 정보대로 나눠 두었다. 이름 칸은 한글 저장본에서 늘 비어 있다
   const listId = c.u32()
-  const paras = (listId && ctx.linkedParas.get(listId)) || g.paras
+  // 사슬 몫은 한 번만 펼친다. 같은 목록 id 글상자가 제 몫 문단 안에 또 있으면 끝없이 펼쳐 호출 스택을 넘겼다
+  const linked = listId ? ctx.linkedParas.get(listId) : undefined
+  if (linked) ctx.linkedParas.delete(listId)
+  const paras = linked || g.paras
   return el("hp:drawText", [["lastWidth", lastWidth], ["name", ""], ["editable", 0]],
     el("hp:subList", subListAttrs(g.head.rec.data), paragraphsXml(paras, ctx))
     + el("hp:textMargin", [["left", l], ["right", r], ["top", t], ["bottom", b]]))
@@ -274,6 +281,25 @@ function oleXml(comp: RecNode, k: Component, head: Array<[string, string | numbe
   return `<hp:switch><hp:case hp:required-namespace="${CHART_NS}">${chartEl}</hp:case><hp:default>${ole}</hp:default></hp:switch>`
 }
 
+/**
+ * 매개변수 묶음 → hp:parameterset(묶음 안 묶음은 hp:listParam, 문자열은 hp:stringParam 원문 그대로). 한글 저장본에서 본 꼴만 쓴다 :
+ * 다른 종류의 항목(수·배열)이 있으면 null
+ */
+function paramSetXml(name: number, set: ParamSet, tag: "hp:parameterset" | "hp:listParam"): string | null {
+  const keys = Object.keys(set)
+  let inner = ""
+  for (const k of keys) {
+    const v = set[Number(k)]
+    if (typeof v === "string") inner += el("hp:stringParam", [["name", k]], escText(v))
+    else if (v && typeof v === "object" && !Array.isArray(v)) {
+      const x = paramSetXml(Number(k), v, "hp:listParam")
+      if (x === null) return null
+      inner += x
+    } else return null
+  }
+  return el(tag, [["cnt", keys.length], ["name", name]], inner)
+}
+
 /** 'gso ' 컨트롤 → 개체 요소 */
 export function gsoXml(node: RecNode, ctx: ConvertContext): string {
   const o = readObjCommon(node)
@@ -284,5 +310,8 @@ export function gsoXml(node: RecNode, ctx: ConvertContext): string {
   if (!comp) return ""
   const capIdx = node.kids.indexOf(comp)
   const cap = listGroups(node.kids.slice(0, capIdx))[0]
-  return shapeXml(comp, o, description, ctx, cap ? captionXml(cap, ctx) : "")
+  // 컨트롤 바로 아래(개체 요소 앞) 매개변수 묶음은 개체 요소 끝(설명·캡션 뒤)에 hp:parameterset 으로 둔다
+  const cd = node.kids.slice(0, capIdx).find(k => k.rec.tagId === TAG_CTRL_DATA)
+  const params = cd && cd.rec.data.length >= 2 ? paramSetXml(cd.rec.data.readUInt16LE(0), readParamSet(cd.rec.data, { o: 0 }), "hp:parameterset") ?? "" : ""
+  return shapeXml(comp, o, description, ctx, (cap ? captionXml(cap, ctx) : "") + params)
 }

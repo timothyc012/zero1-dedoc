@@ -47,6 +47,13 @@ export interface ScanParagraph {
    * 문단 매핑에 들지 않고, 달린 문단을 거쳐서만 고친다 (#240)
    */
   notes?: ScanParagraph[][]
+  /**
+   * 글이 모두 변경 추적 삭제 구간(deleteBegin~deleteEnd) 안인 문단. 파서는 최종본처럼 이 글을 내지 않으므로 패치·세션의 문단
+   * 매핑과 글 찾기 대상에서 뺀다 (삭제 표시된 표 deleted 와 같은 규칙, #287)
+   */
+  deleted?: boolean
+  /** 머리말·꼬리말 안 문단. 파서는 이 글을 본문 앞·뒤 블록으로 옮겨 내므로 그 블록만 이 문단을 고친다 */
+  pageText?: "header" | "footer"
 }
 
 /** 스캔된 표 셀 — 앵커 좌표와 셀 내부 문단 */
@@ -83,6 +90,8 @@ export interface ScanTable {
    */
   channel?: "heading" | "quote" | "skip"
   channelCell?: ScanCell
+  /** 변경 추적 삭제 구간(deleteBegin~deleteEnd) 안의 표. 파서는 최종본처럼 이 표를 내지 않으므로 패치 표 서수에서 뺀다 (#287) */
+  deleted?: boolean
 }
 
 /** 섹션 하나의 스캔 결과 */
@@ -117,10 +126,14 @@ export interface SpliceEdit {
 
 // ─── XML 텍스트 유틸 ─────────────────────────────────
 
+/** XML 1.0 이 받지 않는 글자: C0 제어문자(\t \n \r 빼고), U+FFFE·U+FFFF, 짝 없는 대리 쌍 반쪽 */
+const XML_ILLEGAL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
+
 /** XML 텍스트 노드 이스케이프 (속성 아님 — & < > 만).
- *  XML 1.0 불법 C0 제어문자는 제거한다(\t \n \r 보존) — 문서를 못 여는 손상 방지 */
+ *  XML 1.0 이 받지 않는 글자는 지운다(문서를 못 여는 손상 방지). 종전엔 C0 제어문자만 지워 채운 값의 U+FFFF·짝 없는 대리 쌍이
+ *  섹션 XML 을 깨뜨렸다 */
 export function escapeXmlText(text: string): string {
-  return text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
+  return text.replace(XML_ILLEGAL_RE, "")
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
@@ -268,13 +281,32 @@ export function scanSectionXml(xml: string, sectionIndex: number): SectionScan {
   const currentCtrlSub = (): OpenCtrlSub | null =>
     ctrlSubStack.length > 0 ? ctrlSubStack[ctrlSubStack.length - 1] : null
 
+  // 변경 추적 삭제 구간 깊이 — 파서 markDeletedObjects 와 같은 규칙: 짝 deleteEnd 가 없는 Id 의 deleteBegin 은 세지 않는다
+  // 삭제 끝 표지가 없는 구역은 훑지 않는다
+  const endedIds = new Set(xml.includes("deleteEnd") ? [...xml.matchAll(/<(?:[\w-]+:)?deleteEnd\b[^>]*?\bId="([^"]*)"/g)].map(x => x[1]) : [])
+  let deleteDepth = 0
+  // 문단마다 삭제 구간 밖·안 글자를 보았는지. 글이 모두 삭제 구간 안인 문단은 deleted (파서가 내지 않는 글)
+  const liveText = new Set<ScanParagraph>(), deadText = new Set<ScanParagraph>()
+  let lastTagEnd = 0
+
   TAG_RE.lastIndex = 0
   let m: RegExpExecArray | null
   while ((m = TAG_RE.exec(xml)) !== null) {
     const [full, closeName, openName, , selfClose] = m
+    // hp:t 안 글 조각(앞 태그 뒤 ~ 이 태그 앞)은 이 태그가 깊이를 바꾸기 전의 삭제 상태다
+    if (pendingT && m.index > lastTagEnd && /\S/.test(xml.slice(lastTagEnd, m.index))) (deleteDepth > 0 ? deadText : liveText).add(pendingT.para)
+    lastTagEnd = m.index + full.length
 
     // 주석/CDATA/PI/DOCTYPE
     if (closeName === undefined && openName === undefined) continue
+
+    if (openName !== undefined) {
+      const l = localOf(openName)
+      if (l === "deleteBegin") {
+        const id = getAttr(m[3] || "", "Id")
+        if (!id || endedIds.has(id)) deleteDepth++
+      } else if (l === "deleteEnd" && deleteDepth > 0) deleteDepth--
+    }
 
     if (closeName !== undefined) {
       // ── 닫는 태그 ──
@@ -298,6 +330,7 @@ export function scanSectionXml(xml: string, sectionIndex: number): SectionScan {
 
       if (local === "p") {
         const para = paraStack.pop()
+        if (para && deadText.has(para) && !liveText.has(para)) para.deleted = true
         if (para && para.kind === "excluded") {
           const sub = currentCtrlSub()
           if (sub && para.text.trim()) sub.texts.push(para.text)
@@ -411,6 +444,7 @@ export function scanSectionXml(xml: string, sectionIndex: number): SectionScan {
       const cls = classifyPara()
       para.kind = cls.kind
       if (cls.inTextbox) para.inTextbox = true
+      if (ctrlSubStack.length) para.pageText = ctrlSubStack[ctrlSubStack.length - 1].kind
       if (cls.kind === "excluded" && noteStack.length && directlyInNote()) noteStack[noteStack.length - 1].push(para)
       stack.push({ local, qname, contentStart })
       paraStack.push(para)
@@ -444,6 +478,7 @@ export function scanSectionXml(xml: string, sectionIndex: number): SectionScan {
       // 자기 자신 제외하고 판별
       stack.pop()
       table.topLevel = isTableTopLevel()
+      if (deleteDepth > 0) table.deleted = true
       stack.push({ local, qname, contentStart })
       tableStack.push(table)
       rowStack.push([])
@@ -502,8 +537,11 @@ export function scanSectionXml(xml: string, sectionIndex: number): SectionScan {
 }
 
 /** 속성 문자열에서 값 추출 */
+/** 속성 이름마다 정규식 하나 (칸마다 새로 지으면 6만 칸 구역에서 0.03초) */
+const ATTR_RE = new Map<string, RegExp>()
 function getAttr(attrsRaw: string, name: string): string | undefined {
-  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`)
+  let re = ATTR_RE.get(name)
+  if (!re) ATTR_RE.set(name, (re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`)))
   const m = attrsRaw.match(re)
   return m ? (m[1] ?? m[2]) : undefined
 }
@@ -925,8 +963,21 @@ export function changedLinesegRemovalSplices(xml: string, edits: SpliceEdit[]): 
       stack.push({ dirty: false })
     }
   }
-  const claimed = edits.filter(e => e.end > e.start)
-  return out.filter(ls => !claimed.some(c => ls.start >= c.start && ls.end <= c.end))
+  // 편집 범위에 통째로 든 캐시 빼기: 편집을 시작 순으로 놓고 "시작이 캐시 시작 이하인 편집들의 끝 최댓값"을 이분 탐색으로 본다.
+  // 종전엔 캐시마다 편집 목록 전체를 훑어 편집 수 제곱(문단 32,000개 고친 패치 3.1초)이었다. 판정은 같다
+  const claimed = edits.filter(e => e.end > e.start).sort((a, b) => a.start - b.start)
+  if (!claimed.length) return out
+  const maxEnd: number[] = []
+  for (const c of claimed) maxEnd.push(Math.max(c.end, maxEnd.length ? maxEnd[maxEnd.length - 1] : 0))
+  return out.filter(ls => {
+    let lo = 0, hi = claimed.length // 시작이 ls.start 보다 큰 첫 편집
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (claimed[mid].start <= ls.start) lo = mid + 1
+      else hi = mid
+    }
+    return lo === 0 || maxEnd[lo - 1] < ls.end
+  })
 }
 
 /**

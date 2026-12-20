@@ -7,7 +7,8 @@ import { DOMParser } from "../xml/dom.js"
 import { localName } from "../shared/xml.js"
 import { readZipEntry } from "../hwpx/parser-shared.js"
 import { stripDtd } from "../utils.js"
-import { readRels, resolvePart } from "./sheet-charts.js"
+import { firstRead, readRels, resolvePart, type SheetPartReads } from "./sheet-charts.js"
+import { decodeXstring } from "./xstring.js"
 import type { MemoNote } from "../types.js"
 
 /** "B12" → [행, 열] (0부터) */
@@ -27,7 +28,7 @@ const textOf = (el: Element): string => {
       if (c.nodeType !== 1) continue
       const n = localName(c as Element)
       if (n === "rPh") continue
-      if (n === "t") out += (c as Element).textContent ?? ""
+      if (n === "t") out += decodeXstring((c as Element).textContent ?? "")
       else walk(c as Element)
     }
   }
@@ -35,11 +36,13 @@ const textOf = (el: Element): string => {
   return out.replace(/\r\n?/g, "\n").trim()
 }
 
-export async function sheetComments(zip: JSZip, sheetPath: string, rows: Map<number, string[]>): Promise<MemoNote[]> {
+export async function sheetComments(zip: JSZip, sheetPath: string, rows: Map<number, string[]>, reads?: SheetPartReads): Promise<MemoNote[]> {
   const out: MemoNote[] = []
   for (const rel of (await readRels(zip, sheetPath)).filter(r => /\/comments$/.test(r.type))) {
-    const file = zip.file(resolvePart(sheetPath, rel.target))
-    if (!file) continue
+    const path = resolvePart(sheetPath, rel.target)
+    const file = zip.file(path)
+    // 관계 여럿이 같은 메모 파트를 가리키면 한 번만(관계마다 같은 메모를 다시 냈다)
+    if (!file || !firstRead(reads, "comments", path)) continue
     const doc = new DOMParser().parseFromString(stripDtd(await readZipEntry(file, "text")), "text/xml")
     const authors = [...doc.getElementsByTagName("*")].filter(e => localName(e) === "author").map(e => (e.textContent ?? "").trim())
     for (const c of [...doc.getElementsByTagName("*")].filter(e => localName(e) === "comment")) {

@@ -24,6 +24,8 @@
 import { RULES, RULE_PRIORITY, labelsBefore, labelsIn, type Ctx, type Match, type Variant } from "./redact-rules.js"
 import { maskModelSpan, modelAddressOk } from "./redact-name-address.js"
 import type { ModelSpan } from "./redact-model.js"
+import { redactKeepMatcher, type RedactKeep } from "./redact-keep.js"
+import { headerLookup, isIdHead } from "./redact-table.js"
 
 export type RedactRule =
   | "rrn" | "phone" | "email" | "card" | "account" | "passport" | "driver" | "brn" | "crn" | "ip" | "name" | "address"
@@ -41,6 +43,8 @@ export interface RedactHit {
 export interface RedactTextResult {
   text: string
   hits: RedactHit[]
+  /** keep 을 줬을 때: 걸렸지만 남길 글이라 가리지 않은 곳 수 */
+  kept?: number
 }
 
 export interface RedactOptions {
@@ -54,6 +58,8 @@ export interface RedactOptions {
    * 이미 잡은 곳과 겹치면 버린다. 사전 룰은 남은 곳에서 그대로 돈다(합집합)
    */
   modelSpans?: readonly ModelSpan[]
+  /** 가리지 않고 남길 글(기관 대표번호·담당 공무원 이름 등). 비교 규칙은 redact-keep.ts (두 글자 미만은 무시) */
+  keep?: readonly string[]
 }
 
 /**
@@ -77,20 +83,28 @@ export const ALL_REDACT_RULES: readonly RedactRule[] = [...DEFAULT_REDACT_RULES,
 const DASHES = new Set([0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xfe58, 0xfe63, 0xff0d, 0x2500, 0x2501, 0x3161, 0x30fc])
 const SPACES = new Set([0x00a0, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x202f, 0x3000])
 
+// 가운뎃점 모양: 한글 자판의 아래아(ㆍ)와 일본어·유니코드 가운뎃점. 전화 구분자로 쓴다(010ㆍ2345ㆍ6789)
+const DOTS = new Set([0x318d, 0x30fb, 0x2027, 0xff65, 0x22c5])
+
 /** 탐지용 그림자 문자열 — 모든 치환이 UTF-16 1단위 → 1단위라 오프셋이 원문과 같다 */
 export function normalizeForDetect(text: string): string {
+  // 바꿀 글자가 없으면 글자마다 문자열을 잇지 않는다(가리기 재검사가 33MB 구역 글을 통째로 넘긴다). 바꿀 글자가 있으면 바뀌지 않은 구간은 통째로 잇는다
   let out = ""
-  let changed = false
+  let from = 0
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i)
+    // 바꿀 글자는 모두 U+00A0 이상이다
+    if (c < 0xa0) continue
     let r = c
     if (c >= 0xff01 && c <= 0xff5e) r = c - 0xfee0 // 전각 ASCII(！~～) → 반각
     if (DASHES.has(c)) r = 0x2d
     else if (SPACES.has(c)) r = 0x20
-    if (r !== c) changed = true
-    out += r === c ? text[i] : String.fromCharCode(r)
+    else if (DOTS.has(c)) r = 0xb7
+    if (r === c) continue
+    out += text.slice(from, i) + String.fromCharCode(r)
+    from = i + 1
   }
-  return changed ? out : text
+  return from === 0 ? text : out + text.slice(from)
 }
 
 /**
@@ -126,6 +140,11 @@ function assertMaskChar(maskChar: string): void {
 }
 
 const NO_CTX: ReadonlySet<Ctx> = new Set()
+
+/** 구분자 없는 번호가 밑줄로 영숫자와 이어졌나 ("0212340201_20v1" 같은 코드의 마디) */
+const codeJoined = (norm: string, start: number, end: number): boolean =>
+  (norm[end] === "_" || norm[start - 1] === "_") && /^[0-9A-Za-z]+$/.test(norm.slice(start, end))
+    && (/^_+[0-9A-Za-z]/.test(norm.slice(end, end + 12)) || /[0-9A-Za-z]_+$/.test(norm.slice(Math.max(0, start - 12), start)))
 
 /** 나열 구분자 — 앞 값과 이 값 사이가 이것뿐이면 같은 라벨 아래 목록이다 ("계좌 110-…, 110-…") */
 const LIST_SEP_RE = /^\s{0,2}(?:[,;/·、]|및|또는)?\s{0,2}$/
@@ -184,9 +203,11 @@ function detect(
               // 인명·주소는 번호 룰 뒤에 돌아(RULE_PRIORITY) 여기서 앞 값으로 잡히지 않는다
               if (prev) c = prev.rule === "email" ? prev.ctx() : new Set<Ctx>([...prev.ctx(), prev.rule as Ctx])
             }
-            if (c.size === 0 && headerAt) {
-              const h = headerAt(start)
-              if (h) c = labelsIn(normalizeForDetect(h))
+            const h = headerAt?.(start)
+            if (h) {
+              // 열 머리가 번호 종류를 이름으로 말하면 왼쪽 칸 글("국민은행 | M12345678")에 라벨이 있어도 함께 본다
+              if (c.size === 0) c = labelsIn(normalizeForDetect(h))
+              else if (isIdHead(h)) c = new Set<Ctx>([...c, ...labelsIn(normalizeForDetect(h))])
             }
             cached = c
           }
@@ -201,7 +222,7 @@ function detect(
             return best
           },
         }
-        if ((v.needs && !ctx().has(v.needs)) || (v.ok && !v.ok(x))) { retry(); continue }
+        if ((v.needs && !ctx().has(v.needs)) || (v.ok && !v.ok(x)) || (codeJoined(norm, start, end) && !ctx().has(rule as Ctx))) { retry(); continue }
         const masked = maskMatch(text.slice(start, end), norm, start, x, v, maskChar)
         if (!withModel) {
           occupied.push({ start, end, ctx, rule })
@@ -229,6 +250,11 @@ function detect(
   return hits.sort((a, b) => a.index - b.index)
 }
 
+/** 글 한 단위 탐지(redactText 와 같음). headerAt: 글 자리 → 그 칸의 열 머리 글 (칸 글을 이어 볼 때, redact-cells.ts) */
+export function detectPlain(text: string, rules: readonly RedactRule[], maskChar: string, headerAt?: (index: number) => string | undefined): RedactHit[] {
+  return detectWithout(text, invisibleRanges(text), rules, maskChar, headerAt)
+}
+
 function applyHits(text: string, hits: readonly RedactHit[]): string {
   let out = ""
   let cursor = 0
@@ -250,89 +276,14 @@ export function redactText(text: string, options?: RedactOptions): RedactTextRes
   const maskChar = options?.maskChar ?? "●"
   assertMaskChar(maskChar)
   const rules = options?.rules ?? DEFAULT_REDACT_RULES
-  if (text === "" || rules.length === 0) return { text, hits: [] }
-  const hits = detect(text, rules, maskChar, undefined, options?.modelSpans)
-  return { text: applyHits(text, hits), hits }
+  const keep = redactKeepMatcher(options?.keep)
+  if (text === "" || rules.length === 0) return { text, hits: [], ...(keep ? { kept: 0 } : {}) }
+  const found = detectWithout(text, invisibleRanges(text), rules, maskChar, undefined, options?.modelSpans)
+  const hits = keep ? withoutKept(text, invisibleRanges(text), found, keep) : found
+  return { text: applyHits(text, hits), hits, ...(keep ? { kept: found.length - hits.length } : {}) }
 }
 
-// ─── 마크다운 표 머리글 문맥 ──────────────────────────
-
-/** GFM 행의 셀 경계(이스케이프 안 된 파이프) 위치 */
-function pipePositions(line: string): number[] {
-  const out: number[] = []
-  for (let i = 0; i < line.length; i++) {
-    if (line[i] === "|" && line[i - 1] !== "\\") out.push(i)
-  }
-  return out
-}
-
-const isGfmRow = (l: string): boolean => /^\s*\|.*\|\s*$/.test(l)
-const isGfmSep = (l: string): boolean => /^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$/.test(l)
-
-interface HtmlCell { start: number; end: number; col: number; span: number; text: string }
-
-/** HTML 표 행 한 줄의 셀 목록 (colspan 반영 열 번호) */
-function htmlCells(line: string): HtmlCell[] {
-  const out: HtmlCell[] = []
-  let col = 0
-  for (const m of line.matchAll(/<t([dh])\b([^>]*)>([\s\S]*?)<\/t\1>/gi)) {
-    const span = Math.max(1, Number(m[2].match(/colspan="?(\d+)/i)?.[1] ?? 1))
-    out.push({ start: m.index as number, end: (m.index as number) + m[0].length, col, span, text: m[3].replace(/<[^>]*>/g, " ") })
-    col += span
-  }
-  return out
-}
-
-/**
- * 줄 번호 → (줄 내 오프셋 → 열 머리글 텍스트). GFM 표는 첫 행, HTML 표는 첫 <tr> 을 머리글로 본다
- * (병합·중첩 표에서는 근사 — 인라인 라벨이 없을 때만 쓰이는 보조 문맥).
- */
-function tableHeaderContext(lines: string[]): Map<number, (offset: number) => string | undefined> {
-  const out = new Map<number, (offset: number) => string | undefined>()
-  for (let i = 0; i < lines.length; i++) {
-    // GFM
-    if (isGfmRow(lines[i]) && i + 1 < lines.length && isGfmSep(lines[i + 1])) {
-      const head = lines[i]
-      const hp = pipePositions(head)
-      const headers = hp.slice(0, -1).map((p, k) => head.slice(p + 1, hp[k + 1]))
-      let j = i + 2
-      for (; j < lines.length && isGfmRow(lines[j]); j++) {
-        const rp = pipePositions(lines[j])
-        out.set(j, (off) => {
-          let k = -1
-          for (const p of rp) { if (p < off) k++; else break }
-          return k >= 0 ? headers[k] : undefined
-        })
-      }
-      i = j - 1
-      continue
-    }
-    // HTML — 표 시작 줄부터 </table> 까지, 첫 <tr> 이 머리글
-    if (/<table\b/i.test(lines[i])) {
-      let headers: HtmlCell[] | null = null
-      let depth = 0
-      for (let j = i; j < lines.length; j++) {
-        depth += (lines[j].match(/<table\b/gi) ?? []).length
-        if (/<tr\b/i.test(lines[j]) && depth === 1) {
-          const cells = htmlCells(lines[j])
-          if (!headers) headers = cells
-          else if (cells.length > 0) {
-            const hdr = headers
-            out.set(j, (off) => {
-              const c = cells.find((x) => off >= x.start && off < x.end)
-              if (!c) return undefined
-              const h = hdr.find((x) => c.col >= x.col && c.col < x.col + x.span)
-              return h?.text
-            })
-          }
-        }
-        depth -= (lines[j].match(/<\/table>/gi) ?? []).length
-        if (depth <= 0) { i = j; break }
-      }
-    }
-  }
-  return out
-}
+// ─── 마크다운 인라인 표지 (표 머리글 문맥은 redact-table.ts) ──
 
 /**
  * 인라인 서식 표지 — 굵게·취소선·밑줄/HTML 강조 태그·백슬래시 이스케이프. 번호 한가운데 끼어도
@@ -372,38 +323,90 @@ export function mdMarkerRanges(line: string): Array<[number, number]> {
   return out.sort((a, b) => a[0] - b[0])
 }
 
-/** 마크다운 한 줄 탐지 — 인라인 표지를 지운 사본에서 찾아 원문 오프셋·마스킹으로 되돌린다 */
+/**
+ * 폭 없는 글자: 폭 없는 빈칸·이음·끊음(U+200B~200D), 방향 표지(U+200E·200F·202A~202E·2066~2069), 낱말 잇기·보이지 않는
+ * 연산자(U+2060~2064), 줄 나눔 권고 붙임표(U+00AD), 몽골어 모음 구분(U+180E), 바이트 순서 표지(U+FEFF).
+ * 번호·전자우편 한가운데 끼면("010-1234-" + U+200B + "5678") 어느 룰에도 안 걸려서, 뺀 사본에서 찾고 자리·가림은 원문으로 되돌린다
+ */
+const INVISIBLE_RE = new RegExp("[" + [[0xad], [0x180e], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x2069], [0xfeff]]
+  .map((r) => r.map((c) => String.fromCharCode(c)).join("-")).join("") + "]", "g")
+
+/** 폭 없는 글자 범위 [시작, 끝), 오름차순 */
+function invisibleRanges(text: string): Array<[number, number]> {
+  const out: Array<[number, number]> = []
+  for (const m of text.matchAll(INVISIBLE_RE)) out.push([m.index as number, (m.index as number) + 1])
+  return out
+}
+
+/** 마크다운 한 줄 탐지: 인라인 표지·폭 없는 글자를 지운 사본에서 찾아 원문 오프셋·마스킹으로 되돌린다 */
 function detectMarkdownLine(
   line: string, rules: readonly RedactRule[], maskChar: string, headerAt?: (index: number) => string | undefined,
   modelSpans?: readonly ModelSpan[],
 ): RedactHit[] {
-  const markers = mdMarkerRanges(line)
+  const markers = [...mdMarkerRanges(line), ...invisibleRanges(line)].sort((a, b) => a[0] - b[0])
+  return detectWithout(line, markers, rules, maskChar, headerAt, modelSpans)
+}
+
+/**
+ * 남길 글을 뺀 걸린 곳. 탐지처럼 표지·폭 없는 글자(markers)를 지운 글로 맞댄다: 마크다운 "010-98**76-5431**" 의 걸린 글에는 굵게 표지가
+ * 끼어 남길 번호와 다르게 보였는데, 파일 글에는 표지가 없어 파일은 남기고 본문은 가렸다(재검사가 그것을 잔존으로 셌다)
+ */
+function withoutKept(line: string, markers: ReadonlyArray<[number, number]>, hits: RedactHit[], keep: RedactKeep): RedactHit[] {
+  if (markers.length === 0) return hits.filter((h) => !keep(line.slice(h.index, h.index + h.length), line, h.index))
+  let clean = ""
+  const at: number[] = new Array(line.length + 1).fill(-1)
+  let cursor = 0
+  for (const [ms, me] of markers) {
+    if (me <= cursor) continue
+    for (let i = cursor; i < Math.max(cursor, ms); i++) { at[i] = clean.length; clean += line[i] }
+    cursor = Math.max(cursor, me)
+  }
+  for (let i = cursor; i < line.length; i++) { at[i] = clean.length; clean += line[i] }
+  return hits.filter((h) => {
+    let start = -1, value = ""
+    for (let i = h.index; i < h.index + h.length; i++) if (at[i] >= 0) { if (start < 0) start = at[i]; value += line[i] }
+    return start < 0 || !keep(value, clean, start)
+  })
+}
+
+/** 글 한 단위(redactText 와 같은 탐지)에서 걸린 곳 가운데 남길 글을 뺀다: 파일 안 글 단위 탐지(redact-scrub findPii)용 */
+export function dropKeptHits(text: string, hits: RedactHit[], keep: RedactKeep): RedactHit[] {
+  return withoutKept(text, invisibleRanges(text), hits, keep)
+}
+
+/** 범위(오름차순·겹치지 않음)를 지운 사본에서 찾아 원문 오프셋·마스킹으로 되돌린다. 지운 글자는 가린 결과에도 그대로 남는다 */
+function detectWithout(
+  line: string, markers: ReadonlyArray<[number, number]>, rules: readonly RedactRule[], maskChar: string,
+  headerAt?: (index: number) => string | undefined, modelSpans?: readonly ModelSpan[],
+): RedactHit[] {
   if (markers.length === 0) return detect(line, rules, maskChar, headerAt, modelSpans)
   let clean = ""
   const map: number[] = []
   let cursor = 0
   const keep = (to: number): void => {
-    for (let i = cursor; i < to; i++) { clean += line[i]; map.push(i) }
+    clean += line.slice(cursor, to)
+    for (let i = cursor; i < to; i++) map.push(i)
   }
   for (const [ms, me] of markers) {
     keep(ms)
     cursor = me
   }
   keep(line.length)
-  // 모델 스팬도 표지를 지운 사본 좌표로 옮긴다 (스팬 안 표지는 빠지고 양 끝은 남은 글자로 맞춘다)
+  // 모델 스팬도 표지를 지운 사본 좌표로 옮긴다 (스팬 안 표지는 빠지고 양 끝은 남은 글자로 맞춘다).
+  // map 은 오름차순이라 양 끝을 이분 찾기로: 스팬마다 map 을 처음부터 훑으면 스팬 수 × 글 길이였다(80만 자·스팬 8천 개 7배)
   let cleanSpans: ModelSpan[] | undefined
   if (modelSpans?.length) {
     cleanSpans = []
+    // map[k] >= x 인 첫 k
+    const lowerBound = (x: number): number => {
+      let lo = 0, hi = map.length
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (map[mid] < x) lo = mid + 1; else hi = mid }
+      return lo
+    }
     for (const s of modelSpans) {
-      let a = -1
-      let b = -1
-      for (let k = 0; k < map.length; k++) {
-        if (map[k] < s.index) continue
-        if (map[k] >= s.index + s.length) break
-        if (a < 0) a = k
-        b = k + 1
-      }
-      if (a >= 0) cleanSpans.push({ ...s, index: a, length: b - a })
+      const a = lowerBound(s.index)
+      const b = lowerBound(s.index + s.length)
+      if (a < b) cleanSpans.push({ ...s, index: a, length: b - a })
     }
   }
   const hits = detect(clean, rules, maskChar, headerAt ? (i) => headerAt(map[i] ?? i) : undefined, cleanSpans)
@@ -429,26 +432,42 @@ export function redactMarkdown(markdown: string, options?: RedactOptions): Redac
   assertMaskChar(maskChar)
   const rules = options?.rules ?? DEFAULT_REDACT_RULES
   const lines = markdown.split("\n")
-  const headers = tableHeaderContext(lines)
+  const headerAt = headerLookup(markdown)
   const hits: RedactHit[] = []
+  const keep = redactKeepMatcher(options?.keep)
+  let kept = 0
   const spans = options?.modelSpans
+  // 스팬을 시작 자리 차례로 한 번 훑는다: 줄마다 스팬 전체를 거르면 줄 수 × 스팬 수였다.
+  // active = 이 줄 끝 앞에서 시작해 아직 안 끝난 스팬의 원래 순번. 줄 안 차례는 원래 순서 그대로(detect 는 먼저 온 스팬이 자리를 차지한다)
+  // (index 가 NaN 인 스팬은 종전에도 어느 줄에도 들지 않았다. 정렬에 넣으면 뒤 스팬의 차례를 막는다)
+  const order = spans ? spans.map((_, k) => k).filter((k) => !Number.isNaN(spans[k].index)).sort((a, b) => spans[a].index - spans[b].index) : []
+  let next = 0
+  let active: number[] = []
   let offset = 0
-  const outLines = lines.map((line, i) => {
+  const outLines = lines.map((line) => {
     if (line.includes("data:image/") || line === "" || rules.length === 0) {
       offset += line.length + 1
       return line
     }
     // 문서 오프셋의 모델 스팬을 이 줄 좌표로 (줄을 넘는 스팬은 줄마다 잘린 조각으로)
     const lineEnd = offset + line.length
-    const lineSpans = spans?.filter((s) => s.index < lineEnd && s.index + s.length > offset)
-      .map((s) => {
+    let lineSpans: ModelSpan[] | undefined
+    if (spans) {
+      while (next < order.length && spans[order[next]].index < lineEnd) active.push(order[next++])
+      active = active.filter((k) => spans[k].index + spans[k].length > offset)
+      lineSpans = active.slice().sort((a, b) => a - b).map((k) => {
+        const s = spans[k]
         const a = Math.max(s.index, offset)
         return { ...s, index: a - offset, length: Math.min(s.index + s.length, lineEnd) - a }
       })
-    const lineHits = detectMarkdownLine(line, rules, maskChar, headers.get(i), lineSpans)
+    }
+    const base = offset
+    const found = detectMarkdownLine(line, rules, maskChar, (at) => headerAt(base + at), lineSpans)
+    const lineHits = keep && found.length ? withoutKept(line, [...mdMarkerRanges(line), ...invisibleRanges(line)].sort((a, b) => a[0] - b[0]), found, keep) : found
+    kept += found.length - lineHits.length
     for (const h of lineHits) hits.push({ ...h, index: h.index + offset })
     offset += line.length + 1
     return applyHits(line, lineHits)
   })
-  return { text: outLines.join("\n"), hits }
+  return { text: outLines.join("\n"), hits, ...(keep ? { kept } : {}) }
 }

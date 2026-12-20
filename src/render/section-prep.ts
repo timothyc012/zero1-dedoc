@@ -1,0 +1,251 @@
+/**
+ * 구역 DOM 을 짜기 전에 손보는 것 — 한 파일에 든 여러 구역 가르기, 종이·단 기준 크기 바꾸기, 쓸 수 없는 최상위 조판 캐시 알아보기.
+ * svg-render 의 구역 렌더(renderSectionToPages)와 HWPX 읽기(renderHwpxInternal)가 쓴다
+ */
+
+import { findChildByLocalName } from "../hwpx/parser-shared.js"
+import { ln, elements, num, findFirst, buildPara, measureTableHeight } from "./para-model.js"
+import type { PageGeom } from "./svg-content.js"
+import { maxOf } from "./layout.js"
+import { imagePixelCount } from "../qr.js"
+import { MAX_PIXELS } from "../image/transcode.js"
+
+/**
+ * 구역 파일 하나에 구역 정의(secPr)가 든 최상위 문단이 여럿이면 그 문단마다 새 구역으로 가른다 — 한 구역 스트림에 구역 나누기를 거듭한 HWP
+ * (문단마다 구역 정의·구역 나누기 비트)를 HWPX 로 바꾸면 한 파일에 secPr 이 여럿 남는다. 한컴 PDF: 수식 문단 넷이 각자 새 구역이라 4쪽(첫 구역 정의만 봐 1쪽에 겹쳤다)
+ */
+export function splitSectionParts(root: Element): Element[] {
+  const kids = Array.from(root.childNodes as unknown as Node[])
+  const starts = kids.map((n, i) => (n.nodeType === 1 && i > 0 && ln(n as Element) === "p" && kids.slice(0, i).some(k => k.nodeType === 1 && ln(k as Element) === "p") &&
+    elements(n as Element).some(r => ln(r) === "run" && elements(r).some(c => ln(c) === "secPr")) ? i : -1)).filter(i => i >= 0)
+  if (!starts.length) return [root]
+  const parts: Element[] = [root]
+  for (const [k, at] of starts.entries()) {
+    const part = root.cloneNode(false) as unknown as Element
+    for (const n of kids.slice(at, starts[k + 1] ?? kids.length)) part.appendChild(n)
+    parts.push(part)
+  }
+  return parts
+}
+
+/**
+ * 크기를 종이·쪽·단·문단 대비로 적은 개체(sz widthRelTo·heightRelTo 가 ABSOLUTE 가 아님)는 값이 0.01% 단위 비율이다 — HWPUNIT 로 바꿔 둔다.
+ * 한컴 PDF: 종이 기준 42520·22238 그림이 종이 너비 425%·높이 222%(1871pt)로 찍혀 그 그림과 뒤 빈 문단이 각각 새 쪽(3쪽).
+ * 그대로 읽으면 150×78mm 그림이 돼 세 문단이 한 쪽에 들었다. 문단 기준은 단 폭으로 잰다
+ */
+export function absoluteSizes(root: Element, g: PageGeom): void {
+  const nCol = Math.max(1, num(findFirst(root, "colPr"), "colCount", 1))
+  const colW = (g.BODY_W - (nCol - 1) * num(findFirst(root, "colPr"), "sameGap", 0)) / nCol
+  const base: Record<string, Record<string, number>> = {
+    width: { PAPER: g.PW, PAGE: g.BODY_W, COLUMN: colW, PARA: colW },
+    height: { PAPER: g.PH, PAGE: g.BODY_H, COLUMN: g.BODY_H, PARA: g.BODY_H },
+  }
+  for (const sz of Array.from(root.getElementsByTagName("*") as unknown as Element[])) {
+    if (ln(sz) !== "sz") continue
+    for (const dim of ["width", "height"] as const) {
+      const ref = base[dim][sz.getAttribute(`${dim}RelTo`) ?? "ABSOLUTE"]
+      if (!ref) continue
+      sz.setAttribute(dim, String(Math.round(num(sz, dim) * ref / 10000)))
+      sz.setAttribute(`${dim}RelTo`, "ABSOLUTE")
+    }
+  }
+}
+
+/** 최상위 문단 캐시가 쓸 수 없는지 — 쪽 나누기 없이 vertpos 0 인 문단이 셋 이상 잇달고, 그 앞 문단들 높이 합이 본문 높이 절반 이하 */
+export function staleTopCache(root: Element, BODY_H: number): boolean {
+  if (BODY_H <= 0) return false
+  let run = 0, sum = 0
+  for (const p of elements(root)) {
+    if (ln(p) !== "p") continue
+    const lsa = findChildByLocalName(p, "linesegarray")
+    const segs = lsa ? elements(lsa).filter(e => ln(e) === "lineseg") : []
+    if (!segs.length) continue
+    const v = num(segs[0], "vertpos")
+    if (v !== 0 || p.getAttribute("pageBreak") === "1" || p.getAttribute("columnBreak") === "1") { run = 0; sum = 0; continue }
+    if (run >= 2 && sum <= BODY_H / 2) return true
+    const last = segs[segs.length - 1]
+    // 글자처럼 놓은 개체가 줄보다 크면(종이 기준 크기 그림 — 줄 높이는 원래 크기로 저장된다) 개체 높이로 센다: 쪽을 넘는 그림 문단은 쪽 하나를 채운다
+    const tallest = maxOf(elements(p).flatMap(r => ln(r) === "run" ? elements(r) : [])
+      .filter(o => findChildByLocalName(o, "pos")?.getAttribute("treatAsChar") === "1").map(o => num(findChildByLocalName(o, "sz"), "height")), 0)
+    sum += Math.max(num(last, "vertpos") + num(last, "vertsize") + num(last, "spacing"), tallest)
+    run++
+  }
+  return false
+}
+
+/** 최상위 줄이 쪽으로 되돌아가지 않고 본문 높이를 넘는 자리까지 이어지는 캐시 — 한컴 저장본은 쪽마다 0 부터 다시 센다(쪽 바닥을 넘친 줄은
+ *  쪽마다 한 줄 몫이다). 본문 높이를 넘는 줄이 연달아 셋이면 쪽 좌표가 아니다(한컴이 아닌 도구가 1600 씩 늘려 적은 캐시 — 1쪽에 1740pt 까지 그렸다) */
+export function overrunTopCache(root: Element, BODY_H: number): boolean {
+  if (BODY_H <= 0) return false
+  let over = 0
+  for (const p of elements(root)) {
+    if (ln(p) !== "p") continue
+    const lsa = findChildByLocalName(p, "linesegarray")
+    for (const sg of lsa ? elements(lsa) : []) if (ln(sg) === "lineseg") { over = num(sg, "vertpos") > BODY_H ? over + 1 : 0; if (over >= 3) return true }
+  }
+  return false
+}
+
+/**
+ * 조판 캐시가 쪽 절대 좌표로 적혔는지 — 왼 여백 자리 이후에서 시작해 본문 폭을 넘는 최상위 줄이 셋 이상이고 줄의 1/5 이상.
+ * 본문 기준 캐시의 줄은 본문 폭 안이다(쪽 기준으로 적은 문서: 줄 시작 7090·9185 = 왼 여백 6750 + 들여쓰기, 줄 끝 54110 > 본문 폭 47800)
+ */
+export function absoluteTopCache(root: Element, ML: number, BODY_W: number): boolean {
+  let tot = 0, over = 0
+  for (const p of elements(root)) {
+    if (ln(p) !== "p") continue
+    const lsa = findChildByLocalName(p, "linesegarray")
+    for (const sg of lsa ? elements(lsa) : []) {
+      if (ln(sg) !== "lineseg" || num(sg, "horzsize") <= 0) continue
+      tot++
+      const hp = num(sg, "horzpos")
+      if (hp >= ML - 500 && hp + num(sg, "horzsize") > BODY_W + 500) over++
+    }
+  }
+  return over >= 3 && over * 5 >= tot
+}
+
+/**
+ * 구역 끝의 빈 문단만 든 쪽은 찍지 않는다(한컴 PDF: 쪽 나누기 걸린 빈 끝 문단이 있는 서식 14개가 그 쪽 없이 끝난다). 글·개체가 있는
+ * 마지막 쪽(이어지는 표 포함)까지만 두고, 그 뒤 빈 문단은 그 쪽에 남긴다. 다만 쪽 나누기 없이 그 쪽 줄이 넘쳐 넘어간 빈 문단은 그 쪽을 찍는다 —
+ * 그 쪽 줄(글자처럼 놓은 개체 포함)이 본문 안에 들고, 줄 끝에 빈 문단 줄을 더하면 본문을 넘을 때(한컴 PDF: 본문 67918 에 든 인라인 표 66698 뒤
+ * 빈 문단 → 2쪽, 가운데 구역 끝 줄 64860 뒤 빈 문단 → 빈 쪽 다음 구역. 본문보다 큰 인라인 표 76123 뒤 → 1쪽, 쪽 높이 떠 있는 표 뒤에 저장 vertpos 0
+ * 으로 넘어간 빈 문단 → 그 쪽 없이 다음 구역: 쪽마다 표 하나인 구역 열 15 → 10쪽). 가운데 구역의 나누기 문단 쪽은 찍는다(편람 양면 간지)
+ * 쪽 수를 돌려준다(줄인 쪽에 든 빈 문단은 마지막 쪽으로 옮긴다)
+ */
+export function trimTrailingBlankPages(root: Element, paraSegPages: Map<Element, number[]>, nPages: number, tableEndPage: number, BODY_H: number, lastSection: boolean): number {
+  let lastContent = -1
+  for (const p of elements(root)) {
+    if (ln(p) !== "p") continue
+    const pg = paraSegPages.get(p)
+    if (!pg?.length) continue
+    const pm = buildPara(p)
+    if (pm.objs.length || pm.chars.some(c => c.ch.trim() !== "" || !!c.ctrlText)) lastContent = maxOf(pg, lastContent)
+  }
+  const contentOnly = lastContent
+  lastContent = Math.max(lastContent, tableEndPage)
+  const trail = elements(root).filter(p => ln(p) === "p" && (paraSegPages.get(p) ?? []).some(x => x > lastContent))
+  const breaks = trail.some(p => p.getAttribute("pageBreak") === "1" || p.getAttribute("columnBreak") === "1")
+  let keepTrail = !lastSection && breaks
+  // 쪽 나누기 빈 끝 문단도 앞 쪽 내용이 본문 위 40% 안에서 끝났으면(개체 바닥 포함) 그 쪽을 찍는다 — 한컴 PDF: 쪽 나누기 제목 문단(본문 70014 의
+  // 15000~22508, 32%) 뒤 쪽 나누기 빈 문단이 빈 쪽(미주 문서는 그 쪽에 미주). 서식 표가 47% 이상 채운 법령 서식 여섯은 그 쪽 없이 끝난다
+  if (!keepTrail && lastSection && trail.length && trail[0].getAttribute("pageBreak") === "1" && lastContent >= 0 && nPages - 1 > lastContent && tableEndPage <= contentOnly) {
+    let bottom = 0
+    for (const p of elements(root)) {
+      if (ln(p) !== "p") continue
+      const pg = paraSegPages.get(p)
+      if (!pg?.includes(lastContent)) continue
+      const pm = buildPara(p)
+      pm.segs.forEach((sg, k) => {
+        if (pg[k] !== lastContent) return
+        let h = sg.textheight
+        for (const o of pm.objs) {
+          const pos = findChildByLocalName(o.el, "pos"), oh = Math.max(o.height, o.tag === "tbl" ? measureTableHeight(o.el) : 0)
+          // 종이·쪽 기준 개체는 정렬대로 — 아래 정렬은 본문 바닥, 가운데는 쪽 가운데(한컴 PDF: 종이 가운데 판권 표 뒤 쪽 나누기 빈 문단 쪽 없음)
+          const rel = pos?.getAttribute("vertRelTo") ?? "PARA", va = pos?.getAttribute("vertAlign") ?? "TOP"
+          if (!o.inline && rel !== "PARA") { bottom = Math.max(bottom, va === "BOTTOM" ? BODY_H : va === "CENTER" ? (BODY_H + oh) / 2 : num(pos, "vertOffset") + oh); continue }
+          h = Math.max(h, o.inline ? o.height : num(pos, "vertOffset") + oh)
+        }
+        bottom = Math.max(bottom, sg.vertpos + h)
+      })
+    }
+    keepTrail = bottom <= BODY_H * 0.4
+  }
+  if (!keepTrail && trail.length && lastContent >= 0 && nPages - 1 > lastContent && tableEndPage <= contentOnly && trail[0].getAttribute("pageBreak") !== "1") {
+    let fits = true, lineEnd = 0, oversized = false
+    for (const p of elements(root)) {
+      if (ln(p) !== "p") continue
+      const pg = paraSegPages.get(p)
+      if (!pg?.includes(lastContent)) continue
+      const pm = buildPara(p)
+      pm.segs.forEach((sg, k) => {
+        if (pg[k] !== lastContent) return
+        let h = sg.textheight
+        for (const o of pm.objs) if (o.inline) h = Math.max(h, o.height)
+        if (sg.vertpos + h > BODY_H) fits = false
+        lineEnd = Math.max(lineEnd, sg.vertpos + h + (sg.spacing ?? 0))
+      })
+      // 글자처럼 놓은 그림 같은 개체가 본문 높이보다 크면 그 쪽을 혼자 채운다(넘친 아래는 잘린다): 뒤 빈 문단은 다음 쪽에 찍힌다
+      // (한컴 PDF: 본문 65764 보다 큰 187217 그림 문단 뒤 빈 문단이 빈 3쪽). 표는 쪽을 넘어 갈리므로 뺀다(한 쪽 법령 서식 표)
+      if (pm.objs.some(o => o.inline && o.tag !== "tbl" && o.height > BODY_H)) oversized = true
+    }
+    keepTrail = (fits && lineEnd + (buildPara(trail[0]).segs[0]?.textheight ?? 0) > BODY_H) || oversized
+  }
+  if (lastContent >= 0 && nPages - 1 > lastContent && !keepTrail) {
+    for (const p of trail) paraSegPages.set(p, paraSegPages.get(p)!.map(x => Math.min(x, lastContent)))
+    nPages = lastContent + 1
+  }
+  return nPages
+}
+
+/** 구역 하나의 페이지 지오메트리 (HWPUNIT) */
+export function readSectionGeom(root: Element): PageGeom {
+  const pagePr = findFirst(root, "pagePr")
+  const margin = pagePr ? findChildByLocalName(pagePr, "margin") : null
+  let PW = num(pagePr, "width", 59528), PH = num(pagePr, "height", 84188)
+  // 용지 방향 — width/height는 용지 원방향(세로) 치수로 저장되고 landscape="NARROWLY"가
+  // 가로(90° 회전)를 뜻한다(WIDELY=세로). 무시하면 가로 문서의 오른쪽이 잘린다
+  // (실측: 가로 A4 문서 lineseg 줄폭 78520 = 84188 − 좌우마진, 세로폭 59528 초과).
+  if (pagePr?.getAttribute("landscape") === "NARROWLY" && PW < PH) {
+    const t = PW; PW = PH; PH = t
+  }
+  // 제본 여백(gutter) — 왼쪽(LEFT_ONLY·맞쪽 홀수 쪽) 또는 위(TOP_BOTTOM)에 더해 본문을 줄인다
+  // (한컴 PDF: 왼쪽 5669 + 제본 500 문서의 본문 그림 x 61.7pt, 저장 줄 폭 47688 = 59528 − 5669×2 − 500 을 4 단위로)
+  const gutterType = pagePr?.getAttribute("gutterType") ?? "LEFT_ONLY", gutter = num(margin, "gutter", 0)
+  const gL = gutterType === "TOP_BOTTOM" ? 0 : gutter, gT = gutterType === "TOP_BOTTOM" ? gutter : 0
+  const ML = num(margin, "left", 8504) + gL
+  const MT = num(margin, "top", 5668) + num(margin, "header", 0) + gT
+  const BODY_H = PH - MT - num(margin, "bottom", 4252) - num(margin, "footer", 0)
+  const BODY_W = PW - ML - num(margin, "right", 8504)
+  // 맞쪽 — 짝수 쪽은 좌우 여백이 바뀐다(제본 여백은 안쪽 = 짝수 쪽 오른쪽). 한컴 PDF: 왼쪽 7086·오른쪽 14173 교재의 짝수 쪽 그림이 70.9pt 오른쪽
+  const mirrorDx = gutterType === "LEFT_RIGHT" ? num(margin, "right", 8504) - ML : 0
+  return { PW, PH, ML, MT, BODY_W, BODY_H, ...(mirrorDx ? { mirrorDx } : {}) }
+}
+
+/**
+ * XML 요소 깊이가 maxDepth 를 넘는 요소를 뺀다(뺐으면 true). 파서(section-walker)도 같은 깊이 MAX_XML_DEPTH 에서 자른다.
+ * 묶음 개체·표·글상자가 수만 겹인 문서는 그리기·다시 짜기의 재귀(칸·글상자 안 흐름, 묶음 개체)가 호출 스택을 넘어 렌더 전체가 실패했다.
+ * 손으로 쌓는 스택으로 한 번 훑는다
+ */
+export function pruneDeepElements(root: Element, maxDepth: number): boolean {
+  let cut = false
+  const stack: Array<[Element, number]> = [[root, 0]]
+  while (stack.length) {
+    const [el, d] = stack.pop()!
+    for (const ch of elements(el)) {
+      if (d >= maxDepth) { el.removeChild(ch); cut = true }
+      else stack.push([ch, d + 1])
+    }
+  }
+  return cut
+}
+
+/**
+ * 그림 머리에 적힌 화소 수가 limit 을 넘으면 경고 글, 아니면 undefined. PNG IHDR·JPEG SOF·BMP 는 imagePixelCount,
+ * BMP 옛 머리(12바이트, 16비트 가로·세로)와 GIF 논리 화면은 여기서 읽는다
+ */
+export function pixelLimitWarning(name: string, bytes: Uint8Array, limit: number): string | undefined {
+  const le16 = (i: number) => bytes[i] | (bytes[i + 1] << 8)
+  const px = bytes.length >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 ? le16(6) * le16(8)
+    : bytes.length >= 22 && bytes[0] === 0x42 && bytes[1] === 0x4d && le16(14) === 12 && le16(16) === 0 ? le16(18) * le16(20)
+    : imagePixelCount(bytes)
+  if (px <= limit) return undefined
+  // 기본 상한에서는 압축 크기에 걸맞은 실제 사진은 그린다: 사진은 화소 100개당 1바이트를 넘게 쓰고(코퍼스 보도자료 5,937만·1억 2,402만
+  // 화소 JPEG 가 0.03·0.1바이트), 폭탄은 그보다 훨씬 작다(48KB 에 4억 화소 1비트 PNG). 직접 준 maxImagePixels 는 그대로 지킨다
+  if (limit === MAX_PIXELS && px <= DENSE_PHOTO_MAX_PIXELS && bytes.length * 100 >= px) return undefined
+  return `이미지 ${name} 화소 ${Math.round(px / 10_000)}만: 한도 ${Math.round(limit / 10_000)}만 초과로 생략`
+}
+
+/** 압축 크기가 화소 수에 걸맞은 사진이어도 넘으면 빼는 화소 수 */
+const DENSE_PHOTO_MAX_PIXELS = 300_000_000
+
+/** BinData 그림의 MIME — 확장자, 없으면 머리 바이트로 */
+export function sniffMime(name: string, bytes: Uint8Array): string {
+  const lower = name.toLowerCase()
+  if (lower.endsWith(".png") || (bytes.length > 4 && bytes[0] === 0x89 && bytes[1] === 0x50)) return "image/png"
+  if (lower.endsWith(".bmp") || (bytes.length > 2 && bytes[0] === 0x42 && bytes[1] === 0x4d)) return "image/bmp"
+  if (lower.endsWith(".gif") || (bytes.length > 3 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46)) return "image/gif"
+  if (lower.endsWith(".svg")) return "image/svg+xml"
+  if (bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg"
+  return "image/jpeg"
+}

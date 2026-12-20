@@ -22,19 +22,26 @@
  */
 
 import JSZip from "jszip"
-import { isLabelCell, isColumnHeaderRow, isSubLabelBeside, isDatePlaceholder, isItemHead } from "./recognize.js"
+import { isLabelCell, isColumnHeaderRow, isSubLabelBeside, isNameSubLabel, isDatePlaceholder, isItemHead } from "./recognize.js"
+import { processChartRows } from "./process-chart.js"
+import { keepReason, isBlankSlot, isGroupHeadBelow, settleKept, type Kept } from "./keep.js"
 import { fillClickHereInXml } from "./click-here.js"
 import { KordocError, precheckZipSize } from "../utils.js"
-import { normalizeLabel, findMatchingKey, normalizeValues, resolveUnmatched, isForeignLabel as isForeignLabelCell, ANNOTATION_BLANK_RE, fillInCellPatterns, scanInlineSegments, matchInlineSegment, clampSegmentEnd, padInsertion, ValueCursor, type FillValue , type FillInput } from "./match.js"
+import { normalizeLabel, labelBase, findMatchingKey, normalizeValues, resolveUnmatched, isForeignLabel as isForeignLabelCell, ANNOTATION_BLANK_RE, fillInCellPatterns, scanInlineSegments, matchInlineSegment, clampSegmentEnd, padInsertion, cellValueSlot, isAllLabelRow, settleOverwrites, settleLeftover, ValueCursor, type FillValue , type FillInput, type Overwrite } from "./match.js"
 import type { FormField } from "../types.js"
+
+/** 이름표 칸 안 번호 자리 「(증) 제      호」: 제와 호 사이 빈칸 */
+const NUMBER_SLOT_RE = /^(\s*(?:\S.*?\s)?제)(\s+)호\s*$/
 import {
   scanSectionXml, buildParagraphSplices, buildRangeSplices, applySplices, paraTText, paraTextPureT,
-  changedLinesegRemovalSplices,
+  changedLinesegRemovalSplices, findElementEnd, decodeXmlEntities, paraTCharMap, buildMappedRangeSplices,
   type ScanParagraph, type ScanCell, type ScanTable, type SectionScan, type SpliceEdit,
 } from "../roundtrip/source-map.js"
 import { patchZipEntries } from "../roundtrip/zip-patch.js"
 import { refreshHwpxPreview } from "../roundtrip/preview-text.js"
 import { readZipEntry } from "../hwpx/parser-shared.js"
+import { charPrBook, type CharPrBook } from "../roundtrip/char-pr.js"
+import { styleSplice, runOpenAt, EMPH_SUP, EMPH_SUB, EMPH_SCRIPT, type InsertStyle } from "../roundtrip/inline-edit.js"
 
 /** 채우기 결과 */
 export interface HwpxFillResult {
@@ -58,6 +65,8 @@ interface ParaEditLedger {
   filledIdx: number[]
   /** 이 문단 편집과 연결된 매칭 키 — splice 실패 시 unmatched 복원용 */
   matchKeys: string[]
+  /** 빈 값 칸에 쓸 때 글자 색을 맞출 이름표 글자 모양 id (빈 run 에 숨은 색은 서식에 보이지 않는다) */
+  colorFrom?: string
 }
 
 /**
@@ -91,9 +100,19 @@ export async function fillHwpx(
   const warnings: string[] = []
   const normalizedValues = normalizeValues(values, warnings)
   const cursor = new ValueCursor(normalizedValues)
+  // 글자 모양 책: 첨자 run 을 읽어 체크 상자·이름표 옆 첨자 주석을 IR 처럼 태그로 보고, 첨자 run 자리에 쓴 값은 첨자 아닌 글자 모양으로
+  const headerName = zip.file("Contents/header.xml") ? "Contents/header.xml" : Object.keys(zip.files).find(n => /header\.xml$/i.test(n))
+  const headerXml = headerName ? await readZipEntry(zip.file(headerName)!, "text") : undefined
+  const book = headerXml !== undefined ? charPrBook(headerXml) : undefined
+  /** 새 값은 첨자 비트만 끈 글자 모양으로 (그 밖 run 서식은 그대로) */
+  const plainValue = (n: number): InsertStyle | undefined => book && {
+    flags: new Array<number>(n).fill(0), known: EMPH_SCRIPT, flagsOf: id => book.flagsOf(id), variant: (id, f) => book.variant(id, f),
+  }
   const matchedLabels = new Set<string>()
   /** splice 실패 회수를 위해 null 자리표시 허용 — 마지막에 filter */
   const filled: Array<FormField | null> = []
+  /** 같은 칸을 뒤 키가 다시 써서 filled 에서 뺀 기록 */
+  const overwrites: Overwrite[] = []
   /** splice 실패로 회수된 키 / 성공 적용된 키 — unmatched 복원 판단용 */
   const failedKeys = new Set<string>()
   const succeededKeys = new Set<string>()
@@ -122,6 +141,23 @@ export async function fillHwpx(
   }
 
   const scans = sectionPaths.map((p, si) => scanSectionXml(sectionXmls.get(p)!, si))
+  // 문서에 이름이 꼭 같은 칸·인라인 이름표가 있는 키는 앞부분 맞춤을 하지 않는다 (52차). 모든 섹션을 먼저 훑는다
+  for (let si = 0; si < scans.length; si++) {
+    const xml = sectionXmls.get(sectionPaths[si])!
+    const inline = (p: ScanParagraph): string[] =>
+      scanInlineSegments(paraTText(p, xml) ?? p.text).flatMap(seg => (seg.extLabel !== undefined ? [seg.label, seg.extLabel] : [seg.label]))
+    for (const table of collectAllTables(scans[si])) {
+      for (const row of table.rows) {
+        for (const cell of row) {
+          const paras = cell.paragraphs.filter(p => !p.inTextbox)
+          cursor.addDocLabels([paras.map(p => paraTText(p, xml) ?? p.text).join(""), ...paras.flatMap(inline)])
+        }
+      }
+    }
+    for (const para of [...scans[si].bodyParagraphs, ...scans[si].excludedParagraphs]) cursor.addDocLabels(inline(para))
+  }
+  /** 덮지 않아 넣지 못한 자리 (keepReason) */
+  const kept: Kept[] = []
   // 문서 어딘가에 제 칸(표 라벨 칸·인라인 "라벨:")이 있는 스칼라 키는 어노테이션 빈칸 "(전화번호: )" 으로 채우지 않는다.
   // 법령 서식은 설계자·시공자·감리자 칸마다 "(전화번호: )" 를 두어 신고인 전화번호가 남의 칸 네 곳에 들어갔다 (착공신고서)
   const annotationSkip = new Set<string>()
@@ -132,7 +168,7 @@ export async function fillHwpx(
         for (const cell of row) {
           const t = cell.paragraphs.filter(p => !p.inTextbox).map(p => paraTText(p, xml) ?? p.text).join("")
           if (!isLabelCell(t) || ANNOTATION_BLANK_RE.test(t)) continue // 어노테이션 빈칸 칸 자신은 제 칸이 아니다
-          const key = findMatchingKey(normalizeLabel(t), cursor)
+          const key = findMatchingKey(normalizeLabel(t), cursor, t)
           if (key !== undefined && !cursor.isArray(key)) annotationSkip.add(key)
         }
       }
@@ -165,9 +201,35 @@ export async function fillHwpx(
      *  문단 경계 구분자 없이 연결 */
     const cellLabelText = (cell: ScanCell): string =>
       cell.paragraphs.filter(p => !p.inTextbox).map(p => matchText(p)).join("")
+    /** 값 자리 판정용 칸 문단 글 (keepReason) */
+    const cellLines = (cell: ScanCell): string[] => cell.paragraphs.filter(p => !p.inTextbox).map(p => matchText(p))
+    /** 칸의 양식 선택 상자·라디오 단추 이름. 글이 개체에만 있어 칸 글로는 빈칸으로 보인다: 종전엔 상자 옆에 값을 덧붙였다("☐ 공개☐ 비공개공개") */
+    const formBoxes = (cell: ScanCell): string[] => cell.tables.length ? [] : cell.paragraphs.filter(p => !p.inTextbox).flatMap(p =>
+      [...xml.slice(p.start, findElementEnd(xml, p.start)).matchAll(/<(?:\w+:)?(?:checkBtn|radioBtn)\b((?:"[^"]*"|[^">])*)>/g)].map(m => decodeXmlEntities(/\bcaption="([^"]*)"/.exec(m[1])?.[1] ?? "").trim()))
+    /**
+     * 첨자 run 글을 <sup>·<sub> 로 감싼 글(IR 글과 같은 표기)과 그 좌표 → t-도메인 좌표. 인셀 패턴·인라인 이름표가 "□<sup>주</sup>신규"·
+     * "신청인<sup>1)</sup>:" 의 첨자 주석을 가린다(종전엔 "□주신규"·"신청인1):" 로 읽어 못 채웠다). 첨자 run 이 없거나 엔티티 문단이면 null
+     */
+    const scripted = (p: ScanParagraph): { text: string; raw: (i: number) => number } | null => {
+      if (!book || paraTText(p, xml) === null) return null
+      let text = "", n = 0, any = false
+      const at: number[] = []
+      for (const t of p.tRanges) {
+        if (t.selfClosing || t.contentEnd <= t.contentStart) continue
+        const id = /\bcharPrIDRef="(\d{1,10})"/.exec(runOpenAt(xml, p.start, t.contentStart)?.tag ?? "")?.[1]
+        const f = id !== undefined ? book.flagsOf(id) ?? 0 : 0
+        const kind = f & EMPH_SUP ? "sup" : f & EMPH_SUB ? "sub" : ""
+        const put = (s: string, raw: boolean): void => { for (let i = 0; i < s.length; i++) { at.push(n); text += s[i]; if (raw) n++ } }
+        if (kind) { any = true; put(`<${kind}>`, false) }
+        put(xml.slice(t.contentStart, t.contentEnd), true)
+        if (kind) put(`</${kind}>`, false)
+      }
+      return any ? { text, raw: i => (i < at.length ? at[i] : n) } : null
+    }
 
     // 표 수집 — 문서 순서 DFS (중첩표 + 머리말 등 ctrl 내부 고아 표 포함)
     const allTables = collectAllTables(scan)
+    const process = processChartScan(scan, cellLabelText)
     for (const [i, t] of [...allTables].sort((a, b) => a.start - b.start).entries()) tableNo.set(t, tableBase + i)
     tableBase += allTables.length
     /** 값을 쓴 칸의 격자 좌표 — 칸 주소가 없으면 스캔 순번으로 */
@@ -180,7 +242,8 @@ export async function fillHwpx(
       for (const [ri, row] of table.rows.entries()) {
         for (const [ci, cell] of row.entries()) {
           for (const para of cell.paragraphs) {
-            const text = matchText(para)
+            const tagged = scripted(para)
+            const text = tagged?.text ?? matchText(para)
             const result = fillInCellPatterns(text, cursor, matchedLabels, blockedLabels, annotationSkip)
             if (!result) continue
             const l = led(para)
@@ -192,7 +255,9 @@ export async function fillHwpx(
             let eo = text.length
             let en = newT.length
             while (eo > s && en > s && text[eo - 1] === newT[en - 1]) { eo--; en-- }
-            l.ranges.push({ start: s, end: eo, replacement: newT.slice(s, en) })
+            l.ranges.push(tagged
+              ? { start: tagged.raw(s), end: tagged.raw(eo), replacement: newT.slice(s, en).replace(/<\/?su[bp]>/g, "") }
+              : { start: s, end: eo, replacement: newT.slice(s, en) })
             patternApplied.add(cell)
             for (const m of result.matches) {
               l.filledIdx.push(filled.length)
@@ -204,13 +269,60 @@ export async function fillHwpx(
       }
     }
 
+    /** 값 칸 쓰기 (전략 1·2, 나중 쓰기 우선은 v3.0 replaceCellText 와 같다). 앞서 이 칸에 쓴 값은 덮이므로 그 기록을 filled 에서 빼
+     *  overwrites 로 옮긴다. 칸 끝 날인·단위와 칸 안 이름표는 두고 값 자리만 바꾼다 (cellValueSlot) */
+    /** 칸에 보이는 첫 글의 글자 모양 id */
+    const shownCharPr = (cell: ScanCell): string | undefined => {
+      for (const p of cell.paragraphs) {
+        if (p.inTextbox) continue
+        const t = p.tRanges.find(r => !r.selfClosing && xml.slice(r.contentStart, r.contentEnd).trim())
+        if (t) return /\bcharPrIDRef="(\d{1,10})"/.exec(runOpenAt(xml, p.start, t.contentStart)?.tag ?? "")?.[1]
+      }
+      return undefined
+    }
+    const writeCell = (cell: ScanCell, value: string, record: FormField, labelCell?: ScanCell): void => {
+      for (const p of cell.paragraphs) {
+        const l = ledger.get(p)
+        if (!l) continue
+        for (const idx of l.filledIdx) {
+          const prev = filled[idx]
+          if (prev) overwrites.push({ prev, by: record })
+          filled[idx] = null
+        }
+        l.fullText = undefined
+        l.colorFrom = undefined
+        l.ranges = []
+        l.filledIdx = []
+        l.matchKeys = []
+      }
+      const lines = cell.paragraphs.filter(p => !p.inTextbox && matchText(p).trim())
+      const slot = lines.length === 1 ? cellValueSlot(matchText(lines[0])) : null
+      if (slot) {
+        const l = led(lines[0])
+        l.ranges.push({ start: slot.start, end: slot.end, replacement: slot.fill(value) })
+        l.filledIdx.push(filled.length)
+        l.matchKeys.push(record.key!)
+      } else {
+        const l0 = led(cell.paragraphs[0])
+        l0.fullText = value
+        // 빈 칸의 빈 run 에 서식에서 보이지 않던 색(파랑·빨강)이 남은 공개 서식이 있다(별지 268개 중 33개): 값은 이름표 글자 색으로
+        if (lines.length === 0 && labelCell) l0.colorFrom = shownCharPr(labelCell)
+        l0.filledIdx.push(filled.length)
+        l0.matchKeys.push(record.key!)
+        for (let k = 1; k < cell.paragraphs.length; k++) led(cell.paragraphs[k]).fullText = ""
+      }
+      filled.push(record)
+    }
+
     const isForeignLabel = (text: string): boolean => isForeignLabelCell(text, cursor)
     const laterOk = (key: string, current: string): boolean => cursor.laterOk(key, current)
     const markFirst = (key: string, current: string): void => cursor.markFirst(key, current)
     /** 칸 안 라벨(법령 서식 "건축주"·"전화번호" 넓은 칸): 옆이 값 칸이 아니면 라벨 칸 안, 라벨 뒤에 값을 적는다.
      *  스칼라는 첫 등장만 (설계자·시공자 칸의 같은 라벨은 남의 칸) */
     const fillInLabelCell = (table: ScanTable, cell: ScanCell, labelText: string, key: string, rowIdx: number, colIdx: number): void => {
-      if (cell.colSpan < 2) return
+      // 넓은 칸(두 칸 이상)이거나 행의 오른쪽 끝 칸: 「인적사항」 옆 「성명(법인명 또는 사업자명)」처럼 이름만 있는 끝 칸은 이름 뒤가 값 자리다
+      if (cell.colSpan < 2 && !(isRightmost(table, cell) && hasRowHead(table, cell, t => isLabelCell(t)))) return
+      if (key !== normalizeLabel(labelText) && key !== labelBase(labelText)) return // 이름이 앞부분만 같은 칸 안에는 쓰지 않는다 (52차)
       if (!cursor.isArray(key) && matchedLabels.has(key)) return
       const paras = cell.paragraphs.filter(p => !p.inTextbox && matchText(p).trim())
       if (paras.length !== 1 || cell.tables.length > 0) return
@@ -225,6 +337,31 @@ export async function fillHwpx(
       matchedLabels.add(key)
       markFirst(key, labelText)
       filled.push({ label: labelText.trim().replace(/[:：]\s*$/, ""), value, row: rowIdx, col: colIdx, key, target: targetOf(table, cell, rowIdx, colIdx) })
+    }
+
+    /** 「증 제      호」 번호 자리: 이름표 칸 안의 제와 호 사이가 값 자리다. 옆 칸(토지출입증은 사진 자리 위 빈 칸)에 쓰지 않는다.
+     *  값에 「제 … 호」가 붙어 오면 떼고 번호만 넣는다. 쓴 자리가 있으면 true */
+    const fillNumberSlot = (table: ScanTable, cell: ScanCell, labelText: string, key: string, rowIdx: number, colIdx: number): boolean => {
+      const paras = cell.paragraphs.filter(p => !p.inTextbox && matchText(p).trim())
+      if (paras.length !== 1 || cell.tables.length > 0) return false
+      const text = matchText(paras[0])
+      const m = NUMBER_SLOT_RE.exec(text)
+      if (!m) return false
+      if (key !== normalizeLabel(labelText)) return false
+      if (!cursor.isArray(key) && matchedLabels.has(key)) return true
+      const l = led(paras[0])
+      if (l.fullText !== undefined || l.ranges.length > 0) return true
+      const value = cursor.consume(key)
+      if (value === undefined) return true
+      const bare = value.trim().replace(/^제\s*/, "").replace(/\s*호$/, "")
+      const start = m.index + m[1].length
+      l.ranges.push({ start, end: start + m[2].length, replacement: ` ${bare} ` })
+      l.filledIdx.push(filled.length)
+      l.matchKeys.push(key)
+      matchedLabels.add(key)
+      markFirst(key, labelText)
+      filled.push({ label: labelText.trim(), value: bare, row: rowIdx, col: colIdx, key, target: targetOf(table, cell, rowIdx, colIdx) })
+      return true
     }
 
     // ── 전략 1 + 2: 표 단위 인터리브 (v3.0 DOM 버전과 동일 순서) ──
@@ -260,10 +397,16 @@ export async function fillHwpx(
         skipRows.add(h - 1)
       }
 
+      /** 처리 절차 그림 행(processChartRows)은 격자 행 번호로 본다 */
+      const inProcess = (rowIdx: number): boolean => process.get(table)?.has(table.rows[rowIdx]?.[0]?.rowAddr ?? rowIdx) ?? false
       // 전략 1: 인접 라벨-값 셀
       for (let rowIdx = 0; rowIdx < table.rows.length; rowIdx++) {
-        if (skipRows.has(rowIdx)) continue
+        if (skipRows.has(rowIdx) || inProcess(rowIdx)) continue
         const cells = table.rows[rowIdx]
+        // 칸이 모두 이름표인 행: 옆 칸은 다음 머리라 값 칸이 아니다(isAllLabelRow). 첫 행이면 열 머리라 아래 전략 2 가 머리 아래 칸에
+        // 쓰고, 표 가운데 행이면 칸 안 라벨 채우기만 한다("신청인 | 성명(법인명) | 생년월일(법인등록번호)")
+        const allLabels = isAllLabelRow(cells.map(cellLabelText), (cells[0]?.rowSpan ?? 1) > 1)
+        if (allLabels && rowIdx === 0 && firstRowAllLabels) continue
         for (let colIdx = 0; colIdx < cells.length; colIdx++) {
           const labelText = cellLabelText(cells[colIdx])
           if (!isLabelCell(labelText)) continue
@@ -271,19 +414,39 @@ export async function fillHwpx(
           const normalizedCellLabel = normalizeLabel(labelText)
           if (!normalizedCellLabel) continue
           if (blockedLabels?.has(normalizedCellLabel)) continue
-          const matchKey = findMatchingKey(normalizedCellLabel, cursor)
+          const matchKey = findMatchingKey(normalizedCellLabel, cursor, labelText)
+          const exactName = matchKey === normalizedCellLabel || matchKey === labelBase(labelText)
           if (matchKey === undefined) continue
 
+          if (fillNumberSlot(table, cells[colIdx], labelText, matchKey, rowIdx, colIdx)) continue
           const valueCell = cells[colIdx + 1] as ScanCell | undefined
           const valueText = valueCell ? cellLabelText(valueCell) : ""
           // 하위 라벨 칸("성 명")은 값 자리가 아니다 — 종전엔 "성명" 키를 함께 줄 때만 남의 라벨로 봐(isForeignLabel) 배열 값이 밀렸다 (#145)
           const afterCell = cells[colIdx + 2] as ScanCell | undefined
           if (valueCell && isSubLabelBeside(cells[colIdx].rowSpan, valueText, afterCell && cellLabelText(afterCell))) continue
-          if (!valueCell || isForeignLabel(valueText)) {
+          if (!valueCell || allLabels || isForeignLabel(valueText)) {
             fillInLabelCell(table, cells[colIdx], labelText, matchKey, rowIdx, colIdx)
             continue
           }
+          if (isNameSubLabel(cells[colIdx].rowSpan, valueText)) continue
+          const boxes = formBoxes(valueCell)
+          if (boxes.length) {
+            kept.push({ key: matchKey, label: labelText, text: boxes.join(" "), reason: "box", where: "옆", target: targetOf(table, valueCell, rowIdx, colIdx + 1) })
+            continue
+          }
           if (!laterOk(matchKey, valueText)) continue
+          // 덮지 않을 자리: 이름이 앞부분만 같은 칸의 글, 아래가 값 자리인 이름표 옆 머리, 묶음 머리 (52차, filler 와 같다)
+          const lc = cells[colIdx]
+          const below = lc.rowAddr !== undefined && lc.colAddr !== undefined ? table.cellByAnchor.get(`${lc.rowAddr + lc.rowSpan},${lc.colAddr}`) : undefined
+          const vr = valueCell.rowAddr, vcol = valueCell.colAddr
+          const subCells = lc.rowAddr !== undefined && vr !== undefined && vcol !== undefined && vr + valueCell.rowSpan < lc.rowAddr + lc.rowSpan
+            ? Array.from({ length: valueCell.colSpan }, (_, k) => table.cellByAnchor.get(`${vr + valueCell.rowSpan},${vcol + k}`)).filter((c): c is ScanCell => !!c)
+            : []
+          const reason = keepReason(cellLines(valueCell), !exactName, !!below && below.colSpan === lc.colSpan && isBlankSlot(cellLines(below)), isGroupHeadBelow(subCells.map(cellLabelText)))
+          if (reason) {
+            kept.push({ key: matchKey, label: labelText, text: valueText, reason, where: "옆", target: targetOf(table, valueCell, rowIdx, colIdx + 1) })
+            continue
+          }
 
           if (patternApplied.has(valueCell)) {
             // 전략 0이 이미 어노테이션을 채움 — 값을 앞에 삽입 (어노테이션 보존)
@@ -307,31 +470,37 @@ export async function fillHwpx(
               target: targetOf(table, valueCell, rowIdx, colIdx + 1),
             })
           } else {
-            const paras = valueCell.paragraphs
-            if (paras.length === 0) continue
+            if (valueCell.paragraphs.length === 0) continue
             const newValue = cursor.consume(matchKey)
             if (newValue === undefined) continue // 배열 값 소진
-            // 나중 쓰기 우선 (v3.0 replaceCellText와 동일) — 기존 원장 덮어쓰기
-            const l0 = led(paras[0])
-            l0.fullText = newValue
-            l0.ranges = []
-            l0.filledIdx.push(filled.length)
-            l0.matchKeys.push(matchKey)
-            for (let k = 1; k < paras.length; k++) {
-              const lk = led(paras[k])
-              lk.fullText = ""
-              lk.ranges = []
-            }
             matchedLabels.add(matchKey)
             markFirst(matchKey, valueText)
-            filled.push({
+            writeCell(valueCell, newValue, {
               label: labelText.trim().replace(/[:：]\s*$/, ""),
               value: newValue,
               row: rowIdx,
               col: colIdx,
               key: matchKey,
               target: targetOf(table, valueCell, rowIdx, colIdx + 1),
-            })
+            }, lc)
+            // 여러 행에 걸친 이름표(「유효기간」 옆 「년 월 일부터」/「년 월 일까지」): 배열의 남은 값은 이름표가 걸친 다음 행의
+            // 같은 열 빈 값 칸에 차례로. 종전엔 첫 행만 채우고 둘째 값을 경고 없이 버렸다(자연공원법 토지출입증)
+            if (cursor.isArray(matchKey) && lc.rowAddr !== undefined && vr !== undefined && vcol !== undefined) {
+              for (let r = vr + valueCell.rowSpan; r < lc.rowAddr + lc.rowSpan && cursor.available(matchKey); r++) {
+                const next = table.cellByAnchor.get(`${r},${vcol}`)
+                if (!next || next.paragraphs.length === 0 || !isBlankSlot(cellLines(next))) break
+                const rowAt = table.rows.findIndex(row => row.includes(next))
+                const v = cursor.consume(matchKey)!
+                writeCell(next, v, {
+                  label: labelText.trim().replace(/[:：]\s*$/, ""),
+                  value: v,
+                  row: rowAt,
+                  col: colIdx,
+                  key: matchKey,
+                  target: targetOf(table, next, rowAt, table.rows[rowAt].indexOf(next)),
+                }, lc)
+              }
+            }
           }
         }
       }
@@ -342,22 +511,36 @@ export async function fillHwpx(
       const verticalRows = new Set(headerRows)
       if (firstRowAllLabels) verticalRows.add(0)
       for (const h of [...verticalRows].sort((a, b) => a - b)) {
+        if (inProcess(h)) continue
         const headerCells = [...(spanHeads.get(h) ?? []), ...table.rows[h]].sort((a, b) => (a.colAddr ?? 0) - (b.colAddr ?? 0))
+        /** 이 머리 행에서 값 이름과 꼭 맞는 머리: 있으면 앞부분만 같은 머리("위원" 값의 "위원장")에는 쓰지 않는다 */
+        const exactHeads = new Set(headerCells.map(c => normalizeLabel(cellLabelText(c))))
         /** 스칼라 키가 이미 첫 데이터 칸을 본 열: 그 칸이 줄 이름표("고등학교")라 못 썼어도 아래 행으로 내려가지 않는다 */
         const scalarSeen = new Set<number>()
         for (let rowIdx = h + 1; rowIdx < table.rows.length && !verticalRows.has(rowIdx); rowIdx++) {
+          if (inProcess(rowIdx)) continue
           const dataCells = table.rows[rowIdx]
           for (let colIdx = 0; colIdx < headerCells.length; colIdx++) {
             const dataCell = dataCells.find(c => c.colAddr === headerCells[colIdx].colAddr)
             if (!dataCell) continue
             const headerLabel = normalizeLabel(cellLabelText(headerCells[colIdx]))
             if (!headerLabel || blockedLabels?.has(headerLabel)) continue
-            const matchKey = findMatchingKey(headerLabel, cursor)
-            if (matchKey === undefined) continue
+            const matchKey = findMatchingKey(headerLabel, cursor, cellLabelText(headerCells[colIdx]))
+            if (matchKey === undefined || (matchKey !== headerLabel && exactHeads.has(matchKey))) continue
             // 스칼라: 첫 데이터 행만(기존 동작). 배열: 행마다 다음 값 소진(명부형 표)
             if (!cursor.isArray(matchKey) && (matchedLabels.has(matchKey) || scalarSeen.has(colIdx))) continue
             if (!cursor.isArray(matchKey)) scalarSeen.add(colIdx)
             if (isForeignLabel(cellLabelText(dataCell))) continue
+            const boxes = formBoxes(dataCell)
+            if (boxes.length) {
+              kept.push({ key: matchKey, label: cellLabelText(headerCells[colIdx]), text: boxes.join(" "), reason: "box", where: "아래", target: targetOf(table, dataCell, rowIdx, dataCells.indexOf(dataCell)) })
+              continue
+            }
+            const why = keepReason(cellLines(dataCell), matchKey !== headerLabel && matchKey !== labelBase(cellLabelText(headerCells[colIdx])))
+            if (why) {
+              kept.push({ key: matchKey, label: cellLabelText(headerCells[colIdx]), text: cellLabelText(dataCell), reason: why, where: "아래", target: targetOf(table, dataCell, rowIdx, dataCells.indexOf(dataCell)) })
+              continue
+            }
 
             if (patternApplied.has(dataCell)) {
               // 전략 0이 이미 인셀 패턴을 채움: fullText로 폐기하지 않고 값을 앞에 삽입
@@ -387,29 +570,17 @@ export async function fillHwpx(
             const newValue = cursor.consume(matchKey)
             if (newValue === undefined) continue // 배열 값 소진
 
-            const paras = dataCell.paragraphs
-            if (paras.length === 0) continue
-            // 나중 쓰기 우선 (v3.0과 동일)
-            const l0 = led(paras[0])
-            l0.fullText = newValue
-            l0.ranges = []
-            l0.filledIdx.push(filled.length)
-            l0.matchKeys.push(matchKey)
-            for (let k = 1; k < paras.length; k++) {
-              const lk = led(paras[k])
-              lk.fullText = ""
-              lk.ranges = []
-            }
+            if (dataCell.paragraphs.length === 0) continue
             matchedLabels.add(matchKey)
             markFirst(matchKey, cellLabelText(dataCell))
-            filled.push({
+            writeCell(dataCell, newValue, {
               label: cellLabelText(headerCells[colIdx]).trim(),
               value: newValue,
               row: rowIdx,
               col: colIdx,
               key: matchKey,
               target: targetOf(table, dataCell, rowIdx, dataCells.indexOf(dataCell)),
-            })
+            }, headerCells[colIdx])
           }
         }
       }
@@ -428,11 +599,23 @@ export async function fillHwpx(
       for (const p of t.rows[0][0].paragraphs) if (!p.inTextbox) boxOf.set(p, t)
     }
     const boxParagraphs = [...boxOf.keys()]
-    const inlineParagraphs = [...scan.bodyParagraphs, ...boxParagraphs].sort((a, b) => a.start - b.start)
+    // 여러 칸 표라도 행의 오른쪽 끝 칸 안 「사건번호 :」처럼 이름과 쌍점만 있는 문단(옆에 값 칸이 없다)은 그 뒤가 값 자리다.
+    // 이름이 키와 꼭 같을 때만 채운다(cellColonParas). 제목 칸 끝 줄의 사건번호를 종전엔 채우지 못했다(과태료 부과 사전통지서)
+    const cellColonParas = new Set<ScanParagraph>()
+    for (const t of allTables) {
+      if (boxOf.has(t.rows[0]?.[0]?.paragraphs[0])) continue
+      for (const row of t.rows) for (const c of row) {
+        if (!isRightmost(t, c) || c.tables.length > 0) continue
+        for (const p of c.paragraphs) if (!p.inTextbox && /^\s*[^:：\s][^:：]{0,24}[:：]\s*$/.test(matchText(p)) && !ledger.has(p)) cellColonParas.add(p)
+      }
+    }
+    const inlineParagraphs = [...scan.bodyParagraphs, ...boxParagraphs, ...cellColonParas].sort((a, b) => a.start - b.start)
     for (const para of [...inlineParagraphs, ...scan.excludedParagraphs]) {
       const existing = ledger.get(para)
       if (existing?.fullText !== undefined) continue
-      const text = matchText(para)
+      const tagged = scripted(para)
+      const text = tagged?.text ?? matchText(para)
+      const toRaw = (i: number): number => (tagged ? tagged.raw(i) : i)
       // 확장 라벨("신청인 성명") 정확 매칭 우선 — "성명" 붕괴 방지 (blockedLabels 포함 판정).
       // 매칭을 선계산해 다음 세그먼트가 확장 매칭이면 이전 값 끝을 그 어절 앞으로 당긴다.
       const segments = scanInlineSegments(text)
@@ -442,8 +625,15 @@ export async function fillHwpx(
         const matched = matches[i]
         if (matched === undefined) continue
         const matchKey = matched.key
+        if (cellColonParas.has(para) && ((!matched.viaExt && matchKey !== normalizeLabel(seg.label)) || (!cursor.isArray(matchKey) && matchedLabels.has(matchKey)))) continue
         const ve = clampSegmentEnd(text, seg, segments[i + 1], matches[i + 1]?.viaExt ?? false)
         if (!laterOk(matchKey, text.slice(seg.valueStart, ve))) continue
+        const box = boxOf.get(para)
+        const why = keepReason([text.slice(seg.valueStart, ve)], !matched.viaExt && matchKey !== normalizeLabel(seg.label))
+        if (why) {
+          kept.push({ key: matchKey, label: matched.label, text: text.slice(seg.valueStart, ve), reason: why, where: "뒤", ...(box ? { target: targetOf(box, box.rows[0][0], 0, 0) } : {}) })
+          continue
+        }
         const newValue = cursor.consume(matchKey)
         if (newValue === undefined) continue // 배열 값 소진
         markFirst(matchKey, text.slice(seg.valueStart, ve))
@@ -452,11 +642,10 @@ export async function fillHwpx(
           ? padInsertion(text, seg.valueStart, newValue)
           : newValue
         const l = led(para)
-        l.ranges.push({ start: seg.valueStart, end: ve, replacement })
+        l.ranges.push({ start: toRaw(seg.valueStart), end: toRaw(ve), replacement })
         matchedLabels.add(matchKey)
         l.filledIdx.push(filled.length)
         l.matchKeys.push(matchKey)
-        const box = boxOf.get(para)
         filled.push({ label: matched.label.trim(), value: newValue, row: -1, col: -1, key: matchKey, ...(box ? { target: targetOf(box, box.rows[0][0], 0, 0) } : {}) })
       }
     }
@@ -468,6 +657,7 @@ export async function fillHwpx(
 
       if (l.fullText !== undefined) {
         paraSplices = buildParagraphSplices(para, l.fullText, xml)
+        if (paraSplices && l.fullText && l.colorFrom !== undefined && book) recolorRun(para, xml, l.colorFrom, book, paraSplices)
       } else if (l.ranges.length > 0) {
         // 겹침 제거 (앞선 전략 우선)
         const sorted = [...l.ranges].sort((a, b) => a.start - b.start || a.end - b.end)
@@ -484,9 +674,14 @@ export async function fillHwpx(
           for (const r of merged) {
             const sp = buildRangeSplices(para, xml, r.start, r.end, r.replacement)
             if (!sp) { ok = false; break }
-            precise.push(...sp)
+            // 값 자리가 첨자 run(각주 표시 "1)" 등)이면 값이 위첨자로 들어갔다: 첨자 비트만 끈 글자 모양 run 으로
+            const style = r.replacement ? plainValue(r.replacement.length) : undefined
+            precise.push(...((style && styleSplice(sp[0], r.replacement, 0, para, xml, style)) ?? [sp[0]]), ...sp.slice(1))
           }
           paraSplices = ok ? precise : null
+        } else if ((paraSplices = mappedRangeSplices(para, xml, merged)) !== null) {
+          // 엔티티(&amp; 등) 포함 문단도 글자마다 원문 범위를 단 좌표계로 그 범위만 바꿨다(run 서식 보존). 종전엔 아래 전체 재작성으로
+          // 문단 글을 첫 run 하나에 몰아 굵게 등 글자 모양이 사라졌다
         } else if (paraTextPureT(para, xml)) {
           // 엔티티 포함 문단 — para.text 좌표로 기록했으므로 문자열 적용 후
           // 전체 재작성 폴백 (tab/br 등 비-t 기여가 없을 때만 안전)
@@ -496,10 +691,8 @@ export async function fillHwpx(
             text = text.slice(0, r.start) + r.replacement + text.slice(r.end)
           }
           paraSplices = buildParagraphSplices(para, text, xml)
-        } else {
-          // 엔티티 + tab/br 동시 포함 — 안전한 치환 경로 없음, 채우기 포기
-          paraSplices = null
         }
+        // 그 밖(엔티티 + tab/br, 좌표계를 못 맞춤)은 안전한 치환 경로 없음: paraSplices null, 채우기 포기
       }
 
       if (paraSplices === null) {
@@ -517,7 +710,7 @@ export async function fillHwpx(
       // 글이 바뀐 문단(누름틀 채움 포함)의 줄 레이아웃 캐시(linesegarray)만 비운다: 어긋난 캐시는 한컴 변조
       // 경고·옛 줄배치 렌더를 낳고, 손대지 않은 문단까지 지우면 자체 조판이 없는 뷰어가 쪽 전체를 다시 짠다 (patchHwpx와 동일)
       const marks = (fieldAt ?? []).map(at => ({ start: at, end: at, replacement: "" }))
-      splices.push(...changedLinesegRemovalSplices(xml, [...splices, ...marks]))
+      for (const s of changedLinesegRemovalSplices(xml, [...splices, ...marks])) splices.push(s) // 바뀐 문단마다 하나라 펼침 인자는 스택 넘침
       replacements.set(sectionPaths[si], encoder.encode(applySplices(xml, splices)))
     }
   }
@@ -529,7 +722,12 @@ export async function fillHwpx(
     if (!succeededKeys.has(k) || cursor.isArray(k)) matchedLabels.delete(k)
   }
 
+  // 첨자 아닌 짝 글자 모양을 새로 만들었으면 header 끝에 덧붙인다
+  if (book?.added() && headerName && headerXml !== undefined) replacements.set(headerName, encoder.encode(book.apply(headerXml)))
   const cleanFilled = filled.filter((f): f is FormField => f !== null)
+  settleOverwrites(overwrites, cleanFilled, cursor, matchedLabels, values, warnings)
+  settleKept(kept, matchedLabels, values, warnings)
+  settleLeftover(cursor, values, warnings)
   const unmatched = resolveUnmatched(normalizedValues, matchedLabels, values)
   // 미리보기 글(Preview/PrvText.txt)도 채운 본문으로 (patch 와 같다, #248)
   const out = replacements.size > 0 ? await refreshHwpxPreview(zip, u8, replacements, patchZipEntries(u8, replacements), warnings) : new Uint8Array(u8)
@@ -539,6 +737,77 @@ export async function fillHwpx(
     unmatched,
     ...(warnings.length > 0 ? { warnings } : {}),
   }
+}
+
+/** 빈 값 칸에 새로 쓴 글의 run 글자 색을 이름표 글자 색(from)으로 — 색만 다른 글자 모양 id 로 run 여는 태그를 바꾼다(splices 에 더하거나,
+ *  자기닫힘 빈 run 은 그 태그를 펼치는 splice 를 고친다). 색이 같거나 run 을 못 찾으면 그대로 */
+function recolorRun(para: ScanParagraph, xml: string, from: string, book: CharPrBook, splices: SpliceEdit[]): void {
+  const selfClosed = para.tRanges.length === 0 && para.runInsertPos === undefined ? para.selfCloseRun : undefined
+  const pos = para.tRanges[0]?.contentStart ?? para.runInsertPos
+  const run = selfClosed
+    ? { start: selfClosed.start, tag: xml.slice(selfClosed.start, selfClosed.end) }
+    : pos !== undefined ? runOpenAt(xml, para.start, pos) : undefined
+  const id = run && /\bcharPrIDRef="(\d{1,10})"/.exec(run.tag)?.[1]
+  const color = book.colorOf(from)
+  if (!run || id === undefined || color === undefined || book.colorOf(id) === color) return
+  const nid = book.recolor(id, color)
+  if (nid === undefined || nid === id) return
+  const swap = (s: string): string => s.replace(/\bcharPrIDRef="\d{1,10}"/, `charPrIDRef="${nid}"`)
+  if (!selfClosed) { splices.push({ start: run.start, end: run.start + run.tag.length, replacement: swap(run.tag) }); return }
+  const sp = splices.find(s => s.start === selfClosed.start)
+  if (sp) sp.replacement = swap(sp.replacement)
+}
+
+/** para.text 좌표(엔티티를 푼 글)의 범위 치환을 원문 범위로 옮긴다. 좌표계가 para.text 와 다르거나(PUA 등) 옮길 수 없으면 null */
+function mappedRangeSplices(para: ScanParagraph, xml: string, ranges: Array<{ start: number; end: number; replacement: string }>): SpliceEdit[] | null {
+  const map = paraTCharMap(para, xml)
+  if (map.text !== para.text) return null
+  const out: SpliceEdit[] = []
+  for (const r of ranges) {
+    const sp = buildMappedRangeSplices(map, r.start, r.end, r.replacement)
+    if (!sp) return null
+    out.push(...sp)
+  }
+  return out
+}
+
+/** 표마다 처리 절차 그림 행(processChartRows, 격자 행 번호). 처리 절차 행 칸 안의 표는 통째로 (IR 경로 processChartMap 과 같은 규칙) */
+function processChartScan(scan: SectionScan, text: (cell: ScanCell) => string): Map<ScanTable, Set<number>> {
+  const out = new Map<ScanTable, Set<number>>()
+  const walk = (tables: ScanTable[], whole: boolean, depth: number): void => {
+    if (depth > 16) return
+    for (const t of tables) {
+      const grid: string[][] = []
+      t.rows.forEach((row, ri) => { for (const c of row) (grid[c.rowAddr ?? ri] ??= []).push(text(c)) })
+      const rows = whole ? new Set(Array.from(grid, (_, r) => r)) : processChartRows(Array.from(grid, r => r ?? []))
+      out.set(t, rows)
+      t.rows.forEach((row, ri) => { for (const c of row) walk(c.tables, rows.has(c.rowAddr ?? ri), depth + 1) })
+    }
+  }
+  walk(scan.tables, false, 0)
+  walk(scan.orphanTables, false, 0)
+  return out
+}
+
+/** 왼쪽 바로 옆(같은 행을 덮는) 칸이 여러 행·여러 칸에 걸친 행 머리 이름표인가 (「인적사항」 · 「설치자」) */
+function hasRowHead(table: ScanTable, cell: ScanCell, isLabel: (text: string) => boolean): boolean {
+  const r = cell.rowAddr, c = cell.colAddr
+  if (r === undefined || c === undefined || c === 0) return false
+  for (const row of table.rows) for (const h of row) {
+    if (h.rowAddr === undefined || h.colAddr === undefined) continue
+    if (h.colAddr <= c - 1 && c - 1 < h.colAddr + h.colSpan && h.rowAddr <= r && r < h.rowAddr + h.rowSpan) {
+      return (h.rowSpan > 1 || h.colSpan > 1) && isLabel(h.paragraphs.filter(p => !p.inTextbox).map(p => p.text).join(""))
+    }
+  }
+  return false
+}
+
+/** 행의 오른쪽 끝 칸인가 (표 열 수 = 칸 주소 + 너비의 최댓값) */
+function isRightmost(table: ScanTable, cell: ScanCell): boolean {
+  if (cell.colAddr === undefined) return false
+  let cols = 0
+  for (const row of table.rows) for (const c of row) if (c.colAddr !== undefined) cols = Math.max(cols, c.colAddr + c.colSpan)
+  return cell.colAddr + cell.colSpan === cols
 }
 
 /** 섹션의 표: 문서 순서 DFS (중첩표 + 머리말 등 ctrl 내부 고아 표 포함) */

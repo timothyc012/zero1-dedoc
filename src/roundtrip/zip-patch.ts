@@ -8,6 +8,7 @@
  * 그대로 따르므로 자동 보존된다.
  */
 
+import * as zlib from "zlib"
 import { deflateRawSync } from "zlib"
 import { KordocError } from "../utils.js"
 
@@ -125,7 +126,10 @@ const CRC_TABLE = (() => {
   return table
 })()
 
-function crc32(data: Uint8Array): number {
+/** zlib.crc32 는 Node 20.15·22.2 부터: 없으면 표로 (33MB 구역에서 표 계산이 약 60ms) */
+const nodeCrc = (zlib as unknown as { crc32?: (d: Uint8Array) => number }).crc32
+export function crc32(data: Uint8Array): number {
+  if (nodeCrc) return nodeCrc(data) >>> 0
   let crc = 0xffffffff
   for (let i = 0; i < data.length; i++) {
     crc = CRC_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8)
@@ -134,6 +138,32 @@ function crc32(data: Uint8Array): number {
 }
 
 // ─── 재조립 ──────────────────────────────────────────
+
+/**
+ * 이름만 새로 쓴 레코드 머리(로컬 헤더 fixed=30·이름 길이@26, CD fixed=46·이름 길이@28). 이름 뒤 extra(·CD 는 comment)는 그대로.
+ * ASCII 이름만 받는다(BinData 그림 파일 이름)
+ */
+function renamedRecord(buf: Uint8Array, start: number, fixed: number, nameLenAt: number, name: string, end?: number): Uint8Array {
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  const oldLen = view.getUint16(start + nameLenAt, true)
+  const tailEnd = end ?? start + fixed + oldLen + view.getUint16(start + nameLenAt + 2, true)
+  const nameBytes = new TextEncoder().encode(name)
+  const out = new Uint8Array(fixed + nameBytes.length + (tailEnd - start - fixed - oldLen))
+  out.set(buf.subarray(start, start + fixed), 0)
+  new DataView(out.buffer).setUint16(nameLenAt, nameBytes.length, true)
+  out.set(nameBytes, fixed)
+  out.set(buf.subarray(start + fixed + oldLen, tailEnd), fixed + nameBytes.length)
+  return out
+}
+
+/** 같은 교체 데이터(같은 배열)를 다시 묶을 때 압축을 되풀이하지 않는다. 패치는 미리보기 글을 고치려고 같은 교체로 두 번 묶어
+ *  1만 5천 줄 명부의 33MB 구역을 두 번 압축했다. deflateRawSync 는 같은 입력에 같은 바이트를 내므로 결과가 같다 */
+const deflateMemo = new WeakMap<Uint8Array, { compData: Uint8Array; crc: number }>()
+function deflated(data: Uint8Array): { compData: Uint8Array; crc: number } {
+  let m = deflateMemo.get(data)
+  if (!m) deflateMemo.set(data, (m = { compData: new Uint8Array(deflateRawSync(data)), crc: crc32(data) }))
+  return m
+}
 
 /**
  * ZIP에서 replacements에 지정된 엔트리만 새 데이터로 교체하고 나머지는
@@ -148,12 +178,18 @@ export function patchZipEntries(
   original: Uint8Array,
   replacements: Map<string, Uint8Array>,
   additions?: Map<string, Uint8Array>,
+  /** 교체 엔트리의 새 이름 (원래 이름 → 새 이름). patch 그림 교체에서 확장자가 바뀔 때 */
+  renames?: Map<string, string>,
 ): Uint8Array {
   const { entries, cdOffset, eocdOffset } = parseCentralDirectory(original)
   const view = new DataView(original.buffer, original.byteOffset, original.byteLength)
 
   for (const name of replacements.keys()) {
     if (!entries.some(e => e.name === name)) throw new KordocError(`ZIP에 없는 엔트리: ${name}`)
+  }
+  for (const [from, to] of renames ?? []) {
+    if (!replacements.has(from)) throw new KordocError(`이름만 바꾸는 엔트리는 지원하지 않음: ${from}`)
+    if (entries.some(e => e.name === to)) throw new KordocError(`ZIP에 이미 있는 엔트리: ${to}`)
   }
   if (additions) {
     for (const name of additions.keys()) {
@@ -187,15 +223,15 @@ export function patchZipEntries(
     const nameLen = view.getUint16(e.localOffset + 26, true)
     const extraLen = view.getUint16(e.localOffset + 28, true)
     const headerLen = 30 + nameLen + extraLen
-    const header = copyBytes(original, e.localOffset, e.localOffset + headerLen)
+    const rename = renames?.get(e.name)
+    const header = rename ? renamedRecord(original, e.localOffset, 30, 26, rename) : copyBytes(original, e.localOffset, e.localOffset + headerLen)
     const hview = new DataView(header.buffer, header.byteOffset, header.byteLength)
 
     const method = e.method
     if (method !== 0 && method !== 8) {
       throw new KordocError(`지원하지 않는 ZIP 압축 방식(method=${method}): ${e.name} — STORE(0)/DEFLATE(8)만 교체 가능`)
     }
-    const compData = method === 0 ? newData : new Uint8Array(deflateRawSync(newData))
-    const crc = crc32(newData)
+    const { compData, crc } = method === 0 ? { compData: newData, crc: crc32(newData) } : deflated(newData)
     const flags = e.flags & ~0x0008 // 데이터 디스크립터 비트 해제 (사이즈를 헤더에 기록)
 
     hview.setUint16(6, flags, true)
@@ -204,7 +240,7 @@ export function patchZipEntries(
     hview.setUint32(22, newData.length, true)
 
     segments.push(header, compData)
-    offset += headerLen + compData.length
+    offset += header.length + compData.length
     newMeta.set(e, { crc, compSize: compData.length, uncompSize: newData.length, flags })
   }
 
@@ -249,7 +285,8 @@ export function patchZipEntries(
   // Central Directory — 원본 CD 엔트리 순서 유지, 오프셋/메타 패치
   const newCdOffset = offset
   for (const e of entries) {
-    const cd = copyBytes(original, e.cdStart, e.cdEnd)
+    const rename = renames?.get(e.name)
+    const cd = rename ? renamedRecord(original, e.cdStart, 46, 28, rename, e.cdEnd) : copyBytes(original, e.cdStart, e.cdEnd)
     const cview = new DataView(cd.buffer, cd.byteOffset, cd.byteLength)
     cview.setUint32(42, newLocalOffset.get(e)!, true)
     const meta = newMeta.get(e)

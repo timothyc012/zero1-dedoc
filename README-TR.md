@@ -10,7 +10,7 @@
 
 > *Kore'nin belge cehennemi eşsizdir. Orada yedi yıl hayatta kalan bir kamu görevlisi tarafından geliştirildi.*
 
-kordoc, yapay zekanın Kore kamu belgelerini okuyup yazmasını sağlar. HWP 3.x/5.x, HWPX, HWPML, PDF, XLS/XLSX, DOCX, PPTX ve görselleri (PNG/JPG/WebP/TIFF/GIF/BMP/AVIF/HEIC/PCX) Markdown ve yapılandırılmış veriye dönüştürür; Markdown'dan HWPX veya HWP resmi belgeleri üretir. Kütüphane, CLI, HTTP API veya MCP sunucusu olarak kullanılabilir.
+kordoc, yapay zekanın Kore kamu belgelerini okuyup yazmasını sağlar. HWP 3.x/5.x, HWPX, HWPML, PDF, XLS/XLSX, DOCX, PPT/PPTX ve görselleri (PNG/JPG/WebP/TIFF/GIF/BMP/AVIF/HEIC/PCX) Markdown ve yapılandırılmış veriye dönüştürür; Markdown'dan HWPX veya HWP resmi belgeleri üretir. Kütüphane, CLI, HTTP API veya MCP sunucusu olarak kullanılabilir.
 
 [한국어](README.md) · [English](README-EN.md) · [Kullanım kılavuzu](docs/usage-en.md) · [Kıyaslamalar](docs/benchmarks-en.md) · [Değişiklik günlüğü](CHANGELOG.md)
 
@@ -18,7 +18,7 @@ kordoc, yapay zekanın Kore kamu belgelerini okuyup yazmasını sağlar. HWP 3.x
 
 <sub>HWP, HWPX, PDF ve taranmış görsel olarak verilen tek bir mevzuat eki için gerçek çıktı. Dördü de birleştirilmiş hücreleri (`rowspan`, `colspan`) aynı tablo yapısında okur. Görsellerde OCR otomatik olarak devreye girer.</sub>
 
-- 📊 **Herkese açık PDF kıyaslamasında 0.965 genel puan**: opendataloader-bench, 200 belge; herkese açık liderlik tablosundaki 12 ayrıştırıcının tamamından yüksek (2026-09-29 kaydı; 4.24.50 sürümünde ölçüldü). [Ölçüm ayrıntıları](docs/benchmarks-en.md#pdf--markdown--opendataloader-bench)
+- 📊 **Herkese açık PDF kıyaslamasında 0.965 genel puan**: opendataloader-bench, 200 belge; herkese açık liderlik tablosundaki 12 ayrıştırıcının tamamından yüksek (2026-09-29 kaydı; 4.24.50 sürümünde ölçüldü). [Ölçüm ayrıntıları](docs/benchmarks/opendataloader-bench-en.md#pdf--markdown--opendataloader-bench)
 - 🇰🇷 **%100 Korece belge tablo yapısı eşleşmesi**: 2.424 özgün HWPX belgesindeki **10.344 görünür tablonun** tamamı. [Doğrulama](#doğrulama)
 - 🧩 **Claude eklenti dizininde yayımlandı**: **1.700+ kurulum** (2026-11-14 itibarıyla). Ayrıca resmi MCP Registry'de listelenmektedir.
 
@@ -42,7 +42,7 @@ CLI'yi genel (global) olarak kurmadan çalıştırın: `npx kordoc`. PDF metinle
 
 | Nerede | Nasıl |
 | --- | --- |
-| Claude Desktop, Claude Code, Cursor, Codex ve diğerleri | `npx -y kordoc setup` kurulu istemcileri bulur ve MCP sunucusunu kaydeder |
+| Claude Desktop, Claude Code, Cursor, Codex ve diğerleri | `npx -y kordoc@latest setup` kurulu istemcileri bulur ve MCP sunucusunu kaydeder |
 | VS Code, Cursor | Aşağıdaki düğmeleri kullanın |
 | Claude Code eklentisi | `/plugin marketplace add chrisryugj/kordoc`, ardından `/plugin install kordoc@kordoc` |
 | Claude uygulamaları | Eklenti dizininde kordoc'u bulun ve kurun |
@@ -60,7 +60,7 @@ Ayrıştırma, karşılaştırma, üretim, inceleme, görselleştirme ve daha fa
 npx kordoc document.hwpx -o document.md
 npx kordoc *.pdf --jobs 4 -d ./output
 npx kordoc document.pdf --format json --pages 1-3
-npx kordoc scan.pdf --ocr -o scan.md
+npx kordoc scan.pdf --ocr-mode on -o scan.md
 npx kordoc generate report.md --preset report -o report.hwpx
 npx kordoc to-hwpx document.hwp -o document.hwpx
 npx kordoc to-hwpx ./old-docs   # tüm klasör (alt klasörler dahil): her dosyanın yanına .hwpx yazar, mevcut olanları atlar
@@ -95,7 +95,7 @@ await writeFile("report.hwpx", Buffer.from(hwpx))
 
 ## Özellikler
 
-- **Okuma**: Markdown, IR, sayfa metni, RAG parçaları, yerel OCR (el yazısı dahil), görsellerdeki QR kod değerleri (`--qr-codes`), tüm görseller için tek görsel biçimi (`--image-format png|webp`), tablo olarak grafik verileri ve liste olarak SmartArt (`--charts`, HWP, HWPX, DOCX, PPTX, XLSX)
+- **Okuma**: Markdown, IR, sayfa metni, RAG parçaları, yerel OCR (el yazısı dahil), görsellerdeki QR kod değerleri (`--qr-codes`), tüm görseller için tek görsel biçimi (`--image-format png|webp`), tablo olarak grafik verileri ve liste olarak SmartArt (`--charts`, HWP, HWPX, DOCX, PPTX, XLSX, ODT), PNG veya WebP olarak grafik çizimleri (`--chart-images`, HWP, HWPX, `@rhwp/core` ve `sharp` gerekir)
 - **Karşılaştırma ve düzenleme**: Blok/hücre farkları, biçimi koruyan HWPX/HWP yamaları, örnek bir belgenin biçiminde yeni içerik
 - **Oluşturma**: Markdown → HWPX veya HWP (HWP için `npm install @rhwp/core`, ardından `-o doc.hwp`), resmi belge ön ayarları, birim şablonları (`--template`) ve rapor PDF görünümü (`--layout`), içindekiler sayfa numaraları, tablolar, denklemler ve grafikler
 - **Dönüştürme**: Biçimlendirmeyi koruyarak HWP 5.x → HWPX (yazı tipleri, paragraf biçimleri, tablolar, resimler, şekiller, denklemler, üst bilgiler, dipnotlar, grafikler; dağıtım korumalı ve değişiklik izlemeli belgeler dahil). PDF, DOCX ve diğerleri `-o document.hwpx` ile okunan içerikten HWPX'e dönüştürülür
@@ -130,15 +130,15 @@ Tablo yapısı, hücre içeriği ve görsel sadakat ayrı ölçütlerdir. İç i
 
 ## Son güncellemeler
 
-En son sürüm: **[4.25.40](https://github.com/chrisryugj/kordoc/releases/tag/v4.25.40)** · 2026-12-03
+En son sürüm: **[4.25.65](https://github.com/chrisryugj/kordoc/releases/tag/v4.25.65)** · 2026-12-09
 
 | Sürüm | Neler değişti | Ölçülen değişim |
 | --- | --- | --- |
-| 4.25.40 | Sayfa sonunda iki farklı numaralı maddeyi tek satırda birleştiren PDF tabloları ve `w:lvlRestart=0` olmasına rağmen her üst maddede yeniden başlayan DOCX alt listeleri düzeltildi. Karışık veya iki satırlı daire içinde numaralı başlık satırları ve sembol yazı tipi madde işaretiyle başlayan giriş satırları da form alanı sayılır | Sayfa sonundaki numaralı satırlar: 4 iken 3 → **4** · derlemde 1.911 PDF ve 88 DOCX değişmedi · 5.530 test, 0 hata |
-| 4.25.39 | 4.25.38'de daire içinde numaralı başlık hücrelerinden oluşan bir satırın ("① 업무명 | ② 성과목표") her başlığı yanındaki başlıkla eşleştirmesi düzeltildi; değer artık alttaki hücredir. Stil başlığı olarak çıkan giriş satırları ("발주기관: …") da form alanı sayılır | Talep formu "⑥ 품명=⑦ 규격" → **"⑥ 품명=경유"** · derlemde 29 belge değişti (38 yanlış eşleşme kaldırıldı) · 5.522 test, 0 hata |
-| 4.25.38 | Form alanı tanıma, daire içinde numaralı öğe etiketlerini ("③ 국 적") bulur, grup başlığının ("신청인") yanındaki etiketi değeri olarak almaz ve basılı "[ ]" işaretini onay kutusu sayar (#263). Büyük yazılı tek etiketli giriş satırları ("성명:") artık başlık olmaz | Tıbbi izin formunda uyruk ve ad alanları **bulundu** (4 HWP/PDF çalıştırması) · derlemde 15 başlık satırı değişti (hepsi giriş satırı), yeni başlık 0 · 5.520 test, 0 hata |
-| 4.25.37 | Doldurulmuş büyük yazılı form giriş satırları artık başlık olmaz ve form alanı tanımada kaybolmaz. Form doldurma, "주소" (adres) gibi bir değeri önek hücresi "주소지" ile de eşleştiği için artık reddetmez; yalnızca adı tam eşleşen hücre doldurulur | Reddedilen "주소" değeri → **dolduruldu** ("주소지" hücresi boş kalır) · derlem HWP/HWPX belgelerinde başlık satırı değişimi 0 · 5.515 test, 0 hata |
-| 4.25.36 | redact, tablo hücrelerine bölünmüş yerleşik/yabancı kayıt ve telefon numaralarını her hücrede maskeler (HWPX/HWP gövdesi ve çıktı markdown'ı); boşluklu e-postaları ve boşlukla ayrılmış hesap numaralarını da maskeler. Büyük yazılı form giriş satırları artık başlık olmaz ve form alanı tanımada kaybolmaz | Hücrelere bölünmüş numaralarda gövdede kalan → **0** (residual 0) · 4.307 derlem belgede yeni tespit 0 · 4.165 HWP/HWPX belgede başlık satırı değişimi 0 · redact kapısı geçti |
+| 4.25.65 | ZIP ön denetimi giriş sayısı sahte olsa da girdileri sonuna kadar sayıyor, DOCX ve PPTX resim olmayan parçaları açmıyor ve XLSX paylaşılan dizeleri DOM olmadan okunuyor. MCP yazma araçları girdinin üzerine yazmıyor ve uzun metin char_offset ile sürdürülebiliyor. Chrome ile basılmış PDF'lerde sözcük aralıkları ve DOCX hücre dipnotları da düzeltildi, XLSX yüzde hücreleri xlsxPercent seçeneğiyle göründüğü gibi çıkıyor | Sahte sayılı 270 MB bomba → **reddedildi**; 82 MB paylaşılan dize RSS 3,6 GB → **0,44 GB**; 160 bin satır birleştirme 30 sn → **ikili arama**; Chrome PDF "공간정보시각화기초" → **공간정보 시각화 기초**; PDF metin, tablo, ek ve ODL: düşen belge 0 |
+| 4.25.64 | PDF artık sınav seçenek satırındaki ③ işaretini sonraki satırın arkasına taşımıyor, XLSX sıfır dolgulu sayı biçimlerini (000-0000-0000) biçimlendirilmiş okuyor, CLI borudan alınan büyük çıktıyı 64 KB'de kesmiyor ve DOCX resim açıklamaları imageAlt seçeneğiyle çıkıyor | Elektronik tablo telefon hücresi 1023456789 → **010-2345-6789**; CLI boru çıktısı 64 KB'de kesilme → **tam**; PDF metin, tablo, ek ve ODL: düşen belge 0 |
+| 4.25.63 | HWPX üretimi artık EMF ve WMF resimlerini gömüyor (önceden yerlerinde "image" yazıyordu), tablo hücrelerindeki altı çizili ve üst/alt simge işaretlerinin metnini koruyor ve paketi sıkıştırıyor. Dizgi sıfır boyutlu karakterlere yer vermiyor, PDF tabloları boş girinti sütunuyla birlikte okunan ad hücresini ayırıyor, karartma not ve değişiklik izleme yazarlarını da gizliyor | 873 KB elektronik tablodan HWPX: 115 MB → **1,6 MB**; yeniden dizilen onay belgesi 2 → **1 sayfa** (Hancom: 1); PDF tablo cellF1 0.991757 → 0.991782 |
+| 4.25.62 | Form doldurma, virgülden sonra bina, daire veya kat ile devam eden adres değerini (101동 202호, 3층) artık kesmiyor; HWP karartma, zorunlu satır sonuyla bölünmüş kimlik numaralarını da gizliyor; işleyici, mutlak satır konumlarından yeniden dizilen bölümlerin sütun bölgelerini yine sayfa koordinatlarına taşıyor (4.25.60 gerilemesi) | Yüzen form belgesi (Hancom'da 18 sayfa) 65 → **22 sayfa**, 4.165 derlem belgesinden değişen tek belge |
+| 4.25.61 | İşleyici, sayfayı aşan metnin önünde ya da arkasında duran tablodan sonraki paragrafları artık tablonun son sayfasına taşımıyor (bu tablolar metni itmez; yalnızca sayfa sonu paragrafı tablo kuyruğundan sonraki sayfaya geçer) ve gövdeden uzun karakter gibi yerleştirilmiş resmin ardından gelen belge sonu boş sayfasını koruyor | 2.874 Hancom PDF çifti: sayfa sayısı eşleşmesi 2.861 → **2.863** (gereksinim tablolu bir belge 61 → **46 sayfa**, Hancom ile aynı) |
 
 Önceki sürümler ve ayrıntılar için [değişiklik günlüğüne](CHANGELOG.md) bakın.
 
@@ -148,16 +148,16 @@ En son sürüm: **[4.25.40](https://github.com/chrisryugj/kordoc/releases/tag/v4
 `npx kordoc document.hwp -o document.md` komutunu çalıştırın. Dosyayı Hancom Office olmadan doğrudan okur. Birden fazla dosyayı tek seferde dönüştürmek için `npx kordoc *.hwpx -d ./output` kullanın.
 
 **Claude, Cursor veya başka bir yapay zeka ajanının Korece belgeleri okumasını nasıl sağlarım?**
-MCP sunucusunu kaydetmek için `npx -y kordoc setup` çalıştırın. Ardından ajan bir dosya yolundan HWP, PDF ve Excel dosyalarını okuyabilir, karşılaştırabilir ve doldurabilir.
+MCP sunucusunu kaydetmek için `npx -y kordoc@latest setup` çalıştırın. Ardından ajan bir dosya yolundan HWP, PDF ve Excel dosyalarını okuyabilir, karşılaştırabilir ve doldurabilir.
 
 **İnternete kapalı (air-gapped) bir ağda çalışır mı?**
-Evet. `KORDOC_OFFLINE=1` tüm dış ağ trafiğini engeller ve OCR, API anahtarı olmadan yerel CPU üzerinde çalışır. [Çevrimdışı dağıtım](docs/offline-deployment.md)
+Evet. `KORDOC_OFFLINE=1` tüm dış ağ trafiğini engeller ve OCR, API anahtarı olmadan yerel CPU üzerinde çalışır. [Çevrimdışı dağıtım](docs/offline-deployment-en.md)
 
 **RAG indeksleme için kullanabilir miyim?**
 `--format chunks`, başlık yollarıyla (breadcrumbs) yapı parçaları ve bağımsız tablo parçaları üretir. HTML içermeyen tablolar için `--table-format gfm` (API: `tableFormat: "gfm"`) kullanın. Python veya Java'dan [Python SDK](sdk/python/README.md) ya da [Java SDK](sdk/java/README.md) kullanabilirsiniz.
 
 **OCR satır kutularını alabilir veya başka bir model kullanabilir miyim?**
-`--ocr --ocr-lines --format json` satır kutularını ve güven puanlarını dışa aktarır (ayrıca `--ocr-line-candidates 3` ile satır başına olasılıklı sıralı okumalar ve `--ocr-chars 3` ile karakter başına güven puanı, kutu ve alternatifler); `--ocr-det` ve `--ocr-det-long-side` algılayıcıyı ve çözünürlüğü, `--ocr-rec handwriting|auto` ise el yazısı tanıyıcıyı seçer. `--page-images png` ayrıca OCR yolunun okuduğu sayfayı görsel olarak döndürür. [OCR satırları ve modelleri](docs/usage-en.md#ocr-lines-and-models)
+`--ocr-mode on --ocr-lines --format json` satır kutularını ve güven puanlarını dışa aktarır (ayrıca `--ocr-line-candidates 3` ile satır başına olasılıklı sıralı okumalar ve `--ocr-chars 3` ile karakter başına güven puanı, kutu ve alternatifler); `--ocr-det` ve `--ocr-det-long-side` algılayıcıyı ve çözünürlüğü, `--ocr-rec handwriting|auto` ise el yazısı tanıyıcıyı seçer. `--page-images png` ayrıca OCR yolunun okuduğu sayfayı görsel olarak döndürür. [OCR satırları ve modelleri](docs/usage-en.md#ocr-lines-and-models)
 
 ## Dokümantasyon ve güvenlik
 
@@ -165,7 +165,7 @@ Evet. `KORDOC_OFFLINE=1` tüm dış ağ trafiğini engeller ve OCR, API anahtar�
 - [Kullanım kılavuzu](docs/usage-en.md): tam CLI, MCP araçları, API'ler ve biçim desteği
 - [Java SDK](sdk/java/README.md) · [Python SDK](sdk/python/README.md): kalıcı bir motor çalışanı üzerinden Java ve Python sistemlerinden ayrıştırma ([çalışan protokolü](docs/parse-worker-protocol.md), Korece)
 - [Resmi belge üretimi](docs/gongmunseo-engine-spec.md) · [Mimari](docs/architecture.md)
-- [Çevrimdışı dağıtım](docs/offline-deployment.md): `KORDOC_OFFLINE=1`; `KORDOC_ROOT` ile MCP dosya kapsamı
+- [Çevrimdışı dağıtım](docs/offline-deployment-en.md): `KORDOC_OFFLINE=1`; `KORDOC_ROOT` ile MCP dosya kapsamı
 - [gVisor korumalı alanı](docs/sandbox.md): ana makineyi korumak için ayrıştırıcıyı gVisor içinde çalıştırın (Linux; `KORDOC_SANDBOX=gvisor` veya `docker --runtime=runsc`, Korece)
 - [Güvenlik politikası](SECURITY.md) · [MIT lisansı](LICENSE) · [Üçüncü taraf bildirimleri](NOTICE)
 

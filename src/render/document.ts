@@ -7,17 +7,23 @@
  *   기타 → 미지원
  */
 
-import { readFile } from "node:fs/promises"
+import { readInputFile } from "../shared/input-file.js"
 import { detectFormat, detectZipFormat } from "../detect.js"
 import { KordocError, toArrayBuffer } from "../utils.js"
-import { parsePageRange } from "../page-range.js"
-import { renderHwpxPages } from "./svg-render.js"
+import { parsePageRange, pageRangeError } from "../page-range.js"
+import { renderHwpxPages, renderHwpxPartsPages } from "./svg-render.js"
 import { renderHwp5Pages } from "./hwp5-scene.js"
+import { PageProbe } from "./page-probe.js"
+import { hwpToHwpxParts } from "../hwp5/to-hwpx/index.js"
+import type { HwpxPart } from "../hwp5/to-hwpx/zip-out.js"
+import { MAX_DECOMPRESS_SIZE, MAX_ZIP_ENTRIES } from "../hwpx/parser-shared.js"
+import type { HwpxPagesResult, HwpxPartReader } from "./svg-render.js"
 import type { WrapMode } from "../hwpx/text-metrics.js"
 import type { RenderScene, RenderSourceFormat } from "./scene.js"
 import { renderSceneToHtml } from "./html.js"
 import { rasterizePageSvg } from "./rasterize.js"
 import { renderHtmlToPdf } from "./pdf.js"
+import { MAX_PIXELS } from "../image/transcode.js"
 
 export type RenderFormat = "svg" | "html" | "png" | "jpeg" | "pdf"
 
@@ -31,6 +37,8 @@ export interface SceneRenderOptions {
   reflowMode?: WrapMode
   highlights?: string[]
   maxImageBytes?: number
+  /** 이미지 1장의 머리에 적힌 화소 수 상한(넘으면 빼고 경고). renderDocument 의 PNG·JPEG·PDF 는 기본 MAX_PIXELS(3,600만) */
+  maxImagePixels?: number
 }
 
 export interface SceneRenderResult {
@@ -74,10 +82,10 @@ export type RenderInput = string | ArrayBuffer | Buffer | Uint8Array
 async function loadBuffer(input: RenderInput): Promise<ArrayBuffer> {
   if (typeof input === "string") {
     try {
-      return toArrayBuffer(await readFile(input))
+      return toArrayBuffer(await readInputFile(input))
     } catch (err) {
       const code = err instanceof Error && "code" in err ? (err as NodeJS.ErrnoException).code : undefined
-      throw new KordocError(code === "ENOENT" ? `파일을 찾을 수 없습니다: ${input}` : `파일 읽기 실패: ${input}`)
+      throw new KordocError(code === "ENOENT" ? `파일을 찾을 수 없습니다: ${input}` : err instanceof KordocError ? `파일 읽기 실패: ${input} (${err.message})` : `파일 읽기 실패: ${input}`)
     }
   }
   if (Buffer.isBuffer(input)) return toArrayBuffer(input)
@@ -97,30 +105,213 @@ async function sourceFormatOf(buffer: ArrayBuffer): Promise<RenderSourceFormat> 
   throw new KordocError(`렌더 미지원 형식(${format}) — 레이아웃 렌더는 HWPX·HWP 만 지원합니다`)
 }
 
+type PageSelect = (pageCount: number) => Set<number>
+
+/**
+ * HWP5 는 HWPX 로 바꿔(hwpToHwpx) HWPX 조판으로 그린다 — 레코드 어댑터(renderHwp5Pages)보다 한컴 PDF 쪽 수에 가깝다
+ * (한컴 PDF 짝 HWP 1,172개: HWPX 로 1,158 · 어댑터 1,145. 2단 시험지 5개는 어댑터가 오른쪽 단을 새 쪽으로 못 세 절반 쪽이었다).
+ * 바꾸지 못하는 문서(손상·변환 미지원)는 어댑터로 그린다. 장면 형식은 "hwp" 그대로
+ */
+async function renderHwp(buffer: ArrayBuffer, options: Parameters<typeof renderHwp5Pages>[1], select?: PageSelect): Promise<HwpxPagesResult> {
+  let conv: { src: HwpxPartReader; warnings: string[] } | null = null
+  try { conv = await hwpxLikeAdapter(buffer, options?.password) } catch { conv = null }
+  if (conv) {
+    try {
+      const r = await renderHwpxPartsPages(conv.src, { ...options, password: undefined }, select)
+      r.scene.format = "hwp"
+      // 변환에서 빠진 내용(읽지 못한 구역 등)도 렌더 경고로 알린다
+      r.scene.warnings.unshift(...conv.warnings)
+      return r
+    } catch (err) {
+      // 고른 쪽이 없다는 오류는 어댑터로도 같다 — 그대로
+      // SVG 그리기 상한도 어댑터로 다시 그리면 같은 양을 또 쌓는다
+      if (err instanceof KordocError && /선택한 페이지가 없습니다|SVG 그리기 총량/.test(err.message)) throw err
+    }
+  }
+  return renderHwp5Pages(buffer, options, select)
+}
+
+/**
+ * 파서 reflowPages: 문서를 렌더러로 다시 짜 그리며 문단 줄·개체를 그린 쪽을 모은다(page-probe.ts, 쪽 SVG 는 조립하지 않는다).
+ * HWP 는 renderHwp 와 같은 길(HWPX 로 바꿔 그리고, 못 바꾸거나 못 그리면 레코드 어댑터)이다. adapter 면 바로 레코드 어댑터로 그린다
+ * (변환본이 문단 하나를 둘로 나눠 레코드 자리로 되돌릴 수 없을 때). 그리지 못하면 null, 쪽 상한(MAX_PROBE_PAGES)에 닿으면 stopped 인 기록
+ */
+export async function probeRenderedPages(buffer: ArrayBuffer, source: "hwp" | "hwpx", password?: string, adapter = false): Promise<PageProbe | null> {
+  const none = (): Set<number> => new Set()
+  try {
+    if (source === "hwpx") {
+      const probe = new PageProbe()
+      try {
+        await renderHwpxPages(buffer, { reflow: true, password, probe }, none)
+      } catch (err) {
+        if (!probe.stopped) throw err
+      }
+      return probe
+    }
+    let conv: { src: HwpxPartReader } | null = null
+    if (!adapter) try { conv = await hwpxLikeAdapter(buffer, password) } catch { conv = null }
+    if (conv) {
+      const probe = new PageProbe(true)
+      try {
+        await renderHwpxPartsPages(conv.src, { reflow: true, probe }, none)
+        return probe
+      } catch {
+        // 쪽 상한에 닿았으면 어댑터로 그려도 같다
+        if (probe.stopped) return probe
+      }
+    }
+    const probe = new PageProbe(true)
+    probe.viaAdapter = true
+    try {
+      renderHwp5Pages(buffer, { reflow: true, password, probe }, none)
+    } catch (err) {
+      if (!probe.stopped) throw err
+    }
+    return probe
+  } catch {
+    return null
+  }
+}
+
+/**
+ * HWP → HWPX 사본과 변환 경고. 표·그림 수가 레코드와 같을 때만 쓴다(변환이 빠뜨린 개체가 있으면 null → 어댑터).
+ * 표 id 는 어댑터·파서와 같은 `t{문서 순번}` 으로 바꾼다 — 표 영역 sourceId 로 파서 IRTable 과 맞추는 쪽(extractTables)이 그대로 돈다
+ */
+async function hwpxLikeAdapter(buffer: ArrayBuffer, password?: string): Promise<{ src: HwpxPartReader; warnings: string[] } | null> {
+  // 변환본은 ZIP 으로 묶지 않고 파트로 받는다. 레코드의 표·그림 수도 변환이 센다(컨테이너를 한 번 더 열지 않는다)
+  // 그림 파트는 렌더가 읽을 때 푼다(쓰지 않는 그림은 풀지 않는다)
+  const conv = hwpToHwpxParts(new Uint8Array(buffer), password ? { password } : undefined, true, true)
+  const { tables, pictures: pics } = conv.objects!
+  const xmlOf = (n: string): string => conv.parts.get(n)!.data as string
+  const names = [...conv.parts.keys()].filter(n => /^Contents\/section\d+\.xml$/.test(n)).sort((a, b) => Number(/\d+/.exec(a)![0]) - Number(/\d+/.exec(b)![0]))
+  const xmls = names.map(xmlOf)
+  // 레코드에는 구역 정의 안 바탕쪽 개체도 들었다 — 변환본은 바탕쪽을 masterpageN.xml 로 따로 두므로 함께 센다
+  // (바탕쪽에 그림·표가 있는 문서 둘이 구역 XML 만 세어 모자라 어댑터로 빠졌다: 편람 389쪽·교재 끝 빈 구역 쪽 빠짐, 한컴 PDF 384·46쪽)
+  const masterNames = [...conv.parts.keys()].filter(n => /^Contents\/masterpage\d+\.xml$/.test(n))
+  const masters = new Map(masterNames.map(n => [n.replace(/^Contents\/|\.xml$/g, ""), xmlOf(n)] as const))
+  const count = (re: RegExp) => [...xmls, ...masters.values()].reduce((n, x) => n + (x.match(re)?.length ?? 0), 0)
+  if (count(/<hp:tbl\b/g) !== tables || count(/<hp:pic\b/g) < pics) return null
+  // 레코드 순서대로 번호 — 구역마다 그 구역 정의의 바탕쪽 표가 먼저, 본문 표가 뒤(파서·어댑터 indexHwp5Tables 와 같다)
+  let k = 0
+  const renumber = (xml: string): string => xml.replace(/<hp:tbl\b([^>]*)>/g, (_m, a: string) => `<hp:tbl${a.replace(/\sid="[^"]*"/, "")} id="t${++k}">`)
+  const done = new Set<string>()
+  names.forEach((n, i) => {
+    for (const m of xmls[i].matchAll(/<hp:masterPage idRef="([^"]+)"/g)) {
+      const mx = masters.get(m[1])
+      if (mx === undefined || done.has(m[1])) continue
+      done.add(m[1])
+      conv.parts.set(`Contents/${m[1]}.xml`, { data: renumber(mx) })
+    }
+    conv.parts.set(n, { data: renumber(xmls[i]) })
+  })
+  // 파트를 ZIP 객체에 넣지 않고 그대로 렌더에 넘긴다. 묶은 사본을 렌더가 열 때 걸던 ZIP 상한(항목 수: 폴더 항목 포함·크기)을 건다:
+  // 넘으면 레코드 어댑터로. 그림 파트는 렌더가 쓰는 것만 푸므로 압축 크기로 센다(렌더가 그림마다·합계 상한을 따로 건다)
+  const folders = new Set<string>()
+  let total = 0
+  for (const [name, p] of conv.parts) {
+    for (let at = name.indexOf("/"); at >= 0; at = name.indexOf("/", at + 1)) folders.add(name.slice(0, at + 1))
+    total += p.packed ?? (typeof p.data === "string" ? Buffer.byteLength(p.data, "utf8") : p.data.length)
+  }
+  if (conv.parts.size + folders.size > MAX_ZIP_ENTRIES || total > MAX_DECOMPRESS_SIZE) return null
+  return { src: partsReader(conv.parts), warnings: conv.warnings.map(w => w.message) }
+}
+
+/**
+ * HWP 변환본 파트 → 렌더 파트 읽기. 글은 문자열 그대로, 그림은 렌더가 읽을 때 푼 바이트 그대로 준다(ZIP 객체에 넣고 다시 읽으면 한 벌씩
+ * 더 쥐었다). 그림 한 장 상한을 넘는 그림은 다 풀어 들지 않고 크기만 낸다(bytesUpTo)
+ */
+function partsReader(parts: Map<string, HwpxPart>): HwpxPartReader {
+  // 더 큰 버퍼의 조각이면 떼어 준다(장면이 그림을 들 때 문서 버퍼를 붙잡지 않게)
+  const bytesOf = (d: Uint8Array | string): Uint8Array => typeof d === "string" ? Buffer.from(d, "utf8") : d.byteLength < d.buffer.byteLength ? new Uint8Array(d) : d
+  return {
+    names: [...parts.keys()],
+    // 묶은 사본은 글을 UTF-8 로 담았다 읽어 짝 없는 대리 문자가 U+FFFD 였다: 같게
+    text: async name => {
+      const d = parts.get(name)!.data
+      return typeof d === "string" ? (d as string & { toWellFormed(): string }).toWellFormed() : Buffer.from(d.buffer, d.byteOffset, d.byteLength).toString("utf8")
+    },
+    bytes: async name => bytesOf(parts.get(name)!.data),
+    bytesUpTo: async (name, max) => {
+      const p = parts.get(name)!
+      const r = p.upTo ? await p.upTo(max) : p.data
+      return typeof r === "number" ? r : bytesOf(r)
+    },
+  }
+}
+
 /**
  * 문서 → RenderScene + 선택 페이지 SVG. 페이지 선택은 조립 단계에서 걸러 비선택 페이지의 SVG 문자열을 만들지 않는다.
  * 선택 결과가 비면(범위 밖) KordocError.
  */
 export async function renderDocumentToScene(input: RenderInput, options: SceneRenderOptions = {}): Promise<SceneRenderResult> {
-  const buffer = await loadBuffer(input)
-  const source = await sourceFormatOf(buffer)
-  const select = options.pages !== undefined
+  const { scene, pageSvgs } = await renderPages(input, options, pageSelect(options))
+  return { scene, pageSvgs }
+}
+
+/** options.pages → 쪽 선택(선택 결과가 비면 KordocError). 없으면 전 쪽(undefined) */
+function pageSelect(options: SceneRenderOptions): PageSelect | undefined {
+  // 읽지 못한 쪽 범위 조각은 렌더 전에 거절한다
+  const bad = pageRangeError(options.pages)
+  if (bad) throw new KordocError(bad)
+  return options.pages !== undefined
     ? (pageCount: number) => {
       const set = parsePageRange(options.pages!, pageCount)
       if (set.size === 0) throw new KordocError(`선택한 페이지가 없습니다 — 문서는 ${pageCount}쪽 (pages: ${JSON.stringify(options.pages)})`)
       return set
     }
     : undefined
-  const renderOptions = { reflow: options.reflow ?? true, reflowMode: options.reflowMode, highlights: options.highlights, maxImageBytes: options.maxImageBytes }
-  const { scene, pageSvgs } = source === "hwp"
-    ? renderHwp5Pages(buffer, { ...renderOptions, password: options.password }, select)
+}
+
+async function renderPages(input: RenderInput, options: SceneRenderOptions, select?: PageSelect): Promise<HwpxPagesResult> {
+  const buffer = await loadBuffer(input)
+  const source = await sourceFormatOf(buffer)
+  const renderOptions = { reflow: options.reflow ?? true, reflowMode: options.reflowMode, highlights: options.highlights, maxImageBytes: options.maxImageBytes, maxImagePixels: options.maxImagePixels }
+  return source === "hwp"
+    ? await renderHwp(buffer, { ...renderOptions, password: options.password }, select)
     : await renderHwpxPages(buffer, { ...renderOptions, password: options.password }, select)
-  return { scene, pageSvgs }
+}
+
+/**
+ * 한 문서(레이아웃 HTML·PDF)에 함께 싣는 선택 쪽 SVG. 쪽은 그림 심볼 없이 #binN 참조만 두고 심볼·defs 는 defs 로 한 번만 싣는다.
+ * 쪽마다 독립 SVG 를 차례로 넣으면 그림 data URL 을 쪽 수만큼 되실어 30MB 그림을 20쪽에서 쓰는 문서가 RangeError(문자열 상한)였다
+ */
+async function renderSharedPages(input: RenderInput, options: SceneRenderOptions): Promise<SceneRenderResult & { defs: string }> {
+  const select = pageSelect(options)
+  let chosen: Set<number> | undefined
+  // 선택만 받아 두고 독립 쪽 SVG 는 만들지 않는다(조립은 아래에서 한 번에)
+  const r = await renderPages(input, options, pageCount => { chosen = select?.(pageCount); return new Set() })
+  const { svgs, defs } = r.sharedPageSvgs(chosen ? [...chosen].sort((a, b) => a - b) : r.scene.pages.map(p => p.page))
+  return { scene: r.scene, pageSvgs: svgs, defs }
+}
+
+/** 한 번 조판한 문서 — 쪽 SVG 는 부를 때 조립한다(미리보기처럼 쪽을 차례로 넘기는 쓰임) */
+export interface LaidOutDocument {
+  scene: RenderScene
+  /** 1-based 쪽의 standalone SVG. 없는 쪽은 undefined */
+  pageSvg(page: number): string | undefined
+}
+
+/**
+ * 문서를 한 번 조판해 두고 쪽 SVG 를 그때그때 꺼낸다. renderDocumentToScene 은 부를 때마다 문서 전체를 다시 조판하므로
+ * 쪽을 몇 장씩 나눠 그리는 미리보기는 이것을 들고 있는다(쪽 버퍼·그림 원본은 이미 메모리에 있어 조립만 한다. 그림 data URI 는
+ * 꺼내는 쪽이 쓰는 그림만 그때 만든다).
+ */
+export async function layoutDocument(input: RenderInput, options: Omit<SceneRenderOptions, "pages"> = {}): Promise<LaidOutDocument> {
+  const buffer = await loadBuffer(input)
+  const source = await sourceFormatOf(buffer)
+  const renderOptions = { reflow: options.reflow ?? true, reflowMode: options.reflowMode, highlights: options.highlights, maxImageBytes: options.maxImageBytes, password: options.password }
+  const none = () => new Set<number>()
+  const r = source === "hwp" ? await renderHwp(buffer, renderOptions, none) : await renderHwpxPages(buffer, renderOptions, none)
+  return { scene: r.scene, pageSvg: r.pageSvg }
 }
 
 /** 통합 렌더 — 포맷별 자산. 래스터·PDF 는 선택 페이지만 처리한다 */
 export async function renderDocument(input: RenderInput, options: RenderDocumentOptions): Promise<RenderDocumentResult> {
-  const { scene, pageSvgs } = await renderDocumentToScene(input, options)
+  // PNG·JPEG·PDF 는 그림을 화소대로 푼다(래스터는 이 프로세스, PDF 는 Chromium). 머리에 적힌 화소 수가 PDF 그림 경로와 같은 상한을 넘는 그림은 빼고 경고한다.
+  // 20000×20000 1비트 PNG(48KB) 하나로 PNG 렌더 RSS 가 3.6GB 였다. SVG·HTML 은 그림을 풀지 않고 그대로 싣는다
+  if ((options.format === "png" || options.format === "jpeg" || options.format === "pdf") && options.maxImagePixels === undefined) options = { ...options, maxImagePixels: MAX_PIXELS }
+  const shared = options.format === "html" || options.format === "pdf" ? await renderSharedPages(input, options) : undefined
+  const { scene, pageSvgs } = shared ?? await renderDocumentToScene(input, options)
   const pageNos = [...pageSvgs.keys()].sort((a, b) => a - b)
   const sizeOf = (n: number) => scene.pages.find(p => p.page === n)!
   const assets: RenderAsset[] = []
@@ -129,18 +320,22 @@ export async function renderDocument(input: RenderInput, options: RenderDocument
       for (const n of pageNos) { const p = sizeOf(n); assets.push({ format: "svg", page: n, data: pageSvgs.get(n)!, width: p.width, height: p.height, mimeType: "image/svg+xml" }) }
       break
     case "html":
-      assets.push({ format: "html", data: renderSceneToHtml(scene, pageSvgs, { title: options.title }), mimeType: "text/html" })
+      assets.push({ format: "html", data: renderSceneToHtml(scene, pageSvgs, { title: options.title, defs: shared?.defs }), mimeType: "text/html" })
       break
     case "png":
-    case "jpeg":
+    case "jpeg": {
+      // 쪽 안 SVG 그림은 문서에 한 번 미리 래스터한다(못 그린 그림은 빼고 장면 경고로)
+      const svgImages = new Map<string, string>()
       for (const n of pageNos) {
         const p = sizeOf(n)
-        const r = await rasterizePageSvg(pageSvgs.get(n)!, p.width, p.height, { format: options.format, maxWidthPx: options.maxWidthPx, quality: options.quality })
+        const r = await rasterizePageSvg(pageSvgs.get(n)!, p.width, p.height, { format: options.format, maxWidthPx: options.maxWidthPx, quality: options.quality, svgImages })
+        if (r.warnings) scene.warnings.push(...r.warnings.map(w => `${n}쪽: ${w}`))
         assets.push({ format: options.format, page: n, data: r.data, width: r.widthPx, height: r.heightPx, scale: r.scale, mimeType: r.mimeType })
       }
       break
+    }
     case "pdf": {
-      const html = renderSceneToHtml(scene, pageSvgs, { title: options.title })
+      const html = renderSceneToHtml(scene, pageSvgs, { title: options.title, defs: shared?.defs })
       assets.push({ format: "pdf", data: await renderHtmlToPdf(html, { browserExecutablePath: options.browserExecutablePath }), mimeType: "application/pdf" })
       break
     }

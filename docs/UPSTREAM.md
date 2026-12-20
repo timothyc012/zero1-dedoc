@@ -187,3 +187,11 @@ The Ministry of Finance republished the August 2026 tax PDF and its XLSX at the 
 - `tests/bmf-gold-fixture.test.ts` and `tests/bmf-front-gold.test.ts` follow the new gold; `bench/german-native-docling.py` and `bench/pdf-grid-trace.mjs` take the new hash.
 - Result: current main (`3dc0eb6f`) and the v4.25.5 build (`105e1f53`) both pass (front pages 714 aligned values, pages 4–11 2,318 aligned values).
 - Not changed: the 20-document Office/PDF development gate (`bench/office-pdf-manifest.json`, `bench/office-pdf-baseline.json`, `bench/office-cell-provenance-baseline.json`, `bench/bmf-gold-baseline.json`). It still pins the original BMF files and may only be re-recorded on its approved parser commit; its other 18 inputs are not on this machine.
+
+## 2026-12-20 · Kordoc v4.25.106
+
+Merged upstream 4fa0bdc063dcab81f6b89b64b63e6024be677e45 over fc087af7. The fork retains German recognition, PDF-space coordinates, cell provenance and presentation ordering. The split PDF modules carry the fork's table changes. The presentation reader observes the shared document cut budget.
+
+OpenDataLoader 7af1d8f4d0c09f51ea1a5c6ba5f66e993286d109, unchanged evaluator and ground truth, 200 PDFs, no missing predictions. [Per-document scores](benchmarks/zero1-v4.25.106.csv) include reading order, tables and heading hierarchy. Auto OCR overall moved from 0.965041 to 0.965507. Explicit OCR off moved from 0.939171 to 0.939549. The old harness passed undefined when OCR was off, so the explicit off comparison used the same updated harness for both builds.
+
+The two hash-pinned German smoke inputs passed. Type checking and the distribution build passed. The focused HWP/HWPX, PDF grid/clip, OCR, presentation and spreadsheet suite reported 721 passed, one skipped. Private Korean corpus verification remains outstanding.

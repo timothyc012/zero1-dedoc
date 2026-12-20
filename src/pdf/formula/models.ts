@@ -17,6 +17,7 @@ import { join, dirname } from "path"
 import { pipeline } from "stream/promises"
 import { Readable } from "stream"
 import { assertNetworkAllowed } from "../../shared/offline.js"
+import { KordocError } from "../../utils.js"
 import { cleanupModelDownloadPartials, modelDownloadPartialPath } from "./model-partials.js"
 
 export interface ModelSpec {
@@ -161,7 +162,7 @@ export type ProgressHandler = (p: DownloadProgress) => void
  * - 이미 있고 SHA 일치 → skip
  * - 없음 → 다운로드 후 SHA 검증. 실패 시 파일 삭제.
  */
-export async function ensureModelsIn(dir: string, specs: ReadonlyArray<ModelSpec>, onProgress?: ProgressHandler): Promise<void> {
+export async function ensureModelsIn(dir: string, specs: ReadonlyArray<ModelSpec>, onProgress?: ProgressHandler, opts?: { stallMs?: number }): Promise<void> {
   await mkdir(dir, { recursive: true })
 
   for (const spec of specs) {
@@ -181,13 +182,38 @@ export async function ensureModelsIn(dir: string, specs: ReadonlyArray<ModelSpec
 
     // Keep the destination until atomic replacement; another process may have
     // finished a valid download since our initial check.
-    await downloadToFile(spec, localPath, onProgress)
+    await downloadToFile(spec, localPath, onProgress, opts?.stallMs)
   }
 }
 
-/** 필요한 모든 수식 모델을 다운로드/검증한다. */
+/** 진행 중인 캐시 모델 준비(경로 → 일). 같은 파일을 동시에 준비하는 호출은 이것을 같이 기다린다(parse 둘이 det 를 두 번 받으러 갔다) */
+const inFlight = new Map<string, Promise<void>>()
+
+/**
+ * 캐시 모델 준비(검증·받기). 이 프로세스에서 SHA-256 을 확인한 파일(크기·수정 시각이 같으면)은 다시 해시하지 않고, 같은 파일을
+ * 준비하는 중이면 그 일을 같이 기다린다. 수식 모델 155MB 를 부를 때마다 다시 해시했다
+ */
+export async function ensureCachedModels(dir: string, specs: ReadonlyArray<ModelSpec>, onProgress?: ProgressHandler): Promise<void> {
+  for (const spec of specs) {
+    const path = join(dir, spec.filename)
+    const stamp = await fileStamp(path), seen = checkedInProcess.get(path)
+    if (stamp && seen?.valid && seen.stamp === stamp) continue
+    let p = inFlight.get(path)
+    if (!p) {
+      p = (async () => {
+        await ensureModelsIn(dir, [spec], onProgress)
+        const s = await fileStamp(path)
+        if (s) checkedInProcess.set(path, { stamp: s, valid: true })
+      })().finally(() => inFlight.delete(path))
+      inFlight.set(path, p)
+    }
+    await p
+  }
+}
+
+/** 필요한 모든 수식 모델을 다운로드/검증한다(프로세스에서 확인한 파일은 다시 해시하지 않는다). */
 export async function ensureFormulaModels(onProgress?: ProgressHandler): Promise<void> {
-  return ensureModelsIn(getFormulaModelsDir(), ALL_FORMULA_MODELS, onProgress)
+  return ensureCachedModels(getFormulaModelsDir(), ALL_FORMULA_MODELS, onProgress)
 }
 
 /** 단일 모델만 확인/다운로드 (진단 UI 에서 개별 상태 새로고침용) */
@@ -201,6 +227,24 @@ export async function ensureSingleModel(spec: ModelSpec, onProgress?: ProgressHa
     return
   }
   await downloadToFile(spec, localPath, onProgress)
+}
+
+/** 이 프로세스에서 SHA-256 을 확인한 캐시 파일(경로 → 크기:수정 시각과 맞았나). 깨진 파일도 기억해 자동 OCR 이 파싱마다 다시 해시하지 않는다 */
+const checkedInProcess = new Map<string, { stamp: string; valid: boolean }>()
+const fileStamp = async (path: string): Promise<string | null> => {
+  try { const st = await stat(path); return st.isFile() && st.size > 0 ? `${st.size}:${st.mtimeMs}` : null } catch { return null }
+}
+
+/** 캐시의 모델 파일이 있고 SHA-256 이 맞나. 받지 않는다(자동 OCR). 같은 파일(크기·수정 시각)은 프로세스에서 한 번만 해시한다 */
+export async function cachedModelValid(dir: string, spec: ModelSpec): Promise<boolean> {
+  const path = join(dir, spec.filename)
+  const stamp = await fileStamp(path)
+  if (!stamp) return false
+  const seen = checkedInProcess.get(path)
+  if (seen?.stamp === stamp) return seen.valid
+  const valid = await isExistingValid(path, spec.sha256)
+  checkedInProcess.set(path, { stamp, valid })
+  return valid
 }
 
 async function isExistingValid(localPath: string, sha256Expected: string): Promise<boolean> {
@@ -218,16 +262,32 @@ async function isExistingValid(localPath: string, sha256Expected: string): Promi
   }
 }
 
+/** 받은 바이트가 이 시간(ms) 동안 없으면 받기를 끊는다(응답 전 기다림 포함). 손글씨 rec 받기는 쪽 제한 시간 밖에서 기다리므로 끝이 있어야 한다 */
+export const MODEL_STALL_MS = 60_000
+
+/** 오류 사유 코드(ENOTFOUND·ECONNREFUSED·ENOSPC 등). 경로·주소는 싣지 않는다 */
+function errCode(e: unknown): string {
+  const o = e as { code?: unknown; cause?: { code?: unknown } } | null
+  const code = typeof o?.code === "string" ? o.code : typeof o?.cause?.code === "string" ? o.cause.code : ""
+  return code ? ` ${code}` : ""
+}
+
 async function downloadToFile(
   spec: ModelSpec,
   localPath: string,
   onProgress?: ProgressHandler,
+  stallMs = MODEL_STALL_MS,
 ): Promise<void> {
   // 폐쇄망 모드에서는 요청 자체를 보내지 않는다 (사이드로드 안내로 대체)
   assertNetworkAllowed(
     `${spec.name} 모델 다운로드`,
     spec.offlineHint ?? "온라인 PC에서 `kordoc models --export <디렉토리>` 로 내보낸 뒤 이 PC에서 `kordoc models --import <디렉토리>` 하거나, KORDOC_MODEL_CACHE 로 모델 캐시 경로를 지정하세요",
   )
+  // 실패는 KordocError "모델 받기 실패(사유)" 로: 사용자 문장에 전체 주소는 넣지 않고 호스트 이름만. 종전엔 일반 Error 에 주소가
+  // 그대로 실리거나 fetch 의 영어 원문("fetch failed")이 나갔고, 이미지 입력은 원인 없이 "문서 처리 중 오류" 로 가려졌다
+  let host = "모델 서버"
+  try { host = new URL(spec.url).host } catch { /* 스펙 주소는 늘 올바르다 */ }
+  const fail = (why: string) => new KordocError(`${spec.name} 모델 받기 실패(${why})`)
 
   // 먼저 .part 로 받고 검증 후 rename — 중단된 다운로드가 "정상 파일"로 오인되는 걸 방지
   // Batch workers may download the same missing model concurrently. Never share
@@ -235,17 +295,28 @@ async function downloadToFile(
   const partPath = modelDownloadPartialPath(localPath)
   await mkdir(dirname(localPath), { recursive: true })
 
+  // 받기가 멈추면(응답 전 기다림 포함, 받은 바이트 없이 stallMs) 신호로 끊는다
+  const ac = new AbortController()
+  const stalled = fail(`${host} ${Math.round(stallMs / 1000)}초 동안 응답 없음`)
+  let timer: NodeJS.Timeout | undefined
+  const arm = () => { clearTimeout(timer); timer = setTimeout(() => ac.abort(stalled), stallMs) }
+
   try {
-    const resp = await fetch(spec.url, {
-      headers: {
-        // HF CDN 은 UA 없으면 가끔 403 을 뱉는다
-        "User-Agent": "kordoc-formula-ocr/1.0 (+https://github.com/chrisryugj/kordoc)",
-      },
-    })
+    arm()
+    let resp: Response
+    try {
+      resp = await fetch(spec.url, {
+        headers: {
+          // HF CDN 은 UA 없으면 가끔 403 을 뱉는다
+          "User-Agent": "kordoc-formula-ocr/1.0 (+https://github.com/chrisryugj/kordoc)",
+        },
+        signal: ac.signal,
+      })
+    } catch (e) {
+      throw ac.signal.aborted ? stalled : fail(`${host} 연결 실패${errCode(e)}`)
+    }
     if (!resp.ok || !resp.body) {
-      throw new Error(
-        `${spec.name} 다운로드 실패: HTTP ${resp.status} ${resp.statusText} (${spec.url})`,
-      )
+      throw fail(`${host} HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ""}`)
     }
 
     const lenHeader = resp.headers.get("content-length")
@@ -257,9 +328,11 @@ async function downloadToFile(
     const ws = createWriteStream(partPath)
     try {
       const reader = Readable.fromWeb(resp.body as unknown as import("stream/web").ReadableStream)
+      ac.signal.addEventListener("abort", () => reader.destroy(stalled), { once: true })
       reader.on("data", (chunk: Buffer | Uint8Array) => {
+        arm()
         downloaded += chunk.length
-        if (downloaded > maxBytes) reader.destroy(new Error(`응답이 예상 크기(${spec.sizeMb}MB)를 크게 넘습니다`))
+        if (downloaded > maxBytes) reader.destroy(fail(`응답이 예상 크기 ${spec.sizeMb}MB 를 크게 넘음`))
         onProgress?.({
           spec,
           downloaded,
@@ -269,7 +342,12 @@ async function downloadToFile(
       })
       await pipeline(reader, ws)
     } catch (e) {
-      throw new Error(`${spec.name} 스트리밍 실패: ${(e as Error).message}`)
+      if (e instanceof KordocError) throw e
+      if (ac.signal.aborted) throw stalled
+      // 받는 중 끊긴 연결·디스크 쓰기 실패(코드로 가린다: ECONNRESET·ENOSPC 등)
+      throw fail(`받는 중 중단${errCode(e)}`)
+    } finally {
+      clearTimeout(timer)
     }
 
     onProgress?.({
@@ -284,20 +362,19 @@ async function downloadToFile(
     try {
       actual = await sha256OfFile(partPath)
     } catch (e) {
-      throw new Error(`${spec.name} SHA 계산 실패: ${(e as Error).message}`)
+      throw fail(`받은 파일 검증 실패${errCode(e)}`)
     }
 
     if (actual !== spec.sha256) {
-      throw new Error(
-        `${spec.name} SHA256 mismatch: expected ${spec.sha256}, got ${actual} — 모델 URL 이 오염되었거나 전송 중 손상되었습니다.`,
-      )
+      // "SHA256 mismatch" 는 그대로 둔다(로그·시험이 이 말로 찾는다)
+      throw fail("받은 파일 SHA256 mismatch: 주소의 파일이 바뀌었거나 전송 중 손상")
     }
 
     try {
       await rename(partPath, localPath)
     } catch (err) {
       // Windows may refuse replacement while another downloader reads the completed file.
-      if (!await isExistingValid(localPath, spec.sha256)) throw err
+      if (!await isExistingValid(localPath, spec.sha256)) throw fail(`저장 실패${errCode(err)}`)
     }
     onProgress?.({
       spec,
@@ -306,6 +383,7 @@ async function downloadToFile(
       phase: "done",
     })
   } finally {
+    clearTimeout(timer)
     // Successful rename already removed this path. Process termination bypasses
     // finally; the next ensure call reclaims it only after proving the owner dead.
     try { await unlink(partPath) } catch { /* Preserve the original outcome. */ }
