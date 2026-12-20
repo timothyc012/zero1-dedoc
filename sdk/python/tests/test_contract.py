@@ -128,7 +128,7 @@ def test_decode_ocr_line_candidates() -> None:
 def test_existing_types_unchanged_with_candidates() -> None:
     """후보가 실린 응답을 읽어도 기존 타입의 필드·repr·asdict·동등성은 그대로다 (후보는 ParseResult.ocr_line_candidates 로만)."""
     assert [f.name for f in dataclasses.fields(OcrLine)] == ["text", "box", "confidence", "dropped"]
-    assert [f.name for f in dataclasses.fields(OcrPageLines)] == ["page_number", "width", "height", "scale", "deskew_angle", "regions_only", "lines"]
+    assert [f.name for f in dataclasses.fields(OcrPageLines)] == ["page_number", "width", "height", "scale", "deskew_angle", "regions_only", "lines", "page_rotation"]
     # 공개 필드는 그대로(_refused 는 받지 않은 dataRef.path 를 read() 오류에 싣는 내부 칸)
     assert Image.__slots__ == ("filename", "mime_type", "source", "path", "byte_length", "_b64", "_refused")
     line = ParseResult(FIX["responses"][8]["result"]).ocr_lines[0].lines[0]

@@ -175,7 +175,8 @@ class ContractTest {
     @Test
     void existingTypesUnchangedWithCandidates() throws IOException {
         assertEquals(4, OcrPageLines.Line.class.getRecordComponents().length);
-        assertEquals(7, OcrPageLines.class.getRecordComponents().length);
+        assertEquals(8, OcrPageLines.class.getRecordComponents().length);
+        assertEquals("pageRotation", OcrPageLines.class.getRecordComponents()[7].getName());
         assertTrue(java.lang.reflect.Modifier.isFinal(Image.class.getModifiers()));
         OcrPageLines.Line line = new ParseResult((ObjectNode) fixture().get("responses").get(8).get("result"), null).ocrLines().orElseThrow().get(0).lines().get(0);
         assertEquals(new OcrPageLines.Line("대한민국 정부 2026", new OcrPageLines.Box(118, 105, 640, 60), 0.9868, false), line);

@@ -149,7 +149,10 @@ describe("빈 쪽과 손글씨 rec 받기 (55차 리뷰 M2)", () => {
       const r = await parse(scanPdf(2, true), { ocr: true })
       assert.ok(r.success)
       assert.deepEqual(fetched, [])
-      assert.ok(!(r.warnings ?? []).some(w => w.code === "OCR_FAILED"), JSON.stringify(r.warnings))
+      // Zero1 reports an empty full-page OCR result without downloading handwriting weights.
+      const empty = (r.warnings ?? []).filter(w => w.code === "OCR_FAILED")
+      assert.deepEqual(empty.map(w => w.page).sort(), [1, 2])
+      for (const warning of empty) assert.match(warning.message, /OCR 결과 없음$/)
     })
   })
 
