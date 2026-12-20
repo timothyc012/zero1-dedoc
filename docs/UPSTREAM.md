@@ -195,3 +195,9 @@ Merged upstream 4fa0bdc063dcab81f6b89b64b63e6024be677e45 over fc087af7. The fork
 OpenDataLoader 7af1d8f4d0c09f51ea1a5c6ba5f66e993286d109, unchanged evaluator and ground truth, 200 PDFs, no missing predictions. [Per-document scores](benchmarks/zero1-v4.25.106.csv) include reading order, tables and heading hierarchy. Auto OCR overall moved from 0.965041 to 0.965507. Explicit OCR off moved from 0.939171 to 0.939549. The old harness passed undefined when OCR was off, so the explicit off comparison used the same updated harness for both builds.
 
 The two hash-pinned German smoke inputs passed. Type checking and the distribution build passed. The focused HWP/HWPX, PDF grid/clip, OCR, presentation and spreadsheet suite reported 721 passed, one skipped. Private Korean corpus verification remains outstanding.
+
+## 2026-12-20 · Kordoc v4.26.1
+
+Merged upstream 22eec3a534a7ce7d73910760f5bff7452643c037 over e2f2ae66. Retained raw XLS/XLSX cell provenance alongside superscript and subscript markup and kept the deterministic ODT range check. The upstream DOCX, presentation, HWP and PDF changes are included.
+
+The public 200-document evaluator (OpenDataLoader 7af1d8f4d0c09f51ea1a5c6ba5f66e993286d109) returned the same totals with automatic OCR (0.965507) and explicit OCR off (0.939549) as the prior build. See [document-level comparison](benchmarks/zero1-v4.26.1.csv). German smoke passed. The private Korean corpus was unavailable.

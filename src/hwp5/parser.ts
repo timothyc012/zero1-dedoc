@@ -1,6 +1,6 @@
 /** HWP 5.x 바이너리 파서 — OLE2 컨테이너 → 섹션 → Markdown */
 
-import { createRequire } from "node:module"
+import writer from "cfb"
 import { deflateRawSync } from "node:zlib"
 import {
   readRecords, decompressStream, parseFileHeader, parseDocInfo, FLAG_COMPRESSED, FLAG_ENCRYPTED,
@@ -10,6 +10,7 @@ import {
 import { extractHwp5Images, extractHwp5ImagesLenient, collectHwp5BinData, collectHwp5BinDataLenient, normalizeBinPayload, type BinBudget } from "./images.js"
 import { inlineImagesIntoMarkdown, type PixelBudget } from "../image/transcode.js"
 import { decryptViewText } from "./crypto.js"
+import { trackHiddenTags, withViewTextLineSegs } from "./track-viewtext.js"
 import { CfbReadLimitError, parseLenientCfb, type LenientCfbContainer } from "./cfb-lenient.js"
 import { readCfb, findCfb, type ReadCfbContainer } from "./cfb-read.js"
 import { blocksToMarkdown, flattenLayoutTables, dedupeRunningHeaders, tableBudgetWarning } from "../table/builder.js"
@@ -22,7 +23,7 @@ import { assertDecryptedDocInfo, assertSupportedEncryptVersion, decryptPasswordS
 import { isFormLabelLine, KordocError, toArrayBuffer } from "../utils.js"
 import { TOC_ENTRY_BLOCKS } from "../toc-entry.js"
 import { parsePageRange } from "../page-range.js"
-import { detectHwp5SectionPages, type Hwp5SectionPageDetect } from "./page-boundary.js"
+import { blankHwp5Section, detectHwp5SectionPages, type Hwp5SectionPageDetect } from "./page-boundary.js"
 import { hwp5RenderedPages } from "./page-reflow-fallback.js"
 import type { PageProbe } from "../render/page-probe.js"
 import { indexHwp5Tables } from "./table-ids.js"
@@ -201,12 +202,34 @@ export function readHwp5SectionRecords(c: Hwp5Container, sections: Array<Buffer 
   return decodeHwp5Sections(c, sections, warnings, maxRecords).map(section => section?.records ?? null)
 }
 
-interface DecodedSection { data: Buffer; records: HwpRecord[]; truncated?: boolean }
+/** records 는 쪽·렌더가 쓰는 레코드(변경 추적 문서는 ViewText 줄 캐시를 옮겨 심은 것). bodyRecords 는 그때의 BodyText 원래 레코드:
+ *  차트 조판 사본은 data 바이트 위의 레코드 자리로 구역을 다시 쓰므로 원래 레코드를 써야 한다 */
+interface DecodedSection { data: Buffer; records: HwpRecord[]; bodyRecords?: HwpRecord[]; truncated?: boolean }
 
 function decodeHwp5Sections(c: Hwp5Container, sections: Array<Buffer | null>, warnings: ParseWarning[], maxRecords = MAX_RECORDS): (DecodedSection | null)[] {
   const out: (DecodedSection | null)[] = []
   let totalDecompressed = 0
   let recordsLeft = maxRecords
+  // 변경 추적 문서는 한컴이 ViewText 로 조판해 줄 캐시도 ViewText 에 있다(track-viewtext.ts). 글은 BodyText 그대로 쓴다
+  const track = !c.distribution && !c.encrypted && (c.header.flags & FLAG_TRACK_CHANGES) !== 0
+  let isHidden: ((tag: number) => boolean) | undefined
+  const viewTextSegs = (si: number, records: HwpRecord[]): HwpRecord[] | null => {
+    try {
+      const raw = c.findStream(`/ViewText/Section${si}`)
+      if (!raw) return null
+      const view = c.compressed ? decompressStream(Buffer.from(raw)) : Buffer.from(raw)
+      totalDecompressed += view.length
+      if (totalDecompressed > MAX_TOTAL_DECOMPRESS) throw new KordocError("총 압축 해제 크기 초과 (decompression bomb 의심)")
+      if (!isHidden) {
+        const info = c.findStream("/DocInfo")
+        isHidden = trackHiddenTags(info ? readRecords(c.compressed ? decompressStream(Buffer.from(info)) : Buffer.from(info)) : [])
+      }
+      return withViewTextLineSegs(records, readRecords(view, undefined, recordsLeft), isHidden)
+    } catch (err) {
+      if (err instanceof KordocError) throw err
+      return null
+    }
+  }
   for (let si = 0; si < sections.length; si++) {
     const raw = sections[si]
     if (!raw) { out.push(null); continue }
@@ -220,7 +243,9 @@ function decodeHwp5Sections(c: Hwp5Container, sections: Array<Buffer | null>, wa
       const info: { truncated?: boolean; cut?: boolean } = {}
       const records = readRecords(data, info, recordsLeft)
       recordsLeft -= records.length
-      out.push({ data, records, truncated: info.truncated })
+      // 손상된 구역(압축 꼬리 CRC·크기 불일치, 잘림)은 BodyText 와 ViewText 의 대응을 믿을 수 없다
+      const viewed = track && !info.truncated && !info.cut && !check.damaged ? viewTextSegs(si, records) : null
+      out.push(viewed ? { data, records: viewed, bodyRecords: records, truncated: info.truncated } : { data, records, truncated: info.truncated })
       if (info.truncated) {
         warnings.push({ page: si + 1, message: `섹션 ${si + 1}: 문서 레코드 ${maxRecords.toLocaleString("en-US")}개 상한에서 읽기를 멈춰 뒤 내용이 빠졌습니다`, code: "PARTIAL_PARSE" })
       }
@@ -273,7 +298,11 @@ export function parseHwp5Document(buffer: Buffer, options?: ParseOptions, budget
   const sectionRecords = decodedSections.map(section => section?.records ?? null)
   // 글자 모양 id → 글자 크기(기준 크기 @42, 1000 = 10pt). 칸 줄 정보 없는 글 칸의 높이 근거를 따질 때 쓴다(#380)
   const charSize = (id: number): number | undefined => docInfo?.charShapes[id]?.fontSize || undefined
-  const sectionDetects: (Hwp5SectionPageDetect | null)[] = sectionRecords.map(r => r ? detectHwp5SectionPages(r, charSize) : null)
+  // 문단 모양 id → 번호 문단(머리 종류 2). 칸 저장 높이를 넘는 낡은 번호 문단 칸 캐시를 가린다(staleNumberCell)
+  const numberPara = (id: number): boolean => docInfo?.paraShapes[id]?.headType === 2
+  // 옛 HWP 형식(5.1 미만) 저장본은 표 높이(sz)를 넘는 여러 행 칸이 흐름 행 높이를 정하지 않는다(FlowTable.spanCap)
+  const spanCap = c.header.versionMajor === 5 && c.header.versionMinor < 1
+  const sectionDetects: (Hwp5SectionPageDetect | null)[] = sectionRecords.map(r => r ? detectHwp5SectionPages(r, charSize, numberPara, spanCap) : null)
   // 표 순번(sourceId) 프리패스 — 렌더 어댑터(#75)와 같은 규칙(table-ids.ts)
   const sectionTableIds: Map<number, string>[] = []
   {
@@ -291,8 +320,11 @@ export function parseHwp5Document(buffer: Buffer, options?: ParseOptions, budget
   const firstReflowed = layoutPages ? sectionDetects.findIndex(d => d?.reflowed) : -1
   const reflowFrom = firstReflowed < 0 ? undefined : sectionDetects.slice(0, firstReflowed).reduce((sum, d) => sum + d!.pages, 0) + 1
   metadata.pageMode = reflowFrom != null ? "reflow" : layoutPages ? "layout" : "section"
+  // 문서 끝의 빈 구역(글·개체·바탕쪽 없음)은 쪽으로 세지 않는다 — 렌더러도 찍지 않는다(hwpx/parser.ts 와 같다)
+  let tailBlank = 0
+  for (let si = sectionRecords.length - 1; si > 0 && sectionRecords[si] && blankHwp5Section(sectionRecords[si]!); si--) tailBlank += sectionDetects[si]?.pages ?? 0
   metadata.pageCount = layoutPages
-    ? Math.max(sectionDetects.reduce((sum, d) => sum + (d?.pages ?? 0), 0), 1)
+    ? Math.max(sectionDetects.reduce((sum, d) => sum + (d?.pages ?? 0), 0) - tailBlank, 1)
     : sections.length
   const pageFilter = options?.pages ? parsePageRange(options.pages, metadata.pageCount) : null
   if (pageFilter && !layoutPages) {
@@ -479,6 +511,10 @@ export function parseHwp5Document(buffer: Buffer, options?: ParseOptions, budget
         return chartOles.get(id)!
       }
       chartSource = prepareChartRenderSource(c, sections, decodedSections, chartAnchorPages, chartTableAnchorPages, holdsChart, layoutPages ? sectionDetects : undefined)
+      if (chartSource.chartAnchorPages && !chartSource.chartRenderBuffer && metadata.pageMode === "layout" && metadata.pageCount > 1
+        && !encrypted && !c.distribution && !warnings.some(w => w.code === "PARTIAL_PARSE") && completeOleRefs(decodedSections, oleRefs)) {
+        chartSource.completeChartOleRefs = oleRefs
+      }
     }
   }
   const readChartOle: InternalParseResult["readChartOle"] = async (section, paragraph, control, renderWarnings, cell) => {
@@ -492,6 +528,22 @@ export function parseHwp5Document(buffer: Buffer, options?: ParseOptions, budget
   return { markdown, blocks: flatBlocks, metadata, outline: outline.length > 0 ? outline : undefined, warnings: warnings.length > 0 ? warnings : undefined, images: images.length > 0 ? images : undefined, memos, ...chartSource, ...(oleRefs.size ? { readChartOle } : {}) }
 }
 
+function completeOleRefs(decoded: (DecodedSection | null)[], refs: Map<number, Map<string, number>>): boolean {
+  try {
+    return decoded.every((section, index) => {
+      const addresses = refs.get(index)
+      let count = 0
+      for (const record of completeChartSection(section, false).records) {
+        if (record.tagId === TAG_SHAPE_COMPONENT_OLE) count++
+      }
+      if (addresses) for (const id of addresses.values()) if (!id) return false
+      return count === (addresses?.size ?? 0)
+    })
+  } catch {
+    return false
+  }
+}
+
 /** 조판 엔진이 ViewText의 지운 개체를 그리지 않도록 파서가 본 섹션만 담은 사본을 만든다. */
 function prepareChartRenderSource(
   c: Hwp5Container,
@@ -501,7 +553,7 @@ function prepareChartRenderSource(
   chartTableAnchorPages: Map<number, Map<number, Map<number, number>>>,
   holdsChart: (oleRecord: HwpRecord) => boolean,
   detects?: (Hwp5SectionPageDetect | null)[],
-): Pick<InternalParseResult, "chartRenderBuffer" | "chartAnchorPages" | "chartTableAnchorPages"> {
+): Pick<InternalParseResult, "chartRenderBuffer" | "chartAnchorPages" | "chartTableAnchorPages" | "completeChartOleRefs"> {
   const { cfb, lenientCfb, distribution, compressed, encrypted, header, warnings } = c
   const track = Boolean(header.flags & FLAG_TRACK_CHANGES)
   const fullPaths = cfb?.FullPaths
@@ -532,7 +584,6 @@ function prepareChartRenderSource(
     if (noOleRecords) return { chartRenderBuffer: null }
     if (!copy) return { chartAnchorPages, ...(chartTableAnchorPages.size ? { chartTableAnchorPages } : {}) }
 
-    const writer: Pick<typeof import("cfb"), "utils" | "write"> = createRequire(import.meta.url)("cfb")
     const render = writer.utils.cfb_new()
     for (const [i, originalPath] of paths.entries()) {
       const path = originalPath.toLowerCase()
@@ -589,7 +640,7 @@ function prepareChartRenderSource(
 
 function chartlessSection(section: DecodedSection | null): Buffer {
   if (section) {
-    const { data, records } = section
+    const data = section.data, records = section.bodyRecords ?? section.records
     const end = chartSectionEnd(data, records[records.length - 1])
     // 잘린 꼬리를 버리고, 조판을 위해 온전한 레코드의 크기는 유지한다.
     if (end > 0) {
@@ -609,7 +660,7 @@ function chartSectionEnd(data: Buffer, last: HwpRecord | undefined): number {
 
 function completeChartSection(section: DecodedSection | null, aesPadded: boolean): DecodedSection {
   if (!section || section.truncated) throw new Error("본문 섹션을 읽을 수 없습니다")
-  const { data, records } = section
+  const data = section.data, records = section.bodyRecords ?? section.records
   const canHavePadding = aesPadded && data.length % 16 === 0
   let count = records.length
   // 압축하지 않은 배포용 본문은 AES 블록 끝을 0으로 채운다. readRecords 는 0 네 바이트를 빈 태그 0으로 읽는다.
@@ -620,7 +671,7 @@ function completeChartSection(section: DecodedSection | null, aesPadded: boolean
     if (records.length - count === 4) throw new Error("배포용 본문의 AES 패딩이 너무 깁니다")
   }
   const end = chartSectionEnd(data, records[count - 1])
-  if (end === data.length) return section
+  if (end === data.length) return section.bodyRecords ? { data, records } : section
   const tail = data.subarray(end)
   if (!canHavePadding || tail.length >= 16 || tail.some(byte => byte !== 0)) {
     throw new Error("본문 섹션 레코드가 잘렸습니다")

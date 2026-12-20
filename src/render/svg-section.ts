@@ -7,7 +7,7 @@
 import { findChildByLocalName } from "../hwpx/parser-shared.js"
 import { maxOf } from "./layout.js"
 import { measureTextWidth, faceClassOf, type WrapMode } from "../hwpx/text-metrics.js"
-import { DEFAULT_CHAR, docColor, type RenderBorderEdge } from "./head-styles.js"
+import { DEFAULT_CHAR, docColor, hwpFaceToCssStack, type RenderBorderEdge } from "./head-styles.js"
 import { reflowSection } from "./reflow.js"
 import { pageBottomReserve } from "./reflow-tables.js"
 import { formatHeadNumber } from "./para-number.js"
@@ -19,6 +19,7 @@ import { absoluteSizes, absoluteTopCache, overrunTopCache, staleTopCache, trimTr
 import { flowStackedFloats, linePushedBy, paraVertOffset, squareStackTops, stackedFloatTops } from "./object-anchor.js"
 import { escapeXml, pt, emit, drawPara, type PageGeom, type Ctx, type PageNumDecl } from "./svg-content.js"
 import { edgeLine, tableContPages, cellFloatSpan } from "./svg-objects.js"
+import { staleNumberCellCache } from "./stale-cell-cache.js"
 
 /** 렌더된 구역 — 페이지 버퍼 + 페이지 크기(구역별 pagePr 상이 가능) */
 export interface RenderedSection { pages: string[][]; PW: number; pageH: number; clipId: string }
@@ -69,6 +70,8 @@ export function renderSectionToPages(
       const lsa = findChildByLocalName(q, "linesegarray")
       return (lsa ? elements(lsa) : []).some(sg => ln(sg) === "lineseg" && num(sg, "textheight") > ch * 1.5)
     })) for (const q of paras) { const lsa = findChildByLocalName(q, "linesegarray"); if (lsa) q.removeChild(lsa) }
+    // 저장 높이보다 긴 번호 문단 칸 캐시를 다시 짜면 저장 높이에 드는 칸(stale-cell-cache.ts)
+    else if (staleNumberCellCache(tc, root.ownerDocument as unknown as Document, ctxBase.styles, reflowMode)) for (const q of paras) { const lsa = findChildByLocalName(q, "linesegarray"); if (lsa) q.removeChild(lsa) }
   }
   // 쪽 절대 좌표로 적힌 캐시 — 본문·칸·글상자 줄이 모두 쪽 기준이라(칸 줄 시작 24610, 글상자 줄 = 상자 쪽 위치) 전부 버리고 다시 조판한다.
   // 그대로 쓰면 본문이 왼 여백만큼 오른쪽으로 밀려 잘리고 글상자 글은 상자 좌표의 두 배 자리(쪽 밖)에 그려졌다
@@ -259,6 +262,19 @@ export function renderSectionToPages(
         const tbFloorP = tbBottom && tbBottom.page === pagesOf[0] ? tbBottom.y : 0
         const tbAheadP = tbBottom && tbBottom.page > pagesOf[0] ? { pages: tbBottom.page - pagesOf[0], y: tbBottom.y } : undefined
         for (const o of m0.objs) {
+          // 구역 끝 글 없는 문단의 문단 기준·위 정렬·쪽 영역 안·위아래 배치 그림이 본문 아래 끝을 넘으면 그림만 다음 쪽 본문 맨 위(parse 의
+          // floatPastBody 와 같다. rhwp issue9528 oversized_para_picture 한컴 2020 PDF 3쪽)
+          if (o.tag === "pic" && !o.inline && p === topPs[topPs.length - 1] && !m0.chars.some(c => c.ch.trim() !== "")) {
+            const pos = findChildByLocalName(o.el, "pos"), om = findChildByLocalName(o.el, "outMargin")
+            const vo = paraVertOffset(pos), v0 = num(segEls[0], "vertpos")
+            if (pos?.getAttribute("vertRelTo") === "PARA" && pos.getAttribute("vertAlign") === "TOP" && pos.getAttribute("flowWithText") === "1"
+              && (o.el.getAttribute("textWrap") ?? "TOP_AND_BOTTOM") === "TOP_AND_BOTTOM" && !findChildByLocalName(o.el, "caption")
+              && vo >= 0 && v0 + vo > 0 && v0 + vo + num(om, "top") + o.height + num(om, "bottom") > BODY_H) {
+              backPlace.set(o.el, { page: pagesOf[0] + 1, y: MT + num(om, "top") })
+              floatEnd = Math.max(floatEnd, pagesOf[0] + 1)
+            }
+            continue
+          }
           if (o.tag !== "tbl") continue
           const pos = findChildByLocalName(o.el, "pos"), om = findChildByLocalName(o.el, "outMargin")
           if (!o.inline && (pos?.getAttribute("vertRelTo") ?? "PARA") !== "PARA") continue
@@ -314,7 +330,13 @@ export function renderSectionToPages(
             const s = tableContPages(el, MT + y, MT, BODY_H, ctxBase.extentMemo, PH - MT - BODY_H, cellFloatSpan(MT, BODY_H, ctxBase.extentMemo, PH - MT - BODY_H))
             return { pages: s.pages, endY: s.endY - MT }
           }, tbAheadP)).get(o.el) : undefined
-          const ty = stackF ? MT + stackF.y : stackT !== undefined ? MT + (pTop ?? 0) + stackT : o.inline ? MT + segV + omT : nonPush !== undefined ? MT + nonPush + omT + voP : MT + (below ? segV - (segK === 0 ? sbP : 0) : stay ? segV - sbP : pushed - voP >= -100 ? pushed - voP : paraStart) + omT + voP
+          const ty0 = stackF ? MT + stackF.y : stackT !== undefined ? MT + (pTop ?? 0) + stackT : o.inline ? MT + segV + omT : nonPush !== undefined ? MT + nonPush + omT + voP : MT + (below ? segV - (segK === 0 ? sbP : 0) : stay ? segV - sbP : pushed - voP >= -100 ? pushed - voP : paraStart) + omT + voP
+          // 글 없는 문단의 위아래 배치 표 앵커 줄이 같은 쪽 앞 표의 잰 바닥이나 그 바로 위(1000 안)면 표는 앞 표 아래(parse overlapFloor 와 같다.
+          // 줄 위에 두면 앞 표와 포개진다. rhwp issue8627 한컴 2020 PDF: 칸 안 그림으로 자란 앞 표 바닥 55318 바로 위 앵커 줄 54959 의 뒤 표)
+          const overFloor = !o.inline && wrapP === "TOP_AND_BOTTOM" && nTb === 1 && segK === 0 && tbBottom && tbBottom.page === pagesOf[0] && segV <= tbBottom.y && tbBottom.y - segV <= 1000
+            && !m0.chars.some(c => c.ch.trim() !== "") ? MT + tbBottom.y + omT : 0
+          const ty = Math.max(ty0, overFloor)
+          if (overFloor > ty0) backPlace.set(o.el, { page: pagesOf[0], y: ty })
           // 위 캡션은 표 위에 선다. 행 계획은 그리기(drawObject)와 같이 캡션 아래 표 위에서
           const capTop = !o.inline ? captionOf(o.el) : null, capOff = capTop?.side === "TOP" ? capTop.h + capTop.gap : 0
           let span = stackF ? { pages: stackF.page + stackF.pages, endY: MT + stackF.endY, firstPage: stackF.page }
@@ -580,6 +602,9 @@ function setPageFields(el: Element, n: number): void {
   for (const c of elements(el)) setPageFields(c, n)
 }
 
+/** "쪽 번호" 스타일이 없는 문서의 쪽 번호 글자 모양: 한컴 기본 함초롬돋움 10pt */
+const PAGE_NUM_DEFAULT = { ...DEFAULT_CHAR, face: "함초롬돋움", fontFamily: hwpFaceToCssStack("함초롬돋움") }
+
 function drawPageNumbers(root: Element, { decls, hidden, numberOf }: PageNumbering, ctx: Ctx): void {
   if (!decls.length) return
   const { PH, ML, BODY_W } = ctx.geom
@@ -591,10 +616,11 @@ function drawPageNumbers(root: Element, { decls, hidden, numberOf }: PageNumberi
     if (pos === "NONE") continue
     const side = decl.el.getAttribute("sideChar") ?? ""
     // 글꼴·크기는 "쪽 번호" 스타일의 글자 모양(한컴 PDF: 그 스타일이 굴림이면 굴림, 함초롬돋움이면 함초롬돋움 — 컨트롤이 든 글자 모양과 무관).
-    // 크기도 그 스타일 것이다(같은 판 짝: 12pt 스타일 두 문서 모두 PDF 12pt, 10pt 스타일 291문서 10pt). 스타일이 없으면 10pt
-    const pnId = ctx.styles.pageNumCharPr ?? decl.prId
-    const st = (pnId != null ? ctx.styles.charPr.get(pnId) : undefined) ?? DEFAULT_CHAR
-    const h = ctx.styles.pageNumCharPr != null ? st.height : 1000
+    // 크기도 그 스타일 것이다(같은 판 짝: 12pt 스타일 두 문서 모두 PDF 12pt, 10pt 스타일 291문서 10pt).
+    // 스타일이 없으면 한컴 기본인 함초롬돋움 10pt 보통 굵기다(한컴 PDF: 스타일 없는 생성 보고서 네 개 모두 HCRDotum 10pt, "- 1 -" 빈칸 0.5em).
+    // 컨트롤이 든 글자 모양을 빌리면 제목 글꼴(HY헤드라인M 진하게)로 굵고 붙게 찍혔다
+    const st = ctx.styles.pageNumCharPr != null ? ctx.styles.charPr.get(ctx.styles.pageNumCharPr) ?? DEFAULT_CHAR : PAGE_NUM_DEFAULT
+    const h = st.height
     const n = numberOf(page)
     const text = side ? `${side} ${formatHeadNumber(n, decl.el.getAttribute("formatType") ?? "DIGIT")} ${side}` : formatHeadNumber(n, decl.el.getAttribute("formatType") ?? "DIGIT")
     const w = measureTextWidth(text, h, 100, { faceClass: faceClassOf(st.face) })
@@ -602,8 +628,10 @@ function drawPageNumbers(root: Element, { decls, hidden, numberOf }: PageNumberi
     const x = /LEFT/.test(pos) ? ML : /RIGHT/.test(pos) ? ML + BODY_W - w : ML + (BODY_W - w) / 2
     // 아래쪽 번호는 꼬리말 영역 바닥(아래 여백 위)에 놓인다 — 꼬리말 영역이 0 이면 아래 여백 가운데 위(한컴 PDF: 아래 2834·꼬리말 0 쪽 번호 기준선 쪽 위에서 825.3pt)
     const y = /^TOP/.test(pos) ? num(margin, "top", 5668) - 225 : num(margin, "footer", 0) > 0 ? PH - num(margin, "bottom", 4252) - 225 : PH - Math.round(num(margin, "bottom", 4252) / 2) - 243
-    const attrs = [`x="${pt(x)}"`, `y="${pt(y)}"`, `font-size="${pt(h)}"`]
+    // 글 폭은 잰 폭으로 맞춘다(빈칸 0.5em, 글꼴 원래 빈칸 폭이면 "-1-" 처럼 붙었다)
+    const attrs = [`x="${pt(x)}"`, `y="${pt(y)}"`, `font-size="${pt(h)}"`, `textLength="${pt(w)}"`, `lengthAdjust="spacing"`]
     if (st.fontFamily) attrs.push(`font-family="${escapeXml(st.fontFamily)}"`)
+    if (st.bold) attrs.push(`font-weight="bold"`)
     ctx.page = page
     emit(ctx, `<text ${attrs.join(" ")}>${escapeXml(text)}</text>`)
   }
