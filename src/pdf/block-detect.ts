@@ -1102,10 +1102,10 @@ function pageShape(text: string, bottom: boolean): boolean {
   return bottom && /\t\s*\d{1,6}$/.test(t)
 }
 
-/** 쪽번호 모양이 아닌 양식·장 식별자 — 점 번호("Formular F.701.01")나 낱말 하나 + 번호("Übersicht 1"·"Chapter 2") */
+/** 쪽번호 모양이 아닌 양식·장 식별자 — 점 번호("Formular F.701.01")나 라틴 낱말 하나 + 번호("Übersicht 1"·"Chapter 2") */
 function isFormLabel(text: string, bottom: boolean): boolean {
   const t = text.trim()
-  return !pageShape(t, bottom) && (/\b[A-Z]\.\d+(?:\.\d+)*/i.test(t) || /^\p{L}[\p{L}\p{M}]*\s+\d{1,4}[.:]?$/u.test(t))
+  return !pageShape(t, bottom) && (/\b[A-Z]\.\d+(?:\.\d+)*/i.test(t) || /^\p{Script=Latin}[\p{Script=Latin}\p{M}]*\s+\d{1,4}[.:]?$/u.test(t))
 }
 
 /** 쪽번호 모양과 실제 PDF 쪽 번호와의 일정한 오프셋을 함께 요구한다. */

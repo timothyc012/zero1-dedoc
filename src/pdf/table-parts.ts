@@ -272,7 +272,22 @@ function hasRuledContinuationEvidence(prev: IRTable, curr: IRTable): boolean {
   if (prev.cells[0] && curr.cells[0] && rowTextsEqual(prev.cells[0], curr.cells[0])) return true
   if (prev.caption && normalizedCellText(prev.caption) === normalizedCellText(curr.caption ?? "")) return true
   // 앞 조각 끝 행까지 걸친 병합 칸을 뒤 조각 첫 행 빈 병합 칸이 잇는 것도 구조 증거다 (continueRowSpans 와 같은 짝)
-  return continuesRowSpan(prev.cells, curr.cells)
+  if (continuesRowSpan(prev.cells, curr.cells)) return true
+  // 연번 열이 1씩 이어지면 새 머리 행이 아니라 같은 표의 다음 행이다
+  return continuesNumberedRows(prev, curr)
+}
+
+/** 앞 조각 마지막 행과 뒤 조각 첫 행의 첫 열이 1씩 이어지는 번호인가 */
+function continuesNumberedRows(prev: IRTable, curr: IRTable): boolean {
+  const last = prev.cells.at(-1)?.[0], first = curr.cells[0]?.[0]
+  if (!last || !first || last.colSpan !== 1 || first.colSpan !== 1) return false
+  const a = last.text.trim(), b = first.text.trim()
+  if (!/^\d{1,6}$/.test(a) || !/^\d{1,6}$/.test(b) || Number(b) !== Number(a) + 1) return false
+  // Require a sequence inside a fragment too, not just two adjacent totals.
+  const before = prev.cells.at(-2)?.[0]?.text.trim() ?? ""
+  const after = curr.cells[1]?.[0]?.text.trim() ?? ""
+  return (/^\d{1,6}$/.test(before) && Number(before) + 1 === Number(a))
+    || (/^\d{1,6}$/.test(after) && Number(after) === Number(b) + 1)
 }
 
 /** 뒤 조각 첫 행에 앞 조각 끝 행까지 걸친 병합 원점과 같은 열·폭의 빈 병합 칸이 있나 */
