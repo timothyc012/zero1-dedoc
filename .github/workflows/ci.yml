@@ -39,9 +39,9 @@ jobs:
           import { execFileSync } from 'node:child_process';
           import { readFileSync } from 'node:fs';
           import { createRequire } from 'node:module';
-          import * as esm from 'kordoc';
+          import * as esm from 'zero1-dedoc';
           const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
-          const cjs = createRequire(import.meta.url)('kordoc');
+          const cjs = createRequire(import.meta.url)('zero1-dedoc');
           assert.deepEqual(Object.keys(cjs).sort(), Object.keys(esm).sort());
           assert.equal(esm.VERSION, pkg.version);
           assert.equal(cjs.VERSION, pkg.version);
