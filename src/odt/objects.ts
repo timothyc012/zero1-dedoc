@@ -38,21 +38,31 @@ function columnIndex(letters: string): number {
   return n - 1
 }
 
+/** 차트 범위 읽기 작업 수: 시험이 계열 상한 밖 범위를 펼치지 않는지 절대 시간 대신 센다 */
+export interface OdtChartRangeWork {
+  /** 실제로 펼친 범위 주소 수(주소 꼴이 아닌 빈 값·계열 상한 밖 계열은 세지 않는다) */
+  ranges: number
+  /** 펼쳐 낸 칸 수 */
+  cells: number
+}
+
 /**
  * 칸 범위 목록(공백으로 나눈 cellRangeAddress) → 칸 자리들. 차트 자체 표 하나만 읽으므로 표 이름은 보지 않는다.
  * 2차원 범위는 행 순서로 펼치고, 전체를 점 상한(MAX_CHART_POINTS)에서 멈춘다. 꼴이 다른 주소(열·행 전체)는 버린다
  */
-function rangeCells(list: string | null): Array<[number, number]> {
+function rangeCells(list: string | null, work?: OdtChartRangeWork): Array<[number, number]> {
   const out: Array<[number, number]> = []
   for (const range of (list ?? "").trim().split(/\s+/)) {
     const m = CELL_RANGE_RE.exec(range)
     if (!m) continue
+    if (work) work.ranges++
     const c1 = columnIndex(m[1]), r1 = Number(m[2]) - 1
     const c2 = m[3] ? columnIndex(m[3]) : c1, r2 = m[4] ? Number(m[4]) - 1 : r1
     for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++) {
       for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++) {
         if (out.length >= MAX_CHART_POINTS) return out
         out.push([r, c])
+        if (work) work.cells++
       }
     }
   }
@@ -87,7 +97,7 @@ function chartGrid(table: Element): string[][] {
  * chart:values-cell-range-address(값)·chart:label-cell-address(이름), 항목은 축의 chart:categories(분산형은 첫 계열의 chart:domain)
  * 범위로 찾는다. 범위가 하나도 없으면 첫 행을 계열 이름, 첫 열을 항목으로 본다. 계열이 없으면 null
  */
-function readOdfChart(root: Element, warnings: ParseWarning[]): ChartData | null {
+export function readOdfChart(root: Element, warnings: ParseWarning[], work?: OdtChartRangeWork): ChartData | null {
   const body = root.namespaceURI === OFFICE && root.localName === "document-content" ? child(root, OFFICE, "body") : undefined
   const office = body && child(body, OFFICE, "chart")
   const chart = office && child(office, CHART, "chart")
@@ -117,7 +127,7 @@ function readOdfChart(root: Element, warnings: ParseWarning[]): ChartData | null
     for (const axis of elementChildren(plot)) {
       if (axis.namespaceURI !== CHART || axis.localName !== "axis" || categories.length) continue
       const cats = child(axis, CHART, "categories")
-      if (cats) categories = rangeCells(cats.getAttributeNS(TABLE, "cell-range-address")).map(at)
+      if (cats) categories = rangeCells(cats.getAttributeNS(TABLE, "cell-range-address"), work).map(at)
     }
     for (const ser of elementChildren(plot)) {
       if (ser.namespaceURI !== CHART || ser.localName !== "series") continue
@@ -127,15 +137,15 @@ function readOdfChart(root: Element, warnings: ParseWarning[]): ChartData | null
         if ((address ?? "").trim().split(/\s+/).some(range => CELL_RANGE_RE.test(range))) cut++
         continue
       }
-      const values = rangeCells(address)
+      const values = rangeCells(address, work)
       if (!values.length) continue
       const kind = kindOf(ser)
       if (kind && !kinds.includes(kind)) kinds.push(kind)
       if (!categories.length) {
         const domain = child(ser, CHART, "domain")
-        if (domain) categories = rangeCells(domain.getAttributeNS(TABLE, "cell-range-address")).map(at)
+        if (domain) categories = rangeCells(domain.getAttributeNS(TABLE, "cell-range-address"), work).map(at)
       }
-      const name = rangeCells(ser.getAttributeNS(CHART, "label-cell-address")).map(at).filter(Boolean).join(" ")
+      const name = rangeCells(ser.getAttributeNS(CHART, "label-cell-address"), work).map(at).filter(Boolean).join(" ")
       series.push({ name: name || `계열 ${series.length + 1}`, values: values.map(at) })
     }
   }
