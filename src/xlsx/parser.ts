@@ -13,7 +13,7 @@ import type {
 } from "../types.js"
 import { KordocError, precheckZipSize, unzipLimitBytes, stripDtd } from "../utils.js"
 import { blocksToMarkdown, escapeLiteralDollar, MAX_TABLE_CELLS, newTableCellBudget, SPARSE_GRID_RATIO } from "../table/builder.js"
-import { escapeLiteralTags } from "../script-tags.js"
+import { escapeLiteralTags, tidyScriptTags, wrapScript, type ScriptKind } from "../script-tags.js"
 import { MAX_SHEET_COLS, MAX_SHEET_TEXT, MAX_SHEETS, sheetCapWarning, sheetToBlocks, type SheetMerge, type SheetTextBudget } from "./sheet-blocks.js"
 import { readZipEntry } from "../hwpx/parser-shared.js"
 import { sheetChartBlocks, sheetDrawingItems, sheetPartReads } from "./sheet-charts.js"
@@ -21,6 +21,7 @@ import { XlsxImages } from "./sheet-pictures.js"
 import { sheetComments } from "./sheet-comments.js"
 import { applySheetLinks } from "./sheet-links.js"
 import { decodeXstring } from "./xstring.js"
+import { elementChildren, localName } from "../shared/xml.js"
 import { locateMemoBlocks } from "../memo-notes.js"
 import { percentDecimals, percentText, type PercentDigits } from "./percent-format.js"
 export { percentDecimals, percentText, type PercentDigits }
@@ -126,11 +127,17 @@ function elementSpans(xml: string, name: string): Array<[number, number, number,
   return body >= 0 ? null : out
 }
 
+/** 공유 문자열 한 항목: raw 는 원문(프로비넌스용), text 는 IR 글(이스케이프·첨자 태그 적용) */
+interface RichString {
+  raw: string
+  text: string
+}
+
 /** 공유 문자열의 흔한 꼴(si 안 t·r·rPh, 기본 엔티티)은 DOM 없이 읽는다: 묶음 DOM 으로도 82MB(300만 항목)에 RSS 2GB 를 썼다.
  *  CDATA·주석·DTD·모르는 엔티티·짝이 맞지 않는 태그가 있으면 null (DOM 으로). 규칙은 collectRichText 와 같다: rPh(후리가나) 글은 빼고 t 글을 잇는다 */
-function sharedStringsFast(xml: string): string[] | null {
+function sharedStringsFast(xml: string): RichString[] | null {
   if (/<!\[CDATA\[|<!--|<!DOCTYPE|<!ENTITY/.test(xml)) return null
-  const out: string[] = []
+  const out: RichString[] = []
   const sis = elementSpans(xml, "si")
   if (!sis) return null
   for (const [, from, to] of sis) {
@@ -142,29 +149,77 @@ function sharedStringsFast(xml: string): string[] | null {
       for (const [s, , , e] of rph) { kept += body.slice(at, s); at = e }
       body = kept + body.slice(at)
     }
-    const ts = elementSpans(body, "t")
-    if (!ts) return null
-    let text = ""
-    for (const [, a, b] of ts) text += body.slice(a, b)
-    // 글 안에 태그·엔티티 아닌 & 가 있으면 DOM 으로 (깨진 XML 은 DOM 이 경고를 낸다)
-    if (text.includes("<") || /&(?!(?:#\d+|#x[0-9a-fA-F]+|\w+);)/.test(text)) return null
-    let bad = false
-    // XML 줄 끝 정규화(\r\n·\r → \n)와 기본·숫자 엔티티 풀기
-    const decoded = text.replace(/\r\n?/g, "\n").replace(/&(?:#(\d+)|#x([0-9a-fA-F]+)|(\w+));/g, (all, dec, hex, name) => {
-      if (dec || hex) { const cp = parseInt(dec ?? hex, dec ? 10 : 16); if (cp > 0 && cp <= 0x10ffff) return String.fromCodePoint(cp) }
-      else if (NAMED[name]) return NAMED[name]
-      bad = true
-      return all
-    })
-    if (bad) return null
-    out.push(decoded)
+    // 위·아래첨자 run 이 있으면 run 마다 글을 따로 풀어 감싼다(run 밖 t 는 평문)
+    const pieces: Array<[string, ScriptKind | null]> = []
+    if (SCRIPT_RUN_HINT.test(body)) {
+      const rs = elementSpans(body, "r")
+      if (!rs) return null
+      let at = 0
+      for (const [s, a, b, e] of rs) {
+        pieces.push([body.slice(at, s), null])
+        const run = body.slice(a, b)
+        pieces.push([run, runScriptKind(run)])
+        at = e
+      }
+      pieces.push([body.slice(at), null])
+    } else pieces.push([body, null])
+    let raw = ""
+    let cell = ""
+    for (const [part, kind] of pieces) {
+      const ts = elementSpans(part, "t")
+      if (!ts) return null
+      let text = ""
+      for (const [, a, b] of ts) text += part.slice(a, b)
+      // 글 안에 태그·엔티티 아닌 & 가 있으면 DOM 으로 (깨진 XML 은 DOM 이 경고를 낸다)
+      if (text.includes("<") || /&(?!(?:#\d+|#x[0-9a-fA-F]+|\w+);)/.test(text)) return null
+      let bad = false
+      // XML 줄 끝 정규화(\r\n·\r → \n)와 기본·숫자 엔티티 풀기
+      const decoded = text.replace(/\r\n?/g, "\n").replace(/&(?:#(\d+)|#x([0-9a-fA-F]+)|(\w+));/g, (all, dec, hex, name) => {
+        if (dec || hex) { const cp = parseInt(dec ?? hex, dec ? 10 : 16); if (cp > 0 && cp <= 0x10ffff) return String.fromCodePoint(cp) }
+        else if (NAMED[name]) return NAMED[name]
+        bad = true
+        return all
+      })
+      if (bad) return null
+      raw += decoded
+      cell += wrapScript(cellText(decoded), kind)
+    }
+    out.push({ raw, text: pieces.some(([, k]) => k) ? tidyScriptTags(cell) : cell })
   }
   return out
 }
 
+/** run 서식(rPr)의 위·아래첨자: ECMA-376 §18.4.14 vertAlign(ST_VerticalAlignRun superscript·subscript·baseline) */
+const SCRIPT_RUN_HINT = /<(?:[\w.-]+:)?vertAlign\b/
+const VERT_ALIGN_RE = /<(?:[\w.-]+:)?vertAlign\b[^>]*?\bval\s*=\s*["'](superscript|subscript)["']/
+
+/** run 안 rPr 의 vertAlign → 첨자 종류. rPr 밖(t 글)의 같은 꼴은 보지 않는다 */
+function runScriptKind(run: string): ScriptKind | null {
+  const rPr = elementSpans(run, "rPr")
+  if (!rPr?.length) return null
+  const m = VERT_ALIGN_RE.exec(run.slice(rPr[0][1], rPr[0][2]))
+  return m ? (m[1] === "superscript" ? "sup" : "sub") : null
+}
+
+/** DOM run 의 rPr > vertAlign → 첨자 종류 */
+function runScriptKindOf(r: Element): ScriptKind | null {
+  for (const c of elementChildren(r)) {
+    if (localName(c) !== "rPr") continue
+    for (const p of elementChildren(c)) {
+      if (localName(p) !== "vertAlign") continue
+      const val = p.getAttribute("val")
+      return val === "superscript" ? "sup" : val === "subscript" ? "sub" : null
+    }
+  }
+  return null
+}
+
 /** si/is 하위 t 텍스트 수집 — rPh(후리가나) 하위 t는 본문이 아니므로 제외 */
-function collectRichText(root: Element): string {
+function collectRichText(root: Element): RichString {
+  let raw = ""
   let out = ""
+  let scripted = false
+  let kind: ScriptKind | null
   // 재귀 대신 스택으로(차례는 같다): si 안 8,000겹이 호출 스택을 넘겨 문서 전체가 실패했다
   const stack: Array<{ list: ArrayLike<Node>; i: number }> = [{ list: root.childNodes as unknown as ArrayLike<Node>, i: 0 }]
   while (stack.length) {
@@ -175,18 +230,28 @@ function collectRichText(root: Element): string {
     const el = child as Element
     const local = el.localName || el.tagName?.replace(/^[^:]+:/, "") || ""
     if (local === "rPh") continue
-    if (local === "t") out += el.textContent ?? ""
-    else stack.push({ list: el.childNodes as unknown as ArrayLike<Node>, i: 0 })
+    if (local === "t") {
+      const text = el.textContent ?? ""
+      raw += text
+      out += cellText(text)
+    } else if (local === "r" && (kind = runScriptKindOf(el))) {
+      // 첨자 run 은 그 run 이 바로 품은 t 글만 감싼다(§18.4.4 run = rPr + t). 첨자가 아닌 run 은 종전처럼 안으로 내려간다
+      let text = ""
+      for (const c of elementChildren(el)) if (localName(c) === "t") text += c.textContent ?? ""
+      raw += text
+      scripted = true
+      out += wrapScript(cellText(text), kind)
+    } else stack.push({ list: el.childNodes as unknown as ArrayLike<Node>, i: 0 })
   }
-  return out
+  return { raw, text: scripted ? tidyScriptTags(out) : out }
 }
 
 /** 공유 문자열: 통째로 DOM 을 만들면 82MB(300만 항목)에 RSS 3.6GB 를 썼다. 시트처럼 </si> 경계에서 잘라 묶음마다 DOM 을 만들고 버린다
  *  (루트 여는 태그를 다시 씌워 네임스페이스는 같다). CDATA·주석이 있으면 경계 문자열이 글로 끼어들 수 있어 통째로 */
-function parseSharedStrings(xml: string, warnings?: ParseWarning[]): string[] {
+function parseSharedStrings(xml: string, warnings?: ParseWarning[]): RichString[] {
   const fast = sharedStringsFast(xml)
   if (fast) return fast
-  const strings: string[] = []
+  const strings: RichString[] = []
   const take = (part: string) => {
     const doc = parseXml(part, warnings, "xl/sharedStrings.xml")
     // <si><t>text</t></si> 또는 <si><r><t>text</t></r>...</si>
@@ -511,7 +576,7 @@ function* sheetXmlChunks(xml: string): Generator<string> {
 /** 워크시트 XML → 행별 칸 글(희소, 행 번호 → 열별 글) + 병합. 표로 펼치는 건 sheet-blocks */
 function parseWorksheet(
   xml: string,
-  sharedStrings: string[],
+  sharedStrings: RichString[],
   dateXfs: Map<number, DateKind>,
   date1904: boolean,
   captureProvenance = false,
@@ -561,8 +626,9 @@ function parseWorksheet(
           if (type === "s") {
             // shared string
             const idx = parseInt(raw, 10)
-            sourceText = sharedStrings[idx] ?? ""
-            value = cellText(sourceText) // IR 규약 — 리터럴 $ 는 \$, "<sub>" 는 \<sub> (#122)
+            const shared = sharedStrings[idx]
+            sourceText = shared?.raw ?? ""
+            value = shared?.text ?? "" // IR 규약 — 리터럴 $ 는 \$, "<sub>" 는 \<sub> (#122)·첨자 태그
           } else if (type === "b") {
             value = raw === "1" ? "TRUE" : "FALSE"
           } else if (type === "str") {
@@ -592,8 +658,9 @@ function parseWorksheet(
           // <is><t>text</t></is>
           const isEl = getElements(cellEl, "is")
           if (isEl.length > 0) {
-            sourceText = collectRichText(isEl[0])
-            value = cellText(sourceText)
+            const rich = collectRichText(isEl[0])
+            sourceText = rich.raw
+            value = rich.text
           }
         }
 
@@ -677,7 +744,7 @@ export async function parseXlsxDocument(
   }
 
   // 1. 공유 문자열 로드
-  let sharedStrings: string[] = []
+  let sharedStrings: RichString[] = []
   const ssFile = zip.file("xl/sharedStrings.xml")
   if (ssFile) {
     sharedStrings = parseSharedStrings(await readZipEntry(ssFile, "text"), warnings)
