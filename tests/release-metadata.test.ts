@@ -22,7 +22,7 @@ test("Zero1 Dedoc package metadata and inherited Kordoc plugin stay distinct", (
   assert.equal(pkg.bin.kordoc, undefined)
   assert.equal(plugin.name, "kordoc")
   // plugins/kordoc 은 upstream 스냅숏 — 마지막으로 합친 upstream 판(docs/UPSTREAM.md)
-  assert.equal(plugin.version, "4.25.40")
+  assert.equal(plugin.version, "4.25.106")
   assert.ok(!skill.includes("kordoc@^3"))
   for (const preset of ["기안문", "보고서", "계획서", "통지", "회의록", "개조식", "보도자료"]) {
     assert.ok(skill.includes(`\`${preset}\``), `플러그인 문서에 ${preset} 프리셋`)
@@ -41,7 +41,7 @@ test("Claude ships the skill alone and Codex keeps its local MCP server", () => 
   const manifest = json(codex + "/.codex-plugin/plugin.json")
   const server = json(join(codex, manifest.mcpServers)).mcpServers.kordoc
   assert.equal(server.command, "npx")
-  assert.deepEqual(server.args, ["-y", "kordoc@" + json("package.json").version, "mcp"])
+  assert.deepEqual(server.args, ["-y", "kordoc@" + json(claude + "/.claude-plugin/plugin.json").version, "mcp"])
   assert.equal(readFileSync(join(root, codex, manifest.skills, "kordoc/SKILL.md"), "utf8"),
     readFileSync(join(root, claude, "skills/kordoc/SKILL.md"), "utf8"))
 })
