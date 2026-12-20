@@ -18,6 +18,8 @@ import { chainCollinearRules } from "./line-extract.js"
 import { cellTextToString } from "./cell-text.js"
 import { type NormItem, groupByY } from "./text-line.js"
 import { isTableOfContents } from "./table-roles.js"
+import { splitProseColumns } from "./prose-columns.js"
+import { maxOf, minOf, pushAll } from "./large-arrays.js"
 
 /** 끝점 정렬 괘선 묶음 허용 오차 (pt) */
 const ALIGN_TOL = 3
@@ -154,7 +156,7 @@ export function detectRuledBandTables(
       const pitch = median(band.lines.slice(1).map((l, i) => band.lines[i][0].y - l[0].y)) || Infinity
       const bandRows: NormItem[][] = []
       band.lines.forEach((l, i) => {
-        if (i > 0 && band.lines[i - 1][0].y - l[0].y < pitch * WRAP_K) bandRows[bandRows.length - 1].push(...l)
+        if (i > 0 && band.lines[i - 1][0].y - l[0].y < pitch * WRAP_K) pushAll(bandRows[bandRows.length - 1], l)
         else bandRows.push([...l])
       })
       for (const r of bandRows) rows.push(buildRow(r, bounds))
@@ -165,6 +167,8 @@ export function detectRuledBandTables(
     if (bodyRows.filter(r => r.filter(c => c.text.trim()).length >= 2).length < bodyRows.length * MIN_FILLED_ROWS) return
     if (isTableOfContents(table)) return
     const used = bands.flatMap(b => b.lines.flat())
+    // 쪽 위아래에 괘선을 그은 소식지의 세 단 본문은 표가 아니다
+    if (splitProseColumns(used)) return
     found.push({
       block: { type: "table", table, pageNumber: pageNum, bbox: { page: pageNum, x: x1, y: bottom, width: x2 - x1, height: top - bottom } },
       items: used,
@@ -173,7 +177,7 @@ export function detectRuledBandTables(
   for (const g of groups) {
     if (g.length < 2) continue
     const rules = [...g].sort((a, b) => b.y1 - a.y1)
-    const x1 = Math.min(...rules.map(r => r.x1)), x2 = Math.max(...rules.map(r => r.x2))
+    const x1 = minOf(rules.map(r => r.x1)), x2 = maxOf(rules.map(r => r.x2))
     let run: Band[] = []
     const flush = () => {
       if (run.length >= 2) emit(run, x1, x2)
@@ -181,7 +185,7 @@ export function detectRuledBandTables(
       else if (g.length === 2 && run.length === 1 && run[0].lines.length >= 4) {
         const [band] = run, n = headerLineCount(band.lines)
         if (n > 0) {
-          const cut = (band.lines[n - 1][0].y + band.lines[n][0].y + Math.max(...band.lines[n].map(it => it.h || it.fontSize))) / 2
+          const cut = (band.lines[n - 1][0].y + band.lines[n][0].y + maxOf(band.lines[n].map(it => it.h || it.fontSize))) / 2
           emit([{ top: band.top, bottom: cut, lines: band.lines.slice(0, n) }, { top: cut, bottom: band.bottom, lines: band.lines.slice(n) }], x1, x2)
         }
       }

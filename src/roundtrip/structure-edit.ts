@@ -8,10 +8,10 @@
  */
 
 import { scanSectionXml, findElementEnd, applySplices, buildParagraphSplices, markerRunSplices, paraTText, type ScanParagraph, type ScanTable, type SectionScan, type SpliceEdit } from "./source-map.js"
-import { minimalTextSplices, parseEmphasis, alignToRaw } from "./inline-edit.js"
+import { minimalTextSplices, styledInline, styleParagraphRuns, alignToRaw, flagsPerChar, EMPH_SCRIPT, EMPH_BOLD, EMPH_ITALIC, EMPH_STRIKE, EMPH_UNDERLINE, type InsertStyle } from "./inline-edit.js"
 import { isColorEmphasis, isRealStrikeShape } from "../hwpx/styles.js"
 import { summarize, alignUnits, type MdUnit } from "./markdown-units.js"
-import type { IRBlock, PatchSkip } from "../types.js"
+import type { DiffResult, IRBlock, PatchSkip } from "../types.js"
 
 const LINESEG_RE = /<(\w+:)?linesegarray\b[^>]*?(?:\/>|>[\s\S]*?<\/\1linesegarray>)/g
 
@@ -110,6 +110,22 @@ export interface Donor {
   segs: string[]
   /** 조각마다 강조 표지 안인지 (parseEmphasis marks) */
   marks?: boolean[]
+  /** 조각마다 서식 비트 (styledInline flags): 마크다운에 보이던 비트가 새 글 서식을 정한다 */
+  flags?: number[]
+}
+
+/** 새 글 서식: 조각마다 서식 비트와 header 글자 모양 책 (char-pr.ts). missed 는 맞는 글자 모양을 못 구한 조각 수 */
+export interface CloneStyle {
+  flags: number[]
+  book: Pick<InsertStyle, "flagsOf" | "variant">
+  missed?: number
+}
+
+/** 조각 강조 여부를 이어진 같은 값끼리 접은 꼴. 첨자로만 갈린 조각은 강조 배치가 같다 */
+function markPattern(segs: string[], marks: boolean[]): string {
+  let out = ""
+  segs.forEach((s, i) => { const c = marks[i] ? "1" : "0"; if (s && !out.endsWith(c)) out += c })
+  return out
 }
 
 /**
@@ -183,13 +199,15 @@ export function pickDonor(donors: Donor[], cls: string, near: number, exclude?: 
  * 새 글의 강조 조각만 견본 강조 글자 모양으로 감싼다 — 평문 "○ 서버 없음" 을 "○ **(현황)**" 견본으로 복제하면 새 글이
  * 굵은 소제목 run 에 들어 본문 전체가 굵게(통째로 굵은 파랑인 "- 안내" 견본이면 굵은 파랑) 나왔다
  */
-export function cloneParagraphXml(xml: string, donor: Donor, newPlain: string, newSegs: string[], newMarks?: boolean[], chars?: CharStyles): string | null {
+export function cloneParagraphXml(
+  xml: string, donor: Donor, newPlain: string, newSegs: string[], newMarks?: boolean[], chars?: CharStyles, style?: CloneStyle,
+): string | null {
   const end = findElementEnd(xml, donor.para.start)
   if (end < 0) return null
   let frag = xml.slice(donor.para.start, end)
   if (!isRemovableParagraph(frag.replace(/\b(?:pageBreak|columnBreak)="1"/, ""))) return null
   const restyle = !!chars && !!newMarks && !!donor.marks
-    && !(donor.segs.length === newSegs.length && donor.marks.every((m, i) => m === newMarks[i]))
+    && markPattern(donor.segs, donor.marks) !== markPattern(newSegs, newMarks)
   let markedCharPr = ""
   if (restyle) {
     let best = 0
@@ -208,8 +226,20 @@ export function cloneParagraphXml(xml: string, donor: Donor, newPlain: string, n
   if (splices === null) return null
   const out = applySplices(frag, splices).replace(LINESEG_RE, "")
     .replace(/^(<[^>]*?)\bpageBreak="1"/, "$1pageBreak=\"0\"").replace(/^(<[^>]*?)\bcolumnBreak="1"/, "$1columnBreak=\"0\"")
-  if (!restyle || !markedCharPr || !newMarks.some(Boolean)) return out
-  return markedRuns(out, donor.sectionIndex, newPlain, newSegs, newMarks, markedCharPr) ?? out
+  const marked = !restyle || !markedCharPr || !newMarks.some(Boolean) ? out
+    : markedRuns(out, donor.sectionIndex, newPlain, newSegs, newMarks, markedCharPr) ?? out
+  if (!style) return marked
+  // 첨자·밑줄 등은 조각 비트대로 글자 모양을 고른다. 견본 마크다운에 보이던 비트와 첨자는 새 글 표지를 따르고, 그 밖 비트(통째 굵은
+  // 제목 등)는 견본 run 그대로
+  const p2 = scanSectionXml(marked, donor.sectionIndex).bodyParagraphs[0]
+  const known = EMPH_SCRIPT | (donor.flags ?? []).reduce((a, b) => a | b, 0)
+  const styled = p2 && p2.start === 0 ? styleParagraphRuns(marked, p2, newPlain, newSegs, style.flags, known, style.book) : null
+  if (!styled) {
+    if (style.flags.some(Boolean)) style.missed = (style.missed ?? 0) + 1
+    return marked
+  }
+  style.missed = (style.missed ?? 0) + styled.missed
+  return styled.xml
 }
 
 /**
@@ -255,7 +285,7 @@ interface UnitLike { raw: string; kind: MdUnit["kind"]; blockIdx: number; fragme
 export interface StructureEnv {
   origUnits: UnitLike[]
   origBlocks: IRBlock[]
-  paraMap: Map<number, { para?: ScanParagraph; prefixStripped?: boolean; noteMarks?: string[] }>
+  paraMap: Map<number, { para?: ScanParagraph; prefixStripped?: boolean; noteMarks?: string[]; pageText?: "header" | "footer" }>
   scans: SectionScan[]
   scanTables: ScanTable[]
   obTableOrdinals: Map<number, number>
@@ -265,16 +295,84 @@ export interface StructureEnv {
   inlineOf: (oi: number) => string
   /** 새 표 문단 XML (문단→표 변환과 같은 빌더) — 못 만들면 사유 */
   tableXml: (edited: MdUnit, outerParaPrId: number) => string | { reason: string }
+  /** 편집본에 남은(짝지은) 원본 유닛 */
+  keptUnits: Set<number>
   /** 견본 복제의 강조 글자 모양 (header 를 못 읽으면 없음 — 견본 run 그대로) */
   chars?: CharStyles
+  /** header 글자 모양 책: 새 글의 첨자·강조 조각을 그 비트의 글자 모양으로 (patcher PatchCtx.charBook) */
+  book?: CloneStyle["book"]
+}
+
+/** 개체를 담은 문단의 글 바로 뒤(개체 블록 앞)에 넣은 새 문단이 그 개체 뒤에 들어갔을 때의 부분 적용 사유 (HWPX·HWP 공용) */
+export const newParaAfterObject = (what: "표" | "그림" | "글상자"): string =>
+  `블록 추가: ${what === "표" ? "표를" : `${what}${what === "그림" ? "을" : "를"}`} 띄운 문단의 글 뒤에 넣은 문단은 그 문단의 ${what} 뒤에 들어갑니다 (${what === "그림" ? "그림은" : `${what}는`} 앞 문단에 붙은 개체라 그 앞에 넣을 수 없음)`
+
+/** 앞뒤 원본 블록의 자리를 모두 몰라 더 앞 문단 뒤에 넣은 새 문단 */
+export const NEW_PARA_EARLY = "블록 추가: 앞 블록(링크 글·그림 등)의 원문 자리를 몰라 새 문단이 그보다 앞에 들어갔습니다"
+
+/** 강제 줄바꿈으로 여러 블록이 된 한 문단의 줄 사이에 넣은 새 문단 */
+export const NEW_PARA_IN_LINES = "블록 추가: 한 문단의 줄 사이에 넣은 문단은 그 문단 뒤에 들어갑니다"
+
+/**
+ * 새 문단 자리 알림을 거둔다: 패치본을 다시 읽은 글이 편집본과 똑같으면 자리가 맞다. 파서가 뒤로 미뤄 내는 떠 있는 그림은 같은 문단에 있어도 새
+ * 문단 뒤에 나온다(hwpctl_Action_Table)
+ */
+export function dropPlacementNotes(skipped: PatchSkip[], diff: DiffResult): void {
+  if (diff.stats.added || diff.stats.removed || diff.stats.modified) return
+  skipped.splice(0, skipped.length, ...skipped.filter(s => !PLACEMENT_NOTES.has(s.reason)))
+}
+
+/** 패치본을 다시 읽어 보니 새 문단의 자리가 편집본과 다르다 */
+export const NEW_PARA_MOVED = "블록 추가: 새 문단이 편집본과 다른 자리에 들어갔습니다 (앞뒤 블록이 다른 문단에 붙은 개체이거나 원문 자리를 모름)"
+
+const PLACEMENT_NOTES = new Set([NEW_PARA_IN_LINES, NEW_PARA_EARLY, ...(["표", "그림", "글상자"] as const).map(newParaAfterObject)])
+
+/**
+ * 미리 알리지 못한 자리 밀림을 다시 읽은 차례로 찾아 알린다: 편집본에서 새 문단 앞(뒤)에 있던 원본 유닛이 패치본에서는 뒤(앞)에 있다. 파서가
+ * 문서 끝으로 미뤄 내는 떠 있는 그림 뒤, 자리를 모르는 글과 표가 한 문단인 글 뒤처럼 원문 자리만으로는 알 수 없는 것이 남는다 (코퍼스 HWPX
+ * 350건 중 조용한 밀림 10건, 65차 리뷰). got 은 패치본, want 는 편집본 유닛, added 는 넣었다고 센 편집본 유닛 번호
+ */
+export function noteMovedParas(skipped: PatchSkip[], got: MdUnit[], want: MdUnit[], added: number[]): void {
+  if (added.length === 0) return
+  const slots = (units: MdUnit[]): { key: string[]; at: Map<string, number[]> } => {
+    const key = units.map(u => u.raw.replace(/[\s*#\\]/g, "")), at = new Map<string, number[]>()
+    key.forEach((k, i) => { const l = at.get(k); if (l) l.push(i); else at.set(k, [i]) })
+    return { key, at }
+  }
+  const g = slots(got), w = slots(want), seen = new Map<string, number>()
+  // 편집본 유닛 → 패치본 자리. 같은 글이 여럿이면 개수가 같을 때만 나온 차례로
+  const pos = w.key.map(k => {
+    const n = seen.get(k) ?? 0, l = g.at.get(k)
+    seen.set(k, n + 1)
+    return k && l?.length === w.at.get(k)!.length ? l[n] : undefined
+  })
+  const isNew = new Set(added), max: number[] = [], min: number[] = []
+  for (let i = 0, m = -1; i < pos.length; i++) { max.push(m); if (!isNew.has(i)) m = Math.max(m, pos[i] ?? -1) }
+  for (let i = pos.length - 1, m = Infinity; i >= 0; i--) { min[i] = m; if (!isNew.has(i)) m = Math.min(m, pos[i] ?? Infinity) }
+  for (const i of added) {
+    const p = pos[i], after = summarize(want[i].raw)
+    if (p === undefined || max[i] < p && min[i] > p || skipped.some(s => s.after === after && PLACEMENT_NOTES.has(s.reason))) continue
+    skipped.push({ reason: NEW_PARA_MOVED, after, partial: true })
+  }
+}
+
+const EMPH_MARKS = EMPH_BOLD | EMPH_ITALIC | EMPH_STRIKE | EMPH_UNDERLINE
+
+/** 새 글의 첨자·강조 조각에 맞는 글자 모양을 못 구했을 때 (견본 글자 모양 그대로 둔다) */
+export const SCRIPT_STYLE_NOTE = "새 글의 첨자·강조 서식을 글자 모양으로 만들지 못함: 글만 적용, 견본 글자 모양 유지"
+
+/** 인라인 글 → 평문·서식 조각(강조·첨자 표지를 걷는다: 원문 글에 태그가 없다)·조각마다 강조 여부와 서식 비트 */
+function inlineStyled(text: string): { plain: string; segs: string[]; marks: boolean[]; flags: number[] } {
+  const st = styledInline(text)
+  return { ...st, marks: st.flags.map(f => (f & EMPH_MARKS) !== 0) }
 }
 
 /** 편집 유닛 → 평문·서식 조각·헤딩 수준 */
-function editedInline(raw: string): { plain: string; segs: string[]; marks: boolean[]; level?: number } {
+function editedInline(raw: string): { plain: string; segs: string[]; marks: boolean[]; flags: number[]; level?: number } {
   let text = raw.split("\n").map(l => l.trim()).filter(Boolean).join(" ")
   const hm = /^(#{1,6})\s+/.exec(text)
   if (hm) text = text.slice(hm[0].length)
-  return { ...parseEmphasis(text), level: hm ? hm[1].length : undefined }
+  return { ...inlineStyled(text), level: hm ? hm[1].length : undefined }
 }
 
 /**
@@ -306,6 +404,32 @@ export function createStructureEditor(env: StructureEnv) {
   const touched = (sectionIndex: number, start: number, end: number): boolean =>
     env.sectionSplices[sectionIndex].some(s => s.start < end && s.end > start && !(s.start === s.end && (s.start === start || s.start === end)))
 
+  /**
+   * 최상위 문단마다 그 문단이 낸 마지막 원본 유닛(편집본에 남은 것)과 그 종류. 파서는 개체를 담은 문단의 글 뒤에 그 표·그림·글상자 블록을
+   * 내는데 새 문단은 최상위 문단 뒤에만 들어가므로, 글 바로 뒤에 넣은 문단은 개체 뒤에 온다. 그림 블록은 원본 자리를 몰라 바로 앞 유닛의
+   * 문단에 든 그림 수만큼만 그 문단 것으로 센다
+   */
+  let lastUnits: Map<string, { oi: number; what: "표" | "그림" | "글상자" }> | undefined
+  const lastUnitOf = (sectionIndex: number, start: number): { oi: number; what: "표" | "그림" | "글상자" } | undefined => {
+    if (!lastUnits) {
+      const map = (lastUnits = new Map())
+      let cur = "", pics = 0
+      env.origUnits.forEach((u, oi) => {
+        if (u.kind === "image") {
+          if (pics > 0) { pics--; if (env.keptUnits.has(oi)) map.set(cur, { oi, what: "그림" }) }
+          return
+        }
+        const top = topOf(oi)
+        const key = top ? `${top.sectionIndex}:${top.start}` : ""
+        if (key && key !== cur) pics = (env.scans[top!.sectionIndex].xml.slice(top!.start, top!.end).replace(/<(\w+:)?tbl\b[\s\S]*<\/\1tbl>/g, "").match(/<(?:\w+:)?pic\b/g)?.length ?? 0)
+        else if (!key) pics = 0
+        cur = key
+        if (key && env.keptUnits.has(oi)) map.set(key, { oi, what: env.origBlocks[u.blockIdx]?.type === "table" ? "표" : "글상자" })
+      })
+    }
+    return lastUnits.get(`${sectionIndex}:${start}`)
+  }
+
   // 서식을 빌려 줄 원본 문단: 홑문단(분절·각주·자동번호·강제 줄바꿈 없음)이고 그대로 복제해도 되는 최상위 본문 문단
   const donors: Donor[] = []
   env.origUnits.forEach((u, oi) => {
@@ -317,9 +441,9 @@ export function createStructureEditor(env: StructureEnv) {
     const top = topOf(oi)
     const xml = env.scans[m.para.sectionIndex].xml
     if (!top || top.start !== m.para.start || !isRemovableParagraph(xml.slice(top.start, top.end).replace(/\b(?:pageBreak|columnBreak)="1"/, ""))) return
-    const { plain, segs, marks } = parseEmphasis(env.inlineOf(oi))
+    const { plain, segs, marks, flags } = inlineStyled(env.inlineOf(oi))
     if (!plain.trim()) return
-    donors.push({ cls: markerClass(plain, block.type === "heading" ? block.level : undefined), unitIdx: oi, sectionIndex: m.para.sectionIndex, para: m.para, plain, segs, marks })
+    donors.push({ cls: markerClass(plain, block.type === "heading" ? block.level : undefined), unitIdx: oi, sectionIndex: m.para.sectionIndex, para: m.para, plain, segs, marks, flags })
   })
   const donorOf = new Map(donors.map(d => [d.unitIdx, d]))
 
@@ -335,6 +459,11 @@ export function createStructureEditor(env: StructureEnv) {
   const skip = (reason: string, before?: string, after?: string): number => {
     env.skipped.push({ reason, ...(before !== undefined ? { before: summarize(before) } : {}), ...(after !== undefined ? { after: summarize(after) } : {}) })
     return 0
+  }
+
+  const styleOf = (flags: number[]): CloneStyle | undefined => (env.book ? { flags, book: env.book } : undefined)
+  const noteMissed = (style: CloneStyle | undefined, raw: string): void => {
+    if (style?.missed) env.skipped.push({ reason: SCRIPT_STYLE_NOTE, after: summarize(raw), partial: true })
   }
 
   const firstEdit = env.scans.map(() => Infinity)
@@ -371,8 +500,10 @@ export function createStructureEditor(env: StructureEnv) {
       if (!donor) return null
       const top = topOf(oi)!
       if (touched(top.sectionIndex, top.start, top.end)) return null
-      const clone = cloneParagraphXml(env.scans[donor.sectionIndex].xml, donor, ed.plain, ed.segs, ed.marks, env.chars)
+      const style = styleOf(ed.flags)
+      const clone = cloneParagraphXml(env.scans[donor.sectionIndex].xml, donor, ed.plain, ed.segs, ed.marks, env.chars, style)
       if (clone === null) return null
+      noteMissed(style, edited.raw)
       const xml = env.scans[top.sectionIndex].xml
       env.sectionSplices[top.sectionIndex].push({ start: top.start, end: top.end, replacement: keepBreaks(clone, xml.slice(top.start, xml.indexOf(">", top.start) + 1)) })
       removed[top.sectionIndex].push(top)
@@ -420,9 +551,25 @@ export function createStructureEditor(env: StructureEnv) {
       if (edited.kind === "html-table") return skip("병합표(HTML) 추가는 미지원 — GFM 표(| 헤더 | … |)로 쓰거나 원본 표를 고쳐 쓰세요", undefined, edited.raw)
       // 자리: 바로 앞 원본 유닛(위치를 아는 것)이 든 최상위 문단 뒤. 앞이 없으면 첫 원본 문단 앞(구역 정의 문단이면 불가)
       let at: { sectionIndex: number; pos: number; near: number } | undefined
+      let past: ReturnType<typeof lastUnitOf>, early = false
       for (let k = lastOi ?? -1; k >= 0 && !at; k--) {
         const top = topOf(k)
-        if (top) at = { sectionIndex: top.sectionIndex, pos: top.end, near: k + 0.5 }
+        if (!top) continue
+        at = { sectionIndex: top.sectionIndex, pos: top.end, near: k + 0.5 }
+        past = lastUnitOf(top.sectionIndex, top.start)
+        if (k === lastOi || past && past.oi >= lastOi!) break
+        // 바로 앞 유닛이 자리를 모르는 문단(링크·덧말 글 등)이면 더 앞 문단 뒤는 그 문단보다 앞이다. 다음 유닛이 든 문단 앞(문서 끝이면 마지막
+        // 문단 뒤)이 제자리다. 그것도 모르면 더 앞에 두고 알린다
+        const next = lastOi! + 1 < env.origUnits.length ? topOf(lastOi! + 1) : undefined
+        const tail = tops[tops.length - 1], end = tail[tail.length - 1]
+        past = undefined
+        if (next && (next.sectionIndex > top.sectionIndex || next.sectionIndex === top.sectionIndex && next.start > top.start)) {
+          // 다음 유닛이 든 문단이 제 구역의 첫 문단이면 앞 구역 끝에: 그 앞에 넣으면 구역 정의(secPr)가 둘째 문단으로 밀린다
+          const prev = next.sectionIndex > top.sectionIndex && next.start === tops[next.sectionIndex][0].start ? tops[next.sectionIndex - 1].at(-1) : undefined
+          at = prev ? { sectionIndex: next.sectionIndex - 1, pos: prev.end, near: lastOi! + 0.5 } : { sectionIndex: next.sectionIndex, pos: next.start, near: lastOi! + 0.5 }
+        }
+        else if (lastOi! + 1 === env.origUnits.length && end && !env.paraMap.get(env.origUnits[lastOi!].blockIdx)?.pageText) at = { sectionIndex: tops.length - 1, pos: end.end, near: lastOi! + 0.5 }
+        else early = true
       }
       if (!at) {
         for (let k = 0; k < env.origUnits.length && !at; k++) {
@@ -446,11 +593,18 @@ export function createStructureEditor(env: StructureEnv) {
         if (!ed.plain.trim()) return 0
         const donor = chooseDonor(markerClass(ed.plain, ed.level), at.near)
         if (!donor) return skip("서식을 빌릴 본문 문단이 없어 추가 미지원", undefined, edited.raw)
-        fragment = cloneParagraphXml(env.scans[donor.sectionIndex].xml, donor, ed.plain, ed.segs, ed.marks, env.chars)
+        const style = styleOf(ed.flags)
+        fragment = cloneParagraphXml(env.scans[donor.sectionIndex].xml, donor, ed.plain, ed.segs, ed.marks, env.chars, style)
         if (fragment === null) return skip("견본 문단 복제 실패 — 추가 미지원", undefined, edited.raw)
+        noteMissed(style, edited.raw)
       }
       env.sectionSplices[at.sectionIndex].push({ start: at.pos, end: at.pos, replacement: fragment })
       mark(at.sectionIndex, at.pos)
+      if (early) env.skipped.push({ reason: NEW_PARA_EARLY, after: summarize(edited.raw), partial: true })
+      if (past && past.oi > lastOi!) {
+        const split = past.what === "글상자" && env.origUnits[past.oi].blockIdx === env.origUnits[lastOi!].blockIdx
+        env.skipped.push({ reason: split ? NEW_PARA_IN_LINES : newParaAfterObject(past.what), after: summarize(edited.raw), partial: true })
+      }
       return 1
     },
   }
@@ -509,7 +663,13 @@ function ownCacheSplice(xml: string, start: number, end: number): SpliceEdit | n
 export function restructureCellLines(
   cellParas: ScanParagraph[], newLines: string[], scans: SectionScan[], sectionSplices: SpliceEdit[][],
   norm: (t: string) => string,
+  /** 새 줄마다 서식 조각(평문이 그 줄과 같을 때만)과 header 글자 모양 책. 첨자·강조 조각을 그 비트의 글자 모양으로 */
+  styles?: { lines: Array<{ segs: string[]; flags: number[] } | undefined>; book: CloneStyle["book"] },
 ): number | null {
+  const lineStyle = (k: number): { segs: string[]; style: CloneStyle } | undefined => {
+    const st = styles?.lines[k]
+    return st && styles ? { segs: st.segs, style: { flags: st.flags, book: styles.book } } : undefined
+  }
   // 칸 안 글상자 문단은 칸 문단이 아니다 (그 뒤에 넣으면 글상자 안으로, 지우면 글상자가 빈다)
   cellParas = cellParas.filter(p => !p.inTextbox)
   if (cellParas.length === 0) return null
@@ -543,13 +703,17 @@ export function restructureCellLines(
       // 갈아입히기는 통째로 바꿔도 되는 문단만 (그림·각주·누름틀이 든 문단은 글만 고친다)
       const donor = cls !== markerClass(norm(p.text)) && isRemovableParagraph(xml.slice(r.start, r.end).replace(/\b(?:pageBreak|columnBreak)="1"/, ""))
         ? pickDonor(donors, cls, oi, oi) : undefined
-      const clone = donor ? cloneParagraphXml(xml, donor, line, [line]) : null
+      const ls = lineStyle(ei)
+      const clone = donor ? cloneParagraphXml(xml, donor, line, ls?.segs ?? [line], undefined, undefined, ls?.style) : null
       if (clone !== null) {
         out.push({ start: r.start, end: r.end, replacement: keepBreaks(clone, xml.slice(r.start, xml.indexOf(">", r.start) + 1)) })
         first = Math.min(first, r.start)
         continue
       }
-      const sp = minimalTextSplices(p, xml, norm(p.text), line) ?? buildParagraphSplices(p, line, xml)
+      const ins: InsertStyle | undefined = ls && styles
+        ? { flags: flagsPerChar(ls.segs, ls.style.flags), known: EMPH_SCRIPT, flagsOf: id => styles.book.flagsOf(id), variant: (id, f) => styles.book.variant(id, f) }
+        : undefined
+      const sp = minimalTextSplices(p, xml, norm(p.text), line, undefined, undefined, ins) ?? buildParagraphSplices(p, line, xml)
       if (sp === null) return null
       out.push(...sp)
     } else if (oi !== null) {
@@ -569,7 +733,8 @@ export function restructureCellLines(
       if (!norm(line)) continue
       const near = lastOld === null ? -0.5 : lastOld + 0.5
       const donor = pickDonor(donors, markerClass(line), near) ?? pickDonor(donors, "", near) ?? pickDonor(donors, donors[0].cls, near)
-      const clone = donor && cloneParagraphXml(xml, donor, line, [line])
+      const ls = lineStyle(ei)
+      const clone = donor && cloneParagraphXml(xml, donor, line, ls?.segs ?? [line], undefined, undefined, ls?.style)
       if (!clone) return null
       const at = lastOld === null ? olds[0].start : range(olds[lastOld]).end
       out.push({ start: at, end: at, replacement: clone })

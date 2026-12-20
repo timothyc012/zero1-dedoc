@@ -9,10 +9,10 @@
  */
 
 import type { IRTable } from "../types.js"
-import { MAX_COLS, MAX_ROWS, cellToMarkdown, escapeGfm, gfmCellMarkdown, escapeHtmlCellText, hasInlineCellBlocks, noteSuffix, noteTableHtml, sanitizeText, visibleText } from "../table/builder.js"
-import { escapeHtml, gfmUrlEnd, gfmUrlHref, sanitizeHref, unescapeHtml } from "../utils.js"
+import { MAX_COLS, MAX_ROWS, cellToMarkdown, escapeBlockStart, escapeGfm, gfmCellMarkdown, escapeHtmlCellText, hasInlineCellBlocks, noteSuffix, noteTableHtml, sanitizeText, visibleText } from "../table/builder.js"
+import { escapeHtml, escapeLinkLabel, gfmUrlEnd, gfmUrlHref, sanitizeHref, unescapeHtml } from "../utils.js"
 import { clampSpan } from "../hwpx/parser-shared.js"
-import { normalizedSimilarity } from "../diff/text-diff.js"
+import { normalizedSimilarity, similarityCost } from "../diff/text-diff.js"
 
 // ─── 유닛 분할 ───────────────────────────────────────
 
@@ -70,8 +70,9 @@ export function splitMarkdownUnits(md: string): MdUnit[] {
       continue
     }
 
-    // 이미지 단독 라인
-    if (/^!\[image\]\([^)]*\)\s*$/.test(line.trim())) {
+    // 이미지 단독 라인 — 파서가 내는 ![image](...) 뿐 아니라 사용자가
+    // 쓴 ![대체 텍스트](...) 도 그림 단위 (미지 원이라 SKIP — #272)
+    if (/^!\[[^\]]*\]\([^)]*\)\s*$/.test(line.trim())) {
       units.push({ kind: "image", raw: line.trim(), lines: [line.trim()] })
       i++
       continue
@@ -118,7 +119,8 @@ const MYERS_MAX_D = 1000
 /**
  * 정렬 + 거친 정렬 여부. 대형 문서(유닛 수 곱 > 4백만)는 앞뒤 공통 구간을 걷어낸 가운데를 Myers O((m+n)·D) 차이로 정확 일치 짝을
  * 찾는다. 편집이 MYERS_MAX_D 를 넘으면 종전처럼 가운데를 길이가 같으면 자리대로, 다르면 전부 추가·삭제로 내고 coarse=true —
- * 이때 추가·삭제는 실제 편집이 아닐 수 있으니 문단을 더하고 지우는 경로(HWP 5.x 본문)는 손대지 않는다
+ * 이때 추가·삭제는 실제 편집이 아닐 수 있으니 문단을 더하고 지우는 경로(HWP 5.x 본문)는 손대지 않는다. 갭 짝짓기가 계산 예산
+ * (GAP_SIM_BUDGET)을 다 써 남은 갭을 추가·삭제로 냈을 때도 coarse=true
  */
 export function alignUnitsEx(a: string[], b: string[]): { pairs: AlignedPair[]; coarse: boolean } {
   const m = a.length, n = b.length
@@ -133,7 +135,7 @@ export function alignUnitsEx(a: string[], b: string[]): { pairs: AlignedPair[]; 
       for (let k = 0; k < pre; k++) matches.push([k, k])
       matches.push(...mid)
       for (let s = suf; s > 0; s--) matches.push([m - s, n - s])
-      return { pairs: pairGaps(a, b, matches), coarse: false }
+      return pairGaps(a, b, matches)
     }
     // 대형 문서 보호 — dense LCS 불가. 공통 prefix/suffix만 정확 일치로 페어링하고
     // 가운데 구간은 길이가 같을 때만 인덱스 페어링, 다르면(블록 추가/삭제) 전부
@@ -173,13 +175,49 @@ export function alignUnitsEx(a: string[], b: string[]): { pairs: AlignedPair[]; 
     else j--
   }
   matches.reverse()
-  return { pairs: pairGaps(a, b, matches), coarse: false }
+  return pairGaps(a, b, matches)
 }
 
+/**
+ * 거친 정렬(coarse)이 자리대로 짝지은 수정 쌍을 믿기 어려운가. 유닛 종류(글·표·그림)나 제목 수준이 다르거나 글이 많이 다르면 한 칸
+ * 밀린 짝일 수 있다. 종전엔 그대로 덮어써 본문 문단에 "## 제목" 이 글자째, 제목 문단에 본문 글이 들어갔다(2,200 유닛 문서, 48차 리뷰)
+ */
+export function coarsePairDoubtful(orig: MdUnit, edited: MdUnit): boolean {
+  const level = (u: MdUnit): number => (u.kind === "text" ? /^(#{1,6})\s/.exec(u.raw)?.[1].length ?? 0 : -1)
+  return orig.kind !== edited.kind || level(orig) !== level(edited) || normalizedSimilarity(orig.raw, edited.raw) < 0.4
+}
+
+export const COARSE_PAIR_SKIP = "편집이 많은 대형 문서라 바뀐 자리를 정확히 맞추지 못함, 종류나 글이 크게 다른 짝은 미적용"
+
+/**
+ * 갭 짝짓기 한 번(정렬 하나)이 유사도에 쓸 계산 예산(similarityCost 단위, 문서 비교와 같은 1초 안팎). 다 쓰면 남은 갭은 추가·삭제로 내고
+ * 거친 정렬(coarse)로 알린다. 비슷한 문단 1,000개를 500개로 모두 고친 편집이 갭 제곱 × 편집 거리로 2.8초(2,000 → 1,000·1,000자면 63초)였다
+ */
+const GAP_SIM_BUDGET = 200_000_000
+/** 갭이 긴 쪽에서 더 나은 짝을 찾아보는 창(항목 수). 종전엔 두 갭 길이 차 전부를 매번 훑었다 */
+const GAP_LOOKAHEAD = 64
+
 /** 정확 일치 짝 사이 갭 구간 페어링 — 양쪽 갭 크기가 같으면 위치 기반(전면 재작성 인정), 다르면 유사도 기반으로 수정/추가/삭제 구분 */
-function pairGaps(a: string[], b: string[], matches: [number, number][]): AlignedPair[] {
+function pairGaps(a: string[], b: string[], matches: [number, number][]): { pairs: AlignedPair[]; coarse: boolean } {
   const m = a.length, n = b.length
   const result: AlignedPair[] = []
+  let left = GAP_SIM_BUDGET, spent = false
+  /** 유사도. 예산을 다 썼으면 undefined */
+  const simOf = (x: string, y: string): number | undefined => {
+    const cost = spent ? 0 : similarityCost(x.length, y.length)
+    if (spent || cost > left) { spent = true; return undefined }
+    left -= cost
+    return normalizedSimilarity(x, y)
+  }
+  /** arr[from..to] 에 target 과 유사도가 sim 보다 높은 항목이 있는가 (예산을 다 썼으면 undefined) */
+  const betterInRange = (arr: string[], from: number, to: number, target: string, sim: number): boolean | undefined => {
+    for (let k = from; k <= to && k < arr.length; k++) {
+      const s = simOf(arr[k], target)
+      if (s === undefined) return undefined
+      if (s > sim) return true
+    }
+    return false
+  }
   let ai = 0, bi = 0
   const flushGap = (aEnd: number, bEnd: number) => {
     if (aEnd - ai === bEnd - bi) {
@@ -187,17 +225,18 @@ function pairGaps(a: string[], b: string[], matches: [number, number][]): Aligne
       return
     }
     while (ai < aEnd && bi < bEnd) {
-      const sim = normalizedSimilarity(a[ai], b[bi])
+      const sim = simOf(a[ai], b[bi])
+      if (sim === undefined) break
       if (sim >= 0.4) {
         // 갭이 긴 쪽에 더 나은 후보가 있으면 현재 항목은 삭제/추가로 밀어낸다 —
         // 비슷한 두 문단 중 하나를 지운 편집에서 남은 문단이 덮어써지는 것을 방지
-        if (aEnd - ai > bEnd - bi && bestSimInRange(a, ai + 1, ai + (aEnd - ai) - (bEnd - bi), b[bi]) > sim) {
-          result.push([ai++, null])
-        } else if (bEnd - bi > aEnd - ai && bestSimInRange(b, bi + 1, bi + (bEnd - bi) - (aEnd - ai), a[ai]) > sim) {
-          result.push([null, bi++])
-        } else {
-          result.push([ai++, bi++])
-        }
+        const extra = (aEnd - ai) - (bEnd - bi)
+        const better = extra > 0 ? betterInRange(a, ai + 1, ai + Math.min(extra, GAP_LOOKAHEAD), b[bi], sim)
+          : betterInRange(b, bi + 1, bi + Math.min(-extra, GAP_LOOKAHEAD), a[ai], sim)
+        if (better === undefined) break
+        if (better && extra > 0) result.push([ai++, null])
+        else if (better) result.push([null, bi++])
+        else result.push([ai++, bi++])
       } else if (aEnd - ai >= bEnd - bi) result.push([ai++, null])
       else result.push([null, bi++])
     }
@@ -209,7 +248,7 @@ function pairGaps(a: string[], b: string[], matches: [number, number][]): Aligne
     result.push([ai++, bi++])
   }
   flushGap(m, n)
-  return result
+  return { pairs: result, coarse: spent }
 }
 
 /**
@@ -245,16 +284,6 @@ function myersMatches(a: string[], b: string[], a0: number, a1: number, b0: numb
   return null
 }
 
-/** [from, to] 범위에서 target과의 최고 유사도 */
-function bestSimInRange(arr: string[], from: number, to: number, target: string): number {
-  let best = 0
-  for (let k = from; k <= to && k < arr.length; k++) {
-    const s = normalizedSimilarity(arr[k], target)
-    if (s > best) best = s
-  }
-  return best
-}
-
 // ─── builder.ts 텍스트 변환 재현 (드리프트 시 자기 검증으로 skip) ─────
 
 /** GFM 특수문자 이스케이프 — builder.ts escapeGfm 이 SSOT (재현 드리프트 방지, 사본 두지 않음) */
@@ -269,6 +298,11 @@ export { sanitizeText }
 /** IR 글의 첨자 태그(<sup>·<sub> — 파서 표기, 원문 글엔 없다)를 뗀다. 이스케이프된 원문 글자 "\\<sup>" 는 둔다 */
 export function noScriptTags(text: string): string {
   return text.replace(/(?<!\\)<\/?su[bp]>/g, "")
+}
+
+/** 첨자 조각 목록(태그·글): 고치기 전후가 다르면 첨자를 바꾼 편집이다. 글로 찾아 고치기(text-fallback)는 글자 모양을 못 바꿔 값이 바뀐다 */
+export function scriptSpans(text: string): string {
+  return [...text.matchAll(/(?<!\\)<(su[bp])>([\s\S]*?)(?<!\\)<\/\1>/g)].map(m => `${m[1]}:${m[2]}`).join("\u0001")
 }
 
 export function normForMatch(text: string): string {
@@ -368,7 +402,25 @@ export function replicateColumnTable(table: IRTable): Array<{ line: string; grid
     const md = inline ? cellToMarkdown(cell, "\n") : escapeGfm(sanitizeText(cell.text))
     for (const line of md.split("\n").map(l => l.trim()).filter(Boolean)) out.push({ line, gridR: r })
   }
-  return out
+  const escaped = escapeBlockStart(out.map(x => x.line).join("\n")).split("\n")
+  return out.map((x, i) => ({ ...x, line: escaped[i] }))
+}
+
+/** builder 1×1 평문 표 재현: 줄별 장식(번호 줄 굵게)까지. 가. 줄 들여쓰기는 유닛을 나눌 때 걷힌다 (HWPX·HWP5 패치 공용) */
+export function oneCellLines(table: IRTable): string {
+  return escapeBlockStart(sanitizeText(table.cells[0][0].text).split(/\n/).map(line => {
+    const t = line.trim()
+    if (!t) return ""
+    if (/^\d+\.\s/.test(t)) return `**${escapeGfm(t)}**`
+    return escapeGfm(t)
+  }).filter(Boolean).join("\n"))
+}
+
+/** 첫 파이프로 시작하는 표 행. 끝 파이프가 있을 때만 그 뒤의 빈 조각을 버린다. */
+export function splitGfmRow(line: string): string[] {
+  const cells = line.trim().split(/(?<!\\)\|/).slice(1)
+  if (cells.at(-1) === "") cells.pop()
+  return cells.map(c => c.trim())
 }
 
 /** GFM 표 유닛 파싱 — 구분 행 제거, 이스케이프된 파이프 보존 분할 */
@@ -377,8 +429,7 @@ export function parseGfmTable(lines: string[]): string[][] {
   for (const line of lines) {
     const trimmed = line.trim()
     if (!trimmed.startsWith("|")) continue
-    // 이스케이프되지 않은 | 로만 분할
-    const cells = trimmed.split(/(?<!\\)\|/).slice(1, -1).map(c => c.trim())
+    const cells = splitGfmRow(trimmed)
     if (cells.length === 0) continue
     // 구분 행 — builder는 셀당 '---'만 방출. '| - | - |' 같은 단일 대시 데이터 행
     // ('해당없음' 표기)을 구분 행으로 오인하지 않도록 셀 패턴으로 판정
@@ -584,10 +635,10 @@ export function htmlCellInnerToLines(inner: string): { lines: string[]; hadNonTe
     })
   }
   // htmlCellLinks 가 낸 링크 <a href="H">T</a> → 원래 셀 텍스트: URL 그대로 링크한 것이면 T, 아니면 [T](H).
-  // URL 로 링크하면 끝의 ) . 등은 링크 밖이라, T 가 그런 문자로 끝나면 원래 [T](H) 였다
+  // URL 로 링크하면 끝의 ) . 등은 링크 밖이라, T 가 그런 문자로 끝나면 원래 [T](H) 였다. 라벨의 [·] 는 파서처럼 문자 참조로(escapeLinkLabel)
   work = work.replace(/<a href="([^"]*)">([\s\S]*?)<\/a>/g, (_, h: string, t: string) => {
     const text = unescapeHtml(t)
-    return gfmUrlEnd(text) === text.length && sanitizeHref(gfmUrlHref(text)) === unescapeHtml(h) ? t : `[${t}](${h})`
+    return gfmUrlEnd(text) === text.length && sanitizeHref(gfmUrlHref(text)) === unescapeHtml(h) ? t : `[${escapeLinkLabel(t)}](${h})`
   })
   const lines = work.split(/<br\s*\/?>/gi).map(s => unescapeHtml(s).trim()).filter(s => s.length > 0)
   return { lines, hadNonText, imgSrcs }
@@ -609,6 +660,34 @@ export function splitCellByTopLevelTables(html: string): { texts: string[]; tabl
   }
   texts.push(rest)
   return { texts, tables }
+}
+
+/**
+ * 맨 바깥 표의 <caption>…</caption> 을 떼어 낸다: 표 생성은 칸(<tr>·<td>)만 읽어 표 제목 글이 빠졌다. caption 은 안쪽 HTML
+ * 그대로(태그·엔티티 포함), 칸 안 중첩 표의 캡션은 html 에 그대로 남는다. 태그 꼴은 `[^<>]*` 라 닫히지 않은 태그가 많아도 선형
+ */
+export function splitHtmlCaption(html: string): { caption: string; html: string } {
+  const re = /<(\/?)(table|caption)\b[^<>]*>/gi
+  let depth = 0
+  let open: RegExpExecArray | null = null
+  let m: RegExpExecArray | null
+  while ((m = re.exec(html)) !== null) {
+    const close = m[1] === "/"
+    if (m[2].toLowerCase() === "table") { depth += close ? -1 : 1; continue }
+    if (depth !== 1) continue
+    if (!close) { open ??= m; continue }
+    if (!open) continue
+    return { caption: html.slice(open.index + open[0].length, m.index), html: html.slice(0, open.index) + html.slice(m.index + m[0].length) }
+  }
+  return { caption: "", html }
+}
+
+/** 표 HTML → 칸 글 HTML: 표 짜임 태그만 걷고 행·캡션은 <br>, 칸 사이는 빈칸 (생성 중첩 단계 상한 아래 표를 글로 넣을 때) */
+export function htmlTablesToText(html: string): string {
+  return html
+    .replace(/<\/(?:tr|caption)\s*>/gi, "<br>")
+    .replace(/<\/t[dh]\s*>/gi, " ")
+    .replace(/<\/?(?:table|thead|tbody|tfoot|tr|t[dh]|caption|colgroup|col)\b[^<>]*>/gi, "")
 }
 
 /** 셀 inner의 최상위 <table>...</table> 부분문자열들 (문서 순서, 짝 맞는 닫힘까지) */
@@ -662,20 +741,31 @@ export const LAYOUT_MODE_MISMATCH = "편집 마크다운이 기본(보이는 대
  * 편집본이 보이는 대로(visual) 출력에서 나왔나 — 틀 표를 푼 visual 출력과 원본 구조 그대로인 keep 출력이 다를 때만 본다.
  * 편집되지 않은 단위(문단·표)는 뽑은 쪽 출력과 글자까지 같으니, 편집본 단위가 어느 쪽에 더 많이 그대로 있는지로 가른다
  */
+/** 표 유닛의 칸 글을 비운 뼈대(행·칸 수·병합). 표가 아니면 null */
+function tableSkeleton(raw: string): string | null {
+  if (raw.startsWith("<table")) return raw.replace(/<(t[dh])((?:"[^"]*"|[^>"])*)>[\s\S]*?<\/\1>/g, "<$1$2></$1>")
+  if (raw.startsWith("|")) return raw.split("\n").map(l => "|".repeat(splitGfmRow(l).length)).join("\n")
+  return null
+}
+
+/**
+ * 편집본 표가 모두 끝 빈 열을 자른 추출(trimmed)의 표 뼈대와 같은가. 그렇다면 editedFromWideCols 는 늘 false 라 끝 빈 열 보존
+ * 추출을 따로 파싱하지 않아도 된다(큰 표 문서에서 패치가 같은 문서를 한 번 더 파싱하던 것)
+ */
+export function tableShapesKnown(trimmedMarkdown: string, editedMarkdown: string): boolean {
+  const known = new Set(splitMarkdownUnits(trimmedMarkdown).map(u => tableSkeleton(u.raw)))
+  return splitMarkdownUnits(editedMarkdown).every(u => { const s = tableSkeleton(u.raw); return s === null || known.has(s) })
+}
+
 /** 편집본이 끝 빈 열 보존(keepTrailingEmptyCols) 추출에서 나왔나 — 채운 표는 어느 추출 원문과도 같지 않으니 칸 글을 비운
  *  표 뼈대(행·칸 수·병합)로 견준다 (#144) */
 export function editedFromWideCols(trimmedMarkdown: string, wideMarkdown: string, editedMarkdown: string): boolean {
   if (trimmedMarkdown === wideMarkdown) return false
-  const skeleton = (raw: string): string | null => {
-    if (raw.startsWith("<table")) return raw.replace(/<(t[dh])((?:"[^"]*"|[^>"])*)>[\s\S]*?<\/\1>/g, "<$1$2></$1>")
-    if (raw.startsWith("|")) return raw.split("\n").map(l => l.split(/(?<!\\)\|/).map(() => "").join("|")).join("\n")
-    return null
-  }
-  const shapes = (md: string) => new Set(splitMarkdownUnits(md).map(u => skeleton(u.raw)).filter((s): s is string => s !== null))
+  const shapes = (md: string) => new Set(splitMarkdownUnits(md).map(u => tableSkeleton(u.raw)).filter((s): s is string => s !== null))
   const trimmed = shapes(trimmedMarkdown), wide = shapes(wideMarkdown)
   let t = 0, w = 0
   for (const u of splitMarkdownUnits(editedMarkdown)) {
-    const s = skeleton(u.raw)
+    const s = tableSkeleton(u.raw)
     if (s === null) continue
     if (trimmed.has(s)) t++
     if (wide.has(s)) w++

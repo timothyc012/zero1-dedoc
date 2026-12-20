@@ -63,6 +63,9 @@ export interface ParaModel { chars: ParaChar[]; segs: Seg[]; objs: ParaObj[]; pa
  * (record.ts 0x09 처리의 i+=14와 같은 모델. 1슬롯로 세면 탭당 7슬롯씩 줄 경계가 밀린다) */
 export const CHAR_CTRL_1SLOT = new Set(["lineBreak", "hyphen", "hypen", "nbSpace", "fwSpace"])
 
+/** 쪽 번호 필드(autoNum PAGE) → 지금 그리는 쪽의 번호 글. 머리말·꼬리말·바탕쪽을 그리기 전에 쪽마다 다시 적는다(svg-section) */
+export const pageFieldText = new WeakMap<Element, string>()
+
 const noteFmtCache = new WeakMap<object, ReturnType<typeof readSectionNoteFormats>>()
 /** 문단이 속한 구역의 각주·미주 번호 모양(secPr) — 구역 루트별로 한 번 읽는다 */
 function sectionNoteFormats(p: Element): ReturnType<typeof readSectionNoteFormats> {
@@ -164,7 +167,7 @@ export function prepareDeletedRanges(root: Element, depth = 0): void {
   nested(root, depth)
 }
 
-export function buildPara(p: Element): ParaModel {
+export function buildPara(p: Element, onControl?: (el: Element, index: number) => void): ParaModel {
   const chars: ParaChar[] = []
   const objs: ParaObj[] = []
   let segs: Seg[] = []
@@ -178,6 +181,7 @@ export function buildPara(p: Element): ParaModel {
       runs.push({ at: chars.length, prId })
       for (const ch of elements(runEl)) {
         const cn = ln(ch)
+        if (cn !== "t") onControl?.(ch, chars.length)
         if (cn === "t") {
           const del = { deleted }
           pushTextSlots(ch, chars, prId, 0, del)
@@ -191,9 +195,12 @@ export function buildPara(p: Element): ParaModel {
           // 돌린 도형의 sz 는 돌린 뒤 외접 크기라 sz 를 따른다(270° 글상자: sz 14585×2760·curSz 2760×14585, 줄 2760)
           const cur = findChildByLocalName(ch, "curSz")
           const rot = num(findChildByLocalName(ch, "rotationInfo"), "angle") % 360
-          const box = findChildByLocalName(ch, "drawText") && !rot && num(cur, "width") > 0 && num(cur, "height") > 0 && num(cur, "height") < 2 ** 31
-          const w = box ? num(cur, "width") : num(sz, "width") || num(cur, "width") || num(findChildByLocalName(ch, "orgSz"), "width")
-          const h = box ? num(cur, "height") : num(sz, "height") || num(cur, "height") || num(findChildByLocalName(ch, "orgSz"), "height")
+          // curSz 는 쪽마다 따로 본다 — 0 인 쪽만 sz 로(한컴 저장본: curSz 0×4066·sz 10100×2400 인 세로로 늘린 글상자 줄 높이 4066,
+          // curSz 7813×0 은 sz 높이 2400. 둘 다 있어야 curSz 를 써 4066 을 2400 으로 재 편람 질의 표가 한 쪽 일찍 끝났다)
+          const box = !!findChildByLocalName(ch, "drawText") && !rot
+          const curOk = (v: number): boolean => box && v > 0 && v < 2 ** 31
+          const w = curOk(num(cur, "width")) ? num(cur, "width") : num(sz, "width") || num(cur, "width") || num(findChildByLocalName(ch, "orgSz"), "width")
+          const h = curOk(num(cur, "height")) ? num(cur, "height") : num(sz, "height") || num(cur, "height") || num(findChildByLocalName(ch, "orgSz"), "height")
           const inline = pos?.getAttribute("treatAsChar") === "1"
           // 글자처럼 취급하는 개체는 outMargin 좌/우를 가로 배선 (ParaObj.omL 주석 — rhwp #3396 동종)
           const om = inline ? findChildByLocalName(ch, "outMargin") : null
@@ -221,7 +228,7 @@ export function buildPara(p: Element): ParaModel {
             // 각주·미주 본문 참조 번호("1)", "문9）")는 위첨자 크기로 그 글 폭을 차지한다 — 구역 번호 모양의 supscript 값과 무관
             // (한컴 저장 lineseg: 위첨자로 재면 두 줄 이상 문단 줄 시작 일치 +201, 본래 크기면 +173)
             const note = cn === "ctrl" ? findChildByLocalName(ch, "footNote") ?? findChildByLocalName(ch, "endNote") : null
-            const t = an ? noteAutoNumOf(an) : note ? noteRefMark(noteAttrsOf(note), sectionNoteFormats(p)[ln(note) === "endNote" ? "endnote" : "footnote"]) : ""
+            const t = an ? pageFieldText.get(an) ?? noteAutoNumOf(an) : note ? noteRefMark(noteAttrsOf(note), sectionNoteFormats(p)[ln(note) === "endNote" ? "endnote" : "footnote"]) : ""
             if (t) slot.ctrlText = t
             if (note) { slot.ctrlSup = true; slot.note = note }
             if (cn === "ctrl" && findChildByLocalName(ch, "fieldEnd")) slot.fieldEnd = true
@@ -274,6 +281,48 @@ export function captionOf(el: Element): { side: string; h: number; gap: number; 
 export function captionExtra(el: Element): number {
   const c = captionOf(el)
   return c && (c.side === "TOP" || c.side === "BOTTOM") ? c.h + c.gap : 0
+}
+
+/** 어울림 개체 옆에 뒤 글이 들 틈의 최소 폭(HWPUNIT). 다시 짜기(줄 흘리기·나눔 표 틈 잇기)와 쪽 나눔이 같은 값으로 판정한다
+ *  (한컴 저장본: 옆 틈 502~1197 인 쪽을 넘는 표의 앵커 줄은 폭 0, 1703 부터 틈에 줄) */
+export const SIDE_GAP_MIN = 1440
+
+const originMemo = new WeakMap<object, [number, number, number]>()
+/** 본문 영역의 용지 위 원점 [왼쪽, 위]과 용지 폭: 왼쪽 여백 + 제본(LEFT), 위 여백 + 머리말 (+ 제본 TOP_BOTTOM) */
+export function paperOrigin(p: Element): [number, number, number] {
+  const d = p.ownerDocument as unknown as object
+  const hit = originMemo.get(d)
+  if (hit) return hit
+  const pagePr = (p.ownerDocument?.getElementsByTagName("hp:pagePr")[0] ?? null) as unknown as Element | null
+  const mg = pagePr ? findChildByLocalName(pagePr, "margin") : null
+  const tb = pagePr?.getAttribute("gutterType") === "TOP_BOTTOM", gut = num(mg, "gutter")
+  const o: [number, number, number] = [num(mg, "left", 8504) + (tb ? 0 : gut), num(mg, "top", 5668) + num(mg, "header") + (tb ? gut : 0), num(pagePr, "width", 59528)]
+  originMemo.set(d, o)
+  return o
+}
+
+/**
+ * 문단에 앵커한 떠 있는 개체가 흐름(폭 areaW)에서 차지하는 가로 영역 [왼쪽, 오른쪽]. 바깥 여백까지, 흐름 좌표.
+ * 개체 자리 = 오프셋 + 바깥 왼쪽(오른쪽 정렬은 − 바깥 오른쪽, 한컴 PDF 실측). 문단 기준(horzRelTo PARA)은 문단 왼쪽 여백과 문단 폭
+ * (다시 짜기의 줄 폭과 같은 셈: 영역 폭을 4 단위로 내리고 문단 여백을 빼되 1440 보다 좁히지 않는다)에서 잰다.
+ * 용지 기준(PAPER)은 용지 왼쪽(본문 원점에서 왼쪽 여백·제본만큼 앞)과 용지 폭에서 잰다: 그리기와 용지 기준 세로 배치 갈래(reflow)와 같은 셈.
+ * 종전엔 본문 왼쪽에서 재어 왼 여백 자리에 둔 본문 폭 표를 왼쪽에 여백만큼 틈이 있는 표로 보고 뒤 문단을 표 자리에 흘렸다
+ */
+export function floatSpanX(el: Element, width: number, areaW: number, g?: { marginLeft: number; marginRight: number }): [number, number] {
+  const pos = findChildByLocalName(el, "pos"), om = findChildByLocalName(el, "outMargin")
+  const hRel = pos?.getAttribute("horzRelTo") ?? "COLUMN", hAlign = pos?.getAttribute("horzAlign") ?? "LEFT"
+  const marginL = g?.marginLeft ?? 0, avail = Math.max(1440, Math.floor(areaW / 4) * 4 - marginL - (g?.marginRight ?? 0))
+  const paper = hRel === "PAPER" ? paperOrigin(el) : null
+  const ho = num(pos, "horzOffset"), base = paper ? -paper[0] : hRel === "PARA" ? marginL : 0, span = paper ? paper[2] : hRel === "PARA" ? avail : areaW
+  const x0 = base + (hAlign === "RIGHT" ? span - ho - width : hAlign === "CENTER" ? (span - width) / 2 + ho : ho)
+  const omL = num(om, "left"), omR = num(om, "right")
+  const xs = hAlign === "RIGHT" ? x0 - omR : hAlign === "CENTER" ? x0 : x0 + omL
+  return [xs - omL, xs + width + omR]
+}
+
+/** 영역 옆에 남는 틈: 왼쪽·오른쪽 중 넓은 쪽. 줄은 개체를 건너 잇지 못해 두 틈을 더하지 않는다 */
+export function sideGap(span: [number, number], areaW: number): number {
+  return Math.max(span[0], areaW - span[1])
 }
 
 /** 한컴 기본 탭 간격 40pt (실결재 secPr tabStopVal 4000) */
@@ -418,7 +467,46 @@ export function collectCells(tbl: Element): CellModel[] {
       })
     }
   }
-  return cells
+  return budgetCells(tbl, cells)
+}
+
+/** 여러 행 칸이 덮는 행 수 합의 상한(칸 수 상한 MAX_TABLE_CELLS 의 10배). 행 높이 풀이·쪽 나눔이 칸마다 덮는 행을 훑는다 */
+export const MAX_TABLE_SPAN_ROWS = 2_000_000
+
+/** collectCells 가 병합 예산을 넘어 버린 칸 수(표마다). 표를 그리는 쪽이 경고한다 */
+export const droppedCells = new WeakMap<Element, number>()
+
+/**
+ * 표 칸 주소·병합 수 예산(손상·악성 입력 막이, 파서 table/builder.ts 칸 예산과 같은 생각). 행·열 끝(주소 + 병합 수)이 칸 수에 비례한 예산
+ * (2 × 칸 수 + 64)을 넘으면 그 축은 칸들이 실제로 쓴 경계(시작·끝)의 차례로 다시 매긴다. 칸끼리의 위아래·좌우 차례와 병합 관계는 그대로,
+ * 아무 칸도 시작·끝하지 않는 빈 주소만 접힌다. 칸 하나의 rowAddr 1,000만이 행 배열 1,000만 개를 잡아 1KB 문서가 RSS 2.6GB, 5,000만이면 프로세스가 죽었다.
+ * 여러 행 칸이 덮는 행 수 합이 MAX_TABLE_SPAN_ROWS 를 넘게 하는 칸은 버린다(droppedCells)
+ */
+function budgetCells(tbl: Element, cells: CellModel[]): CellModel[] {
+  const limit = 2 * cells.length + 64
+  let rows = 0, cols = 0
+  for (const c of cells) { if (c.ra + c.rs > rows) rows = c.ra + c.rs; if (c.ca + c.cs > cols) cols = c.ca + c.cs }
+  if (rows > limit) denseAxis(cells, "ra", "rs")
+  if (cols > limit) denseAxis(cells, "ca", "cs")
+  let spanRows = 0, dropped = 0
+  const kept: CellModel[] = []
+  for (const c of cells) {
+    if (c.rs > 1 && (spanRows += c.rs) > MAX_TABLE_SPAN_ROWS) { dropped++; continue }
+    kept.push(c)
+  }
+  if (dropped) droppedCells.set(tbl, dropped)
+  return kept
+}
+
+/** 한 축의 칸 주소·병합 수를 쓰인 경계 차례로 다시 매긴다 */
+function denseAxis(cells: CellModel[], at: "ra" | "ca", span: "rs" | "cs"): void {
+  const lines = new Set<number>()
+  for (const c of cells) { lines.add(c[at]); lines.add(c[at] + c[span]) }
+  const rank = new Map([...lines].sort((a, b) => a - b).map((v, i) => [v, i]))
+  for (const c of cells) {
+    const a = rank.get(c[at])!, b = rank.get(c[at] + c[span])!
+    c[at] = a; c[span] = b - a
+  }
 }
 
 /** 표 행마다 실효 높이(HWPUNIT) — measureTableHeight 와 같은 모델. 쪽에 걸친 표를 행 단위로 나눌 때 쓴다.
@@ -429,27 +517,88 @@ function inCell(el: Element): boolean {
   return false
 }
 
-/** 한컴이 칸을 쪽에서 갈라 저장했나 — 칸 줄 vertpos 가 되돌아간다 */
+/**
+ * 단 정의(colPr)를 품은 문단 — 칸 안에서 새 단 영역을 연다. 한컴은 그 영역 줄 vertpos 를 0 부터 다시 센다:
+ * 칸 첫 문단이 아니면 되돌아감은 쪽 나눔이 아니라 앞 줄 아래에 잇는다(같은 판 한컴 PDF: 글 줄 0 뒤 단 정의 문단의 그림 줄 0 이 같은 쪽 글 아래)
+ */
+export function startsColumnZone(p: Element): boolean {
+  for (const run of elements(p)) if (ln(run) === "run") for (const c of elements(run)) if (ln(c) === "ctrl" && elements(c).some(e => ln(e) === "colPr")) return true
+  return false
+}
+
+/** 한컴이 칸을 쪽에서 갈라 저장했나 — 칸 줄 vertpos 가 되돌아간다 (단 정의 문단에서 다시 센 것은 빼고) */
 function splitSaved(c: CellModel): boolean {
   let prev = Number.NEGATIVE_INFINITY
   for (const p of c.sub ? elements(c.sub) : []) {
     if (ln(p) !== "p") continue
-    for (const s of buildPara(p).segs) { if (s.vertpos < prev) return true; prev = s.vertpos }
+    const zone = prev > Number.NEGATIVE_INFINITY && startsColumnZone(p)
+    let k = 0
+    for (const s of buildPara(p).segs) { if (s.vertpos < prev && !(zone && k === 0)) return true; prev = s.vertpos; k++ }
   }
   return false
 }
 
+/** 그리고 재는 표 칸 수 상한(손상·악성 입력 막이). 한컴은 5,277행 × 10열 별표(칸 52,694)를 162쪽에 그린다 — 4,096 으로 막아 표째 빠졌다 */
+export const MAX_TABLE_CELLS = 200_000
+
+/** 칸들이 차지하는 행 수(가장 아래 칸 끝). 칸이 수만 개라 펼침 인자(Math.max(...))를 쓰지 않는다 */
+export function tableRowCount(cells: Array<{ ra: number; rs: number }>): number {
+  let n = 0
+  for (const c of cells) if (c.ra + c.rs > n) n = c.ra + c.rs
+  return n
+}
+
+/** 칸을 시작 행마다 문서 차례대로 모은다. 행마다 cells.filter 로 훑으면 행 수 × 칸 수였다(48,000행 표 25초) */
+export function cellsByRow<T extends { ra: number }>(cells: T[], nRows: number): T[][] {
+  const out: T[][] = Array.from({ length: nRows }, () => [])
+  for (const c of cells) if (c.ra < nRows) out[c.ra].push(c)
+  return out
+}
+
+/**
+ * 행마다 그 행에서 시작하는 묶음(여러 행 칸이 이어 묶은 행들)의 끝 행(제외). 앞 행에서 시작한 여러 행 칸이 걸쳐 내려오는 행은 −1.
+ * 묶음 안 행은 모두 걸친 행이라 묶음을 재는 구간이 겹치지 않아 행 수 + 칸 수에 끝난다
+ */
+export function rowGroupEnds(cells: Array<{ ra: number; rs: number }>, nRows: number): number[] {
+  const reach = new Array<number>(nRows).fill(0), open = new Array<number>(nRows + 1).fill(0)
+  for (const c of cells) {
+    if (c.ra >= nRows) continue
+    if (c.ra + c.rs > reach[c.ra]) reach[c.ra] = c.ra + c.rs
+    if (c.rs > 1) { open[c.ra + 1]++; open[Math.min(c.ra + c.rs, nRows)]-- }
+  }
+  const out = new Array<number>(nRows).fill(-1)
+  for (let r = 0, crossing = 0; r < nRows; r++) {
+    crossing += open[r]
+    if (crossing > 0) continue
+    let end = r + 1
+    for (let k = r; k < end && k < nRows; k++) if (reach[k] > end) end = reach[k]
+    out[r] = end
+  }
+  return out
+}
+
+/** 다시 짜기(reflow)가 줄을 만들어 넣은 문단 — 한컴이 저장한 줄과 가른다(표 행 유지 판정) */
+export const reflowedParas = new WeakSet<Element>()
+
 export function measureTableRowHeights(tbl: Element, memo?: ExtentMemo): number[] {
   const cells = collectCells(tbl)
-  if (cells.length === 0 || cells.length > 4096) return []
-  const nRows = Math.max(...cells.map(c => c.ra + c.rs))
+  if (cells.length === 0 || cells.length > MAX_TABLE_CELLS) return []
+  const nRows = tableRowCount(cells)
   const sp = num(tbl, "cellSpacing")
+  const declared = num(findChildByLocalName(tbl, "sz"), "height") - (sp > 0 ? sp * (nRows + 1) : 0)
+  // 글자처럼 취급하는 표의 높이(sz)가 칸 저장 높이로 푼 행 합과 같으면 한컴이 그 높이로 조판했다 — 줄이 저장된 칸은 내용이 넘쳐도 행을 키우지 않는다
+  // (넘친 내용은 잘린다). 한컴 PDF: sz 20856 = 1582 + 19274 인 차트 표의 그림 19275·둘째 줄 그림이 행을 키우지 않은 자리(두 차트 간격 258.5pt).
+  // 같은 문서에서 넘치는 칸이 든 글자처럼 취급 표 66개 중 sz 가 칸 높이 합과 같은 20개가 이 자리, sz 가 키운 높이와 같은 46개는 종전대로 내용으로 키운다.
+  // 줄이 없는 칸(채움·패치로 글이 바뀐 칸)은 한컴이 다시 짜니 키운다. 글자처럼 취급하는 표만 본다 — 쪽에서 갈리지 않아 sz 가 언제나 표 전체 높이다
+  // (떠 있는 표는 쪽을 넘으면 sz·칸 높이가 첫 쪽 몫뿐이다 — 한컴 저장본: 칸 글로 세 쪽에 걸친 틀 표 sz 67886 = 칸 높이)
+  const keepAll = declared > 0 && findChildByLocalName(tbl, "pos")?.getAttribute("treatAsChar") === "1" && Math.abs(solveRowHeights(cells.map(c => ({ rowAddr: c.ra, rowSpan: c.rs, height: c.h - sp * (c.rs - 1) })), nRows).reduce((x, y) => x + y, 0) - declared) <= 2
+  const keep = (c: CellModel): boolean => keepAll && !!c.sub && elements(c.sub).every(q => ln(q) !== "p" || (!!findChildByLocalName(q, "linesegarray") && !reflowedParas.has(q)))
   const rows = solveRowHeights(
     // 여러 행 칸은 내용(+ 칸 여백)이 저장 높이보다 크면 내용 높이로 — 솔버가 모자란 만큼 그 칸 마지막 행을 키운다
     // (같은 판 PDF: 두 줄 든 2행 병합 칸 내용 2882 > 저장 2564 → 둘째 행이 318 자라고 첫 행은 그대로)
-    cells.map(c => ({ rowAddr: c.ra, rowSpan: c.rs, height: (c.rs > 1 ? Math.max(c.h, cellContentExtent(c, memo) + c.marginT + c.marginB) : c.h) - sp * (c.rs - 1), contentH: cellContentExtent(c, memo) + c.marginT + c.marginB })),
+    cells.map(c => ({ rowAddr: c.ra, rowSpan: c.rs, height: (c.rs > 1 && !keep(c) ? Math.max(c.h, cellContentExtent(c, memo) + c.marginT + c.marginB) : c.h) - sp * (c.rs - 1), contentH: keep(c) ? undefined : cellContentExtent(c, memo) + c.marginT + c.marginB })),
     nRows,
-    num(findChildByLocalName(tbl, "sz"), "height") - (sp > 0 ? sp * (nRows + 1) : 0) || Number.POSITIVE_INFINITY,
+    declared || Number.POSITIVE_INFINITY,
     !inCell(tbl) && !cells.some(c => c.ra + c.rs === nRows && splitSaved(c)),
   )
   if (sp > 0) { for (let r = 0; r < rows.length; r++) rows[r] += sp; rows[rows.length - 1] += sp }

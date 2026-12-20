@@ -9,6 +9,7 @@ import { describe, it, before } from "node:test"
 import assert from "node:assert/strict"
 import JSZip from "jszip"
 import { createRequire } from "node:module"
+import { existsSync, readFileSync } from "node:fs"
 import { parse, redactMarkdown, patchHwpx } from "../src/index.js"
 import { redactDocument } from "../src/redact-doc.js"
 import { readRecords } from "../src/hwp5/record.js"
@@ -189,5 +190,79 @@ describe("redactDocument — 원본 형식 수술 대상이 아닌 포맷", () =
     assert.equal(r.data, undefined)
     assert.ok(r.markdown.includes("010-●●●●-6789"))
     assert.ok(r.warnings.some((w) => w.includes("수정하지 않습니다")))
+  })
+})
+
+describe("redactDocument HWP: 강제 줄바꿈으로 끊긴 번호", () => {
+  it("문단 안 강제 줄바꿈으로 끊긴 주민번호도 가린다 (HWPX 와 같게 줄바꿈을 빈칸으로)", async () => {
+    const { markdownToHwpx, hwpxToHwp } = await import("../src/index.js")
+    const zip = await JSZip.loadAsync(await markdownToHwpx("# 확인서\n\nBODYLINE\n"))
+    const sec = (await zip.file("Contents/section0.xml")!.async("string")).replace("<hp:t>BODYLINE</hp:t>", "<hp:t>신청인 주민등록번호 900101-<hp:lineBreak/>1234567</hp:t>")
+    zip.file("Contents/section0.xml", sec)
+    const hwp = await hwpxToHwp(await zip.generateAsync({ type: "uint8array" }))
+    const bytes = (hwp as { data?: Uint8Array }).data ?? (hwp as unknown as Uint8Array)
+    const before = await parse(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer)
+    assert.ok(before.success && /900101-[\s\S]{0,8}1234567/.test(before.markdown), "원본에 끊긴 번호가 있어야 한다")
+    const r = await redactDocument(bytes)
+    const after = await parse(r.data!.buffer.slice(r.data!.byteOffset, r.data!.byteOffset + r.data!.byteLength) as ArrayBuffer)
+    assert.ok(after.success)
+    assert.ok(!after.markdown.includes("1234567"), after.markdown)
+  })
+})
+
+describe("redactDocument HWP: 메모 작성자", () => {
+  it("이름 가리기를 켜면 메모 필드 명령(MEMO/…/작성자/)의 작성자도 가린다", async () => {
+    const { markdownToHwpx, hwpxToHwp, addMemoHwpx } = await import("../src/index.js")
+    const memo = await addMemoHwpx(await markdownToHwpx("# 민원 처리 결과 통보\n\n신청인 홍길동 님의 민원을 처리했습니다."), [{ anchor: "민원 처리 결과 통보", text: "검토 의견: 확인함", author: "이담당" }])
+    const hwp = await hwpxToHwp(new Uint8Array(memo.buffer))
+    const bytes = (hwp as { data?: Uint8Array }).data ?? (hwp as unknown as Uint8Array)
+    const author = Buffer.from("이담당", "utf16le")
+    assert.ok(hwp5Stream(bytes, "/BodyText/Section0", true).includes(author), "원본 메모에 작성자가 있어야 한다")
+    const r = await redactDocument(bytes, { rules: ["name"] })
+    assert.ok(!hwp5Stream(r.data!, "/BodyText/Section0", true).includes(author))
+  })
+})
+
+describe("redactDocument HWPX: 메모 작성자", () => {
+  it("이름 가리기를 켜면 메모 Author 칸과 명령의 작성자 칸을 가린다", async () => {
+    const { markdownToHwpx, addMemoHwpx } = await import("../src/index.js")
+    const memo = await addMemoHwpx(await markdownToHwpx("# 민원 처리 결과 통보\n\n신청인 홍길동 님의 민원을 처리했습니다."), [{ anchor: "민원 처리 결과 통보", text: "검토 의견: 확인함", author: "이담당" }])
+    const src = new Uint8Array(memo.buffer)
+    const sec = async (b: Uint8Array) => (await JSZip.loadAsync(b)).file("Contents/section0.xml")!.async("string")
+    assert.ok((await sec(src)).includes("이담당"), "원본 메모에 작성자가 있어야 한다")
+    const r = await redactDocument(src, { rules: ["name"] })
+    assert.ok(!(await sec(r.data!)).includes("이담당"))
+  })
+})
+
+describe("redactDocument HWP: 변경 추적 작성자 (코퍼스 있을 때)", () => {
+  const file = new URL("../bench/corpus/rhwp/issue5169_viewtext_changetracking.hwp", import.meta.url)
+  it("이름 가리기를 켜면 DocInfo 변경 추적 작성자 이름을 가린다", { skip: !existsSync(file) }, async () => {
+    const src = new Uint8Array(readFileSync(file))
+    const names = (b: Uint8Array) => {
+      const di = hwp5Stream(b, "/DocInfo", true)
+      const out: string[] = []
+      for (let o = 0; o + 4 <= di.length;) {
+        const h = di.readUInt32LE(o); const tag = h & 0x3ff; let size = h >>> 20; o += 4
+        if (size === 0xfff) { size = di.readUInt32LE(o); o += 4 }
+        if (tag === 0x61) { const n = di.readUInt32LE(o); out.push(di.toString("utf16le", o + 4, o + 4 + n * 2)) }
+        o += size
+      }
+      return out
+    }
+    assert.ok(names(src).some((n) => /[^●]/.test(n)), "원본에 작성자 이름이 있어야 한다")
+    const r = await redactDocument(src, { rules: ["name"] })
+    assert.deepEqual(names(r.data!).filter((n) => /[^●]/.test(n)), [])
+  })
+})
+
+describe("redactDocument HWPX: 변경 추적 작성자", () => {
+  it("이름 가리기를 켜면 header 의 trackChangeAuthor 이름을 가린다", async () => {
+    const { markdownToHwpx } = await import("../src/index.js")
+    const zip = await JSZip.loadAsync(await markdownToHwpx("# 보고\n\n본문입니다."))
+    const head = (await zip.file("Contents/header.xml")!.async("string")).replace("</hh:refList>", '<hh:trackChangeAuthors itemCnt="1"><hh:trackChangeAuthor name="이담당" mark="1" id="1"/></hh:trackChangeAuthors></hh:refList>')
+    zip.file("Contents/header.xml", head)
+    const r = await redactDocument(await zip.generateAsync({ type: "uint8array" }), { rules: ["name"] })
+    assert.ok(!(await (await JSZip.loadAsync(r.data!)).file("Contents/header.xml")!.async("string")).includes("이담당"))
   })
 })

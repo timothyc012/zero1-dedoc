@@ -36,6 +36,7 @@ import { createXmlParser } from "../hwpx/parser-shared.js"
 import { hwpFaceToCssStack, DEFAULT_PARA_GEOM, type RenderStyles, type RenderBorderEdge, type RenderBorderFill, type ParaAlign } from "./head-styles.js"
 import { renderSectionRoots, assemblePageSvgs, escapeXml, type RenderSvgOptions, type HwpxPagesResult, type SectionRoot, type RenderImages } from "./svg-render.js"
 import { KordocError } from "../utils.js"
+import { pixelLimitWarning } from "./section-prep.js"
 import type { ParseWarning } from "../types.js"
 
 // record.ts 미정의 태그 (HWPTAG_BEGIN = 0x10)
@@ -268,7 +269,15 @@ function paragraphXml(records: HwpRecord[], i: number, j: number, level: number,
       case CTRL_TBL: return tableXml(records, c, level, ctx, depth)
       case CTRL_GSO: return gsoXml(records, c, level, ctx, depth)
       case CTRL_SECD: return secPrXml(records, c)
-      case CTRL_COLD: { const a = records[c.idx].data.length >= 8 ? records[c.idx].data.readUInt32LE(4) : 0; return `<hp:colPr colCount="${Math.max(1, (a >>> 2) & 0xff)}"/>` }
+      case CTRL_COLD: {
+        // 단 정의(HWP 5.0 공개 문서 표 141): ctrl id 뒤 속성 UINT16(bit0-1 종류·bit2-9 단 수·bit12 너비 같음), 단 사이 간격 HWPUNIT16.
+        // 간격을 빼면 렌더가 단 폭을 본문 반으로 잡아 오른쪽 단 줄을 새 쪽으로 셌다(2단 시험지 20쪽이 10쪽)
+        const d = records[c.idx].data
+        const attr = d.length >= 6 ? d.readUInt16LE(4) : 0, gap = d.length >= 8 ? d.readUInt16LE(6) : 0
+        const type = ["NEWSPAPER", "BALANCED_NEWSPAPER", "PARALLEL"][attr & 3] ?? "NEWSPAPER"
+        // HWPX 처럼 ctrl 안에 둔다 (쪽 나눔·글자 자리 세기가 ctrl 안의 colPr 를 본다)
+        return `<hp:ctrl><hp:colPr type="${type}" colCount="${Math.max(1, (attr >>> 2) & 0xff)}" sameSz="${attr & 0x1000 ? 1 : 0}" sameGap="${gap}"/></hp:ctrl>`
+      }
       case CTRL_EQED: { const oc = objCommon(records[c.idx].data); return `<hp:equation textWrap="${oc.wrap}">${oc.posXml}</hp:equation>` }
       default: return "<hp:ctrl/>"
     }
@@ -523,7 +532,7 @@ export interface RenderHwp5Options extends RenderSvgOptions {
 
 /**
  * 레코드 단위 렌더 — 컨테이너를 이미 연 호출자(테스트·재사용)용. `secRecords` 의 null 구역은 생략.
- * 이미지는 참조된 BinData 만 dataURI 로 싣는다(HWPX 경로와 같은 장당·누적 한도).
+ * 이미지는 참조된 BinData 만 원본 바이트로 싣는다(HWPX 경로와 같은 장당·누적 한도, data URI 는 쪽 조립 때).
  */
 export function renderHwp5Records(
   docInfo: HwpDocInfo | null,
@@ -548,9 +557,13 @@ export function renderHwp5Records(
     const entry = binData.get(storageId)
     if (!entry) return ref // 누락은 렌더러가 placeholder + 경고
     if (entry.data.length > maxImg) { warnings.push(`이미지 ${entry.name} ${(entry.data.length / 1048576).toFixed(1)}MB — 한도 초과로 생략`); return ref }
+    const overPixels = options?.maxImagePixels ? pixelLimitWarning(entry.name, entry.data, options.maxImagePixels) : undefined
+    if (overPixels) { warnings.push(overPixels); return ref }
     if (totalImgBytes + entry.data.length > MAX_TOTAL_IMAGE_BYTES) { warnings.push(`이미지 누적 ${Math.round(MAX_TOTAL_IMAGE_BYTES / 1048576)}MB 한도 초과 — 이후 생략`); return ref }
     totalImgBytes += entry.data.length
-    images.set(ref, { dataUri: `data:${detectImageMime(entry.data) ?? "image/jpeg"};base64,${entry.data.toString("base64")}` })
+    // 원본 바이트만 든다(data URI 는 쪽 조립 때). 더 큰 버퍼의 조각이면 떼어 들어 장면이 문서 파일 버퍼를 붙잡지 않게 한다
+    const bytes = entry.data.byteLength < entry.data.buffer.byteLength ? new Uint8Array(entry.data) : entry.data
+    images.set(ref, { bytes, mime: detectImageMime(entry.data) ?? "image/jpeg" })
     return ref
   }
   const roots: SectionRoot[] = []
@@ -564,10 +577,11 @@ export function renderHwp5Records(
     const doc = createXmlParser().parseFromString(xml, "text/xml")
     const root = doc.documentElement as unknown as Element
     if (!root) { warnings.push(`구역 ${si} 합성 DOM 생성 실패 — 생략`); continue }
+    options?.probe?.section(`Contents/section${si}.xml`, root)
     roots.push({ root, index: si })
   }
   if (roots.length === 0) throw new KordocError("렌더할 구역이 없습니다 — HWP 가 손상되었을 수 있습니다")
-  const r = renderSectionRoots(roots, { styles, images, warnings, reflow: !!options?.reflow, reflowMode: options?.reflowMode ?? "keep", highlights: options?.highlights })
+  const r = renderSectionRoots(roots, { styles, images, warnings, reflow: !!options?.reflow, reflowMode: options?.reflowMode ?? "keep", highlights: options?.highlights, probe: options?.probe })
   return assemblePageSvgs(r, "hwp", select)
 }
 
@@ -579,14 +593,14 @@ export function renderHwp5Pages(
 ): HwpxPagesResult {
   const buf = Buffer.from(input instanceof Uint8Array ? input : new Uint8Array(input))
   const c = openHwp5Container(buf, options)
-  const warnings: string[] = c.warnings.map(w => w.message)
   const docInfoRecords = readHwp5DocInfoRecords(c)
+  const warnings: string[] = c.warnings.map(w => w.message)
   if (!docInfoRecords) warnings.push("DocInfo 없음 — 기본 스타일로 렌더")
   const styles = buildHwp5RenderStyles(docInfoRecords ?? [])
   const docInfo = docInfoRecords ? parseDocInfo(docInfoRecords) : null
-  const sections = readHwp5SectionStreams(c)
-  if (sections.length === 0) throw new KordocError("섹션 스트림을 찾을 수 없습니다")
   const parseWarnings: ParseWarning[] = []
+  const sections = readHwp5SectionStreams(c, parseWarnings)
+  if (sections.length === 0) throw new KordocError("섹션 스트림을 찾을 수 없습니다")
   const secRecords = readHwp5SectionRecords(c, sections, parseWarnings)
   for (const w of parseWarnings) warnings.push(w.message)
   return renderHwp5Records(docInfo, styles, secRecords, readHwp5BinData(c), options, select, warnings)

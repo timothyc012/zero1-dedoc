@@ -33,12 +33,12 @@ def test_requests_match_fixture() -> None:
 
 
 def test_option_names_cover_worker_allowlist() -> None:
-    # docs/parse-worker-protocol.md 허용 목록과 같은 32개
-    assert sorted(OPTION_NAMES.values()) == sorted([
-        "tableFormat", "htmlTables", "htmlCellLinks", "layoutTables", "classifyTables", "tables", "plain", "scriptTags",
-        "removeHeaderFooter", "dedupeRunningHeaders", "keepTrailingEmptyCols", "keepEmptyParagraphs",
-        "includeFieldPlaceholders", "pages", "images", "inlineImages", "qrCodes", "charts", "imageFormat", "imagePlacement", "dropBlankImages", "ocr", "formulaOcr", "password",
-        "ocrLines", "ocrDet", "ocrDetLongSide", "ocrRec", "ocrRecDict", "pageImages", "ocrLineCandidates", "ocrChars"])
+    # 엔진 워커 허용 목록의 사본(fixture options, 엔진 시험이 워커 목록과 같은지 본다)과 같다. 58차 리뷰: imageAlt·xlsxPercent·
+    # pptxOrder·maxImages·maxImageBytes·memos 가 빠져 있었다
+    assert sorted(OPTION_NAMES.values()) == sorted(FIX["options"])
+    assert len(set(OPTION_NAMES.values())) == len(OPTION_NAMES)
+    assert wire_options({"image_alt": True, "xlsx_percent": True, "pptx_order": "position", "max_images": 3, "max_image_bytes": 1024, "memos": True}) == {
+        "imageAlt": True, "xlsxPercent": True, "pptxOrder": "position", "maxImages": 3, "maxImageBytes": 1024, "memos": True}
 
 
 def test_ocr_model_files_become_absolute_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -128,8 +128,9 @@ def test_decode_ocr_line_candidates() -> None:
 def test_existing_types_unchanged_with_candidates() -> None:
     """후보가 실린 응답을 읽어도 기존 타입의 필드·repr·asdict·동등성은 그대로다 (후보는 ParseResult.ocr_line_candidates 로만)."""
     assert [f.name for f in dataclasses.fields(OcrLine)] == ["text", "box", "confidence", "dropped"]
-    assert [f.name for f in dataclasses.fields(OcrPageLines)] == ["page_number", "width", "height", "scale", "deskew_angle", "regions_only", "lines"]
-    assert Image.__slots__ == ("filename", "mime_type", "source", "path", "byte_length", "_b64")
+    assert [f.name for f in dataclasses.fields(OcrPageLines)] == ["page_number", "width", "height", "scale", "deskew_angle", "regions_only", "lines", "page_rotation"]
+    # 공개 필드는 그대로(_refused 는 받지 않은 dataRef.path 를 read() 오류에 싣는 내부 칸)
+    assert Image.__slots__ == ("filename", "mime_type", "source", "path", "byte_length", "_b64", "_refused")
     line = ParseResult(FIX["responses"][8]["result"]).ocr_lines[0].lines[0]
     assert line == OcrLine("대한민국 정부 2026", OcrBox(118, 105, 640, 60), 0.9868)
     assert repr(line) == "OcrLine(text='대한민국 정부 2026', box=OcrBox(x=118, y=105, w=640, h=60), confidence=0.9868, dropped=False)"

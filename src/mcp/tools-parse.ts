@@ -1,21 +1,72 @@
 /** kordoc MCP 도구 — 문서 읽기 — parse_document·detect_format·parse_metadata·parse_pages·parse_table·compare_documents·parse_chunks */
 
 import { z } from "zod"
-import { parse, detectFormat, detectZipFormat, detectOle2Format, blocksToMarkdown, compare } from "../index.js"
+import { parse, detectFormat, detectZipFormat, blocksToMarkdown, compare } from "../index.js"
 import { KordocError } from "../utils.js"
 import { extractHwp5MetadataOnly } from "../hwp5/parser.js"
 import { extractHwpxMetadataOnly } from "../hwpx/parser.js"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { PARSE_EXTENSIONS, MAX_FILE_SIZE, safePath, describeError, capResponseText, MAX_METADATA_FILE_SIZE, readValidatedFile, detectFormatFromHeader } from "./shared.js"
+import { inspectOle2Format, inspectZipFormat, UNSUPPORTED_OLE2_LABEL } from "../detect.js"
+import { flattenStructuredListItems } from "../table/builder.js"
+import { PARSE_EXTENSIONS, READ_DOCUMENT_EXTENSIONS, MAX_FILE_SIZE, safePath, describeError, capResponseText, MAX_RESPONSE_CHARS, MAX_METADATA_FILE_SIZE, readValidatedFile, detectFormatFromHeader, withPasswordHints } from "./shared.js"
+import { heavyTool } from "./limits.js"
 
-export function registerParseTools(server: McpServer): void {
+/**
+ * parse_chunks 응답: 상한 안이면 청크 배열 그대로, 넘거나 offset 을 주면 청크 경계에서 끊은 { total, offset, next_offset, chunks }.
+ * 종전엔 JSON 글을 상한에서 그냥 잘라 파싱할 수 없는 JSON 을 냈고 상한 뒤 청크를 받을 길이 없었다. 청크 하나가 상한을 넘으면 그 글을 잘라
+ * text_truncated 를 단다
+ */
+export function chunkPage<T extends { text: string }>(chunks: T[], offset: number | undefined, maxChars = MAX_RESPONSE_CHARS): string {
+  // 청크마다 객체 안 배열 자리 크기(들여쓰기 4칸 + 쉼표·줄바꿈, 경로·칸 포함). 전체를 한 번에 글로 만들지 않는다: 청크가 많으면
+  // 문자열 상한을 넘어 "Invalid string length" 로 실패했다. 다 합쳐 상한 안일 때만 배열 그대로 낸다
+  const sizeOf = (c: T, indent = 4): number => {
+    const s = JSON.stringify(c, null, 2)
+    return s.length + indent * (s.split("\n").length) + 2
+  }
+  if (offset === undefined) {
+    // 배열 그대로(들여쓰기 2칸)의 길이: "[\n" + 청크마다 (글 + 줄마다 2칸 + ",\n" 또는 "\n]")
+    let sum = 2
+    for (let k = 0; k < chunks.length && sum <= maxChars; k++) sum += sizeOf(chunks[k], 2)
+    if (sum <= maxChars) return JSON.stringify(chunks, null, 2)
+  }
+  const from = Math.min(offset ?? 0, chunks.length)
+  const page = (list: unknown[], next?: number) =>
+    JSON.stringify({ total: chunks.length, offset: from, ...(next !== undefined ? { next_offset: next } : {}), chunks: list }, null, 2)
+  const budget = maxChars - page([], chunks.length).length - 16
+  let used = 0, end = from
+  while (end < chunks.length) {
+    const size = sizeOf(chunks[end])
+    if (used + size > budget) break
+    used += size
+    end++
+  }
+  if (end === from && from < chunks.length) {
+    // 한 청크가 상한보다 크다: 글을 줄여 싣는다. 칸 행렬(includeTableCells)·행별 쪽 범위(rowPages)만으로도 넘으면 그것을 빼고
+    // cells_truncated·row_pages_truncated 를 단다
+    const c = chunks[from]
+    const next = from + 1 < chunks.length ? from + 1 : undefined
+    let one: T & Record<string, unknown> = { ...c }
+    const table = (c as { table?: { rows: number; cols: number; cells?: unknown; rowPages?: unknown } }).table
+    if ((table?.cells || table?.rowPages) && page([one], next).length - maxChars > c.text.length) {
+      one = { ...one, table: { rows: table.rows, cols: table.cols }, ...(table.cells ? { cells_truncated: true } : {}), ...(table.rowPages ? { row_pages_truncated: true } : {}) }
+    }
+    const over = page([one], next).length - maxChars
+    return over > 0 ? page([{ ...one, text: c.text.slice(0, Math.max(0, c.text.length - over - 64)), text_truncated: true }], next) : page([one], next)
+  }
+  let out = page(chunks.slice(from, end), end < chunks.length ? end : undefined)
+  while (out.length > maxChars && end > from + 1) out = page(chunks.slice(from, --end), end)
+  return out
+}
+
+export function registerParseTools(mcp: McpServer): void {
+  const server = withPasswordHints(mcp)
   // ─── 도구: parse_document ────────────────────────────
 
   server.tool(
     "parse_document",
-    "문서 파일(HWP, HWPX, PDF, XLS/XLSX, DOCX, PPTX)과 이미지(PNG/JPG/WebP/TIFF/GIF/BMP/AVIF/HEIC/PCX)를 마크다운으로 변환합니다. 파일 경로를 입력하면 포맷을 자동 감지하여 텍스트를 추출합니다. 이미지는 OCR(내장 PP-OCRv5)이 자동 적용되고 표 괘선도 복원됩니다. 견본 서식대로 새 문서를 쓰거나(서식 베끼기) 문구를 고쳐 patch_document 로 넘길 마크다운이면 keep_layout_tables: true 로 읽으세요.",
+    "문서 파일(HWP, HWPX, PDF, XLS/XLSX, DOCX, PPTX, ODT)과 이미지(PNG/JPG/WebP/TIFF/GIF/BMP/AVIF/HEIC/PCX)를 마크다운으로 변환합니다. 파일 경로를 입력하면 포맷을 자동 감지하여 텍스트를 추출합니다. 이미지는 OCR(내장 PP-OCRv5)이 자동 적용되고 표 괘선도 복원됩니다. 견본 서식대로 새 문서를 쓰거나(서식 베끼기) 문구를 고쳐 patch_document 로 넘길 마크다운이면 keep_layout_tables: true 로 읽으세요.",
     {
-      file_path: z.string().min(1).describe("파싱할 문서 파일의 절대 경로 (HWP, HWPX, PDF, XLS/XLSX, DOCX, PPTX, PNG/JPG/WebP/TIFF/GIF/BMP/AVIF/HEIC/PCX)"),
+      file_path: z.string().min(1).describe("파싱할 문서 파일의 절대 경로 (HWP, HWPX, PDF, XLS/XLSX, DOCX, PPTX, ODT, PNG/JPG/WebP/TIFF/GIF/BMP/AVIF/HEIC/PCX)"),
       ocr: z.union([z.boolean(), z.literal("force")]).optional()
         .describe("스캔/이미지 PDF 텍스트 OCR (내장 PP-OCRv5 korean, 첫 사용 시 ~18MB 자동 다운로드). true=텍스트층이 없거나 깨진 페이지만 인식하고 정상 페이지는 그대로 둡니다. \"force\"=텍스트층이 있어도 무시하고 전 페이지 강제 재인식. parse 결과에 NEEDS_OCR 경고가 있으면 이 옵션으로 재시도하세요"),
       ocr_language: z.enum(["korean", "en", "de"]).optional()
@@ -39,9 +90,9 @@ export function registerParseTools(server: McpServer): void {
       include_field_placeholders: z.boolean().optional()
         .describe("미기입 누름틀 안내문도 출력 — 빈 서식 문서의 칸 용도 보존 (#92, 기본 off, CLI --include-field-placeholders 대응)"),
       charts: z.boolean().optional()
-        .describe("차트 값은 표로(\"차트: 제목 (종류)\" 캡션), SmartArt 는 목록으로, HWP·HWPX 안 엑셀 개체는 시트 표로 (HWP·HWPX·DOCX·PPTX·XLSX, 기본 off, CLI --charts 대응)"),
+        .describe("차트 값은 표로(\"차트: 제목 (종류)\" 캡션), SmartArt 는 목록으로, HWP·HWPX·PPT 안 엑셀 개체는 시트 표로 (HWP·HWPX·DOCX·PPTX·XLSX·ODT, 기본 off, CLI --charts 대응)"),
       memos: z.boolean().optional()
-        .describe("메모(한글 \"메모 넣기\")를 문서 끝 \"메모\" 절로: 작성자·시각·붙은 글·메모 글 (#180, HWPX·HWP5·DOCX·XLSX, 기본 off, CLI --memos 대응). 메모가 있으면 끄더라도 머리 줄에 개수를 알린다"),
+        .describe("메모(한글 \"메모 넣기\")를 문서 끝 \"메모\" 절로: 작성자·시각·붙은 글·메모 글 (#180, HWPX·HWP5·DOCX·XLSX·ODT, 기본 off, CLI --memos 대응). 메모가 있으면 끄더라도 머리 줄에 개수를 알린다"),
       keep_layout_tables: z.boolean().optional()
         .describe("테두리가 안 보이는 틀 표도 원본 표 구조 그대로 (기본 off = 보이는 대로: 틀은 글, 칸으로 조립한 분수는 수식). patch_document 로 되돌릴 편집본은 켜서 뽑는다 (CLI --keep-layout-tables)"),
       html_tables: z.boolean().optional()
@@ -56,8 +107,10 @@ export function registerParseTools(server: McpServer): void {
         .describe("암호로 보호된 문서의 열기 암호 (#59, HWPX·HWP3·HWP5 지원. 파싱이 ENCRYPTED로 실패하면 이 옵션으로 재시도하세요. 한컴 DRM 보호 문서는 해당 없음)"),
       tables: z.boolean().optional()
         .describe("PDF 표 감지 (기본 true — false로 끄기, CLI --no-tables 대응). 테두리 박스를 표로 오인해 읽기 순서가 뒤집히는 문서(2단 시험지 등)에서 자연 읽기순 텍스트만 뽑습니다 (#64)"),
+      char_offset: z.number().int().min(0).optional()
+        .describe("본문 마크다운을 이 글자 자리부터 (응답이 상한에서 잘렸을 때 안내된 값으로 이어 읽기. 쪽 정보 없는 문서도 끝까지 읽을 수 있음)"),
     },
-    async ({ file_path, ocr, ocr_language, remove_header_footer, formula_ocr, ocr_rec, ocr_det, ocr_det_long_side, dedupe_running_headers, keep_trailing_empty_cols, keep_empty_paragraphs, include_field_placeholders, charts, memos, keep_layout_tables, html_tables, table_format, script_tags, plain, password, tables }) => {
+    async ({ file_path, ocr, ocr_language, remove_header_footer, formula_ocr, ocr_rec, ocr_det, ocr_det_long_side, dedupe_running_headers, keep_trailing_empty_cols, keep_empty_paragraphs, include_field_placeholders, charts, memos, keep_layout_tables, html_tables, table_format, script_tags, plain, password, tables, char_offset }, extra) => heavyTool(extra, async (signal) => {
       try {
         const { buffer, resolved } = await readValidatedFile(file_path, MAX_FILE_SIZE, PARSE_EXTENSIONS)
         const format = detectFormat(buffer)
@@ -97,6 +150,7 @@ export function registerParseTools(server: McpServer): void {
           ...(keep_layout_tables ? { layoutTables: "keep" as const } : {}),
           ...(password ? { password } : {}),
           ...(tables === false ? { tables: false } : {}),
+          signal,
         })
 
         if (!result.success) {
@@ -106,7 +160,8 @@ export function registerParseTools(server: McpServer): void {
           }
         }
 
-        const markdown = result.markdown
+        const from = Math.min(char_offset ?? 0, result.markdown.length)
+        const markdown = from ? result.markdown.slice(from) : result.markdown
 
         const meta = [
           `포맷: ${result.fileType.toUpperCase()}`,
@@ -115,7 +170,10 @@ export function registerParseTools(server: McpServer): void {
           result.metadata?.author ? `작성자: ${result.metadata.author}` : null,
           result.memos?.length ? `메모: ${result.memos.length}개${memos ? "" : " (memos: true 로 끝에 모아 보기)"}` : null,
           result.isImageBased
-            ? (result.warnings?.some(w => w.code === "OCR_APPLIED") ? "이미지 기반 PDF (OCR 적용)" : "이미지 기반 PDF (텍스트 추출 불가 — ocr: true 로 재시도 가능)")
+            ? (result.warnings?.some(w => w.code === "OCR_APPLIED") ? "이미지 기반 PDF (OCR 적용)"
+              // ocr 을 켜고 불렀는데 못 읽었으면 다시 켜 보라는 안내 대신 경고의 사유를 보게 한다
+              : ocr ? "이미지 기반 PDF (OCR 을 켰지만 읽지 못함: 아래 경고의 사유 참고)"
+              : "이미지 기반 PDF (텍스트 추출 불가, ocr: true 로 재시도 가능)")
             : null,
         ].filter(Boolean).join(" | ")
 
@@ -132,10 +190,13 @@ export function registerParseTools(server: McpServer): void {
           parts.push(`\n⚠️ 경고:\n${warnText}`)
         }
 
-        parts.push(`\n\n${markdown}`)
+        if (from) parts.push(`\n(본문 ${from.toLocaleString()}자 다음부터)`)
+        parts.push(`\n\n`)
+        const head = parts.join("").length
+        parts.push(markdown)
 
         return {
-          content: [{ type: "text", text: capResponseText(parts.join("")) }],
+          content: [{ type: "text", text: capResponseText(parts.join(""), undefined, { from, head }) }],
         }
       } catch (err) {
         return {
@@ -143,14 +204,14 @@ export function registerParseTools(server: McpServer): void {
           isError: true,
         }
       }
-    }
+    })
   )
 
   // ─── 도구: detect_format ─────────────────────────────
 
   server.tool(
     "detect_format",
-    "파일의 포맷을 매직 바이트와 컨테이너 내부 구조로 감지합니다 (hwpx, hwp, hwp3, hwpml, pdf, xls, xlsx, docx, pptx, image, unknown).",
+    "파일의 포맷을 매직 바이트와 컨테이너 내부 구조로 감지합니다 (hwpx, hwp, hwp3, hwpml, pdf, xls, xlsx, docx, pptx, ppt, odt, image, unknown).",
     {
       file_path: z.string().min(1).describe("감지할 파일의 절대 경로"),
     },
@@ -158,8 +219,6 @@ export function registerParseTools(server: McpServer): void {
       try {
         const resolved = safePath(file_path, PARSE_EXTENSIONS)
         let format: string = detectFormatFromHeader(resolved)
-        // 16바이트 헤더로는 모든 ZIP이 'hwpx'로 나온다 — 파일을 읽어 내부 구조로
-        // hwpx/xlsx/docx/pptx 세분화 (parse_metadata와 판정 일치)
         // 크기 상한은 parse_document와 동일(500MB) — 50MB 초과 ZIP 감지 실패 방지
         if (format === "hwpx") {
           const { buffer } = await readValidatedFile(file_path, MAX_FILE_SIZE, PARSE_EXTENSIONS)
@@ -167,8 +226,10 @@ export function registerParseTools(server: McpServer): void {
         } else if (format === "hwp") {
           // OLE2 도 동일하게 세분화 — .xls(Excel 97-2003)를 'hwp'로 보고하던 누락 (parse()와 판정 일치)
           const { buffer } = await readValidatedFile(file_path, MAX_FILE_SIZE, PARSE_EXTENSIONS)
-          const ole2Format = detectOle2Format(buffer)
-          if (ole2Format !== "unknown") format = ole2Format
+          const ole2Format = inspectOle2Format(buffer)
+          // HWP·XLS·PPT 스트림 없는 OLE2(.doc 등)는 "hwp" 대신 지원하지 않는 형식이라고 알린다
+          if (ole2Format === "hwp" || ole2Format === "xls" || ole2Format === "ppt") format = ole2Format
+          else format = UNSUPPORTED_OLE2_LABEL[ole2Format] ?? format
         }
         return {
           content: [{ type: "text", text: `${file_path}: ${format}` }],
@@ -186,11 +247,11 @@ export function registerParseTools(server: McpServer): void {
 
   server.tool(
     "parse_metadata",
-    "문서의 메타데이터(제목, 작성자, 날짜 등)만 빠르게 추출합니다. 전체 파싱 없이 헤더/매니페스트만 읽습니다.",
+    "문서의 메타데이터(제목, 작성자, 날짜 등)를 추출합니다. 일부 포맷은 본문도 읽어야 합니다.",
     {
       file_path: z.string().min(1).describe("메타데이터를 추출할 문서 파일의 절대 경로"),
     },
-    async ({ file_path }) => {
+    async ({ file_path }, extra) => heavyTool(extra, async (signal) => {
       try {
         const resolved = safePath(file_path, PARSE_EXTENSIONS)
         const format = detectFormatFromHeader(resolved)
@@ -206,13 +267,13 @@ export function registerParseTools(server: McpServer): void {
         const { buffer } = await readValidatedFile(file_path, MAX_METADATA_FILE_SIZE, PARSE_EXTENSIONS)
 
         let metadata
-        // ZIP(hwpx→xlsx/docx/pptx)·OLE2(hwp→xls) 모두 내부 구조로 세분화 — parse()와 판정 일치
         let effectiveFormat: ReturnType<typeof detectFormat> = format
         if (format === "hwpx") {
-          const zipFormat = await detectZipFormat(buffer)
-          if (zipFormat !== "unknown") effectiveFormat = zipFormat
+          const zipFormat = await inspectZipFormat(buffer)
+          if (zipFormat !== "unknown") effectiveFormat = zipFormat === "unsupported-odf" ? "unknown" : zipFormat
         } else if (format === "hwp") {
-          if (detectOle2Format(buffer) === "xls") effectiveFormat = "xls"
+          const ole2Format = inspectOle2Format(buffer)
+          if (ole2Format === "xls" || ole2Format === "ppt") effectiveFormat = ole2Format
         }
         switch (effectiveFormat) {
           case "hwp":
@@ -230,8 +291,16 @@ export function registerParseTools(server: McpServer): void {
             }
             break
           case "pptx": {
-            const result = await parse(buffer)
+            const result = await parse(buffer, { signal })
             if (!result.success) throw new KordocError(`PPTX 메타데이터 추출 실패: ${result.error}`)
+            metadata = result.metadata
+            break
+          }
+          case "odt": {
+            const result = await parse(buffer, { signal })
+            if (!result.success) {
+              return { content: [{ type: "text", text: `파싱 실패 (odt): ${result.error}` }], isError: true }
+            }
             metadata = result.metadata
             break
           }
@@ -239,9 +308,10 @@ export function registerParseTools(server: McpServer): void {
           case "hwpml":
           case "xls":
           case "xlsx":
-          case "docx": {
-            // 전용 metadata (PPTX 는 위 포크 분기 — 실패를 오류로 알린다) 추출기가 없는 포맷은 전체 파싱 후 metadata 반환
-            const result = await parse(buffer)
+          case "docx":
+          case "ppt": {
+            // 전용 metadata 추출기가 없는 포맷은 전체 파싱 후 metadata 반환
+            const result = await parse(buffer, { signal })
             metadata = result.success ? result.metadata : undefined
             break
           }
@@ -260,19 +330,22 @@ export function registerParseTools(server: McpServer): void {
           isError: true,
         }
       }
-    }
+    })
   )
 
   // ─── 도구: parse_pages ──────────────────────────────
 
   server.tool(
     "parse_pages",
-    "문서의 특정 페이지 범위만 파싱합니다. PDF와 한컴 저장본 HWP/HWPX는 실제 페이지 기준(metadata.pageMode=layout), 조판 캐시가 없는 생성 파일은 섹션 단위 근사(pageMode=section)입니다.",
+    "문서의 특정 페이지 범위만 파싱합니다. PDF와 한컴 저장본 HWP/HWPX는 실제 페이지 기준(metadata.pageMode=layout), 조판 캐시가 없는 생성 파일은 섹션 단위 근사(pageMode=section)이고, reflow_pages 를 켜면 줄을 다시 짜서 센 쪽(pageMode=reflow)입니다.",
     {
       file_path: z.string().min(1).describe("파싱할 문서 파일의 절대 경로"),
       pages: z.string().min(1).describe("페이지 범위 (예: '1-3', '1,3,5-7')"),
+      ocr: z.boolean().optional().describe("이미지 글자 인식 여부. false면 모델을 내려받지 않습니다."),
+      reflow_pages: z.boolean().optional()
+        .describe("조판 캐시가 없어 섹션 근사가 되는 HWP·HWPX 구역을 렌더러로 줄을 다시 짜서 실제 쪽에 가깝게 셉니다(pageMode=reflow, 기본 off, CLI --reflow-pages 대응). 쪽 번호는 kordoc 조판 추정이라 한글에서 연 쪽과 다를 수 있습니다"),
     },
-    async ({ file_path, pages }) => {
+    async ({ file_path, pages, ocr, reflow_pages }, extra) => heavyTool(extra, async (signal) => {
       try {
         const resolved = safePath(file_path, PARSE_EXTENSIONS)
         const { buffer } = await readValidatedFile(file_path, MAX_FILE_SIZE, PARSE_EXTENSIONS)
@@ -286,7 +359,7 @@ export function registerParseTools(server: McpServer): void {
         }
 
         // filePath 전달 — 배포용 HWP의 COM fallback에 필요 (parse_document·parse_chunks와 동일)
-        const result = await parse(buffer, { pages, filePath: resolved })
+        const result = await parse(buffer, { pages, filePath: resolved, signal, ...(ocr !== undefined ? { ocr } : {}), ...(reflow_pages ? { reflowPages: true } : {}) })
 
         if (!result.success) {
           return {
@@ -295,15 +368,19 @@ export function registerParseTools(server: McpServer): void {
           }
         }
 
+        // 쪽 나눔 정보가 없는 문서(Word 밖에서 만든 DOCX 등)는 범위를 적용하지 못하고 전체를 돌려준다: 그 사실과 이어 읽는 길을 알린다
+        const unpaged = !result.pageCount && result.warnings?.some(w => w.code === "PAGE_BOUNDARY_APPROXIMATE")
         const meta = [
           `포맷: ${result.fileType.toUpperCase()}`,
           `범위: ${pages}`,
           result.pageCount ? `페이지: ${result.pageCount}` : null,
           result.metadata?.pageMode === "section" ? "기준: 섹션 근사" : null,
+          result.metadata?.pageMode === "reflow" ? "기준: 줄을 다시 짜서 센 쪽(근사)" : null,
+          unpaged ? "쪽 정보 없음: 범위를 적용하지 못해 문서 전체 (길면 parse_document 의 char_offset 로 나눠 읽기)" : null,
         ].filter(Boolean).join(" | ")
 
         return {
-          content: [{ type: "text", text: capResponseText(`[${meta}]\n\n${result.markdown}`) }],
+          content: [{ type: "text", text: capResponseText(`[${meta}]\n\n${result.markdown}`, undefined, unpaged ? { from: 0, head: meta.length + 4 } : undefined) }],
         }
       } catch (err) {
         return {
@@ -311,7 +388,7 @@ export function registerParseTools(server: McpServer): void {
           isError: true,
         }
       }
-    }
+    })
   )
 
   // ─── 도구: parse_table ──────────────────────────────
@@ -323,7 +400,7 @@ export function registerParseTools(server: McpServer): void {
       file_path: z.string().min(1).describe("파싱할 문서 파일의 절대 경로"),
       table_index: z.number().int().min(0).describe("추출할 테이블 인덱스 (0부터 시작)"),
     },
-    async ({ file_path, table_index }) => {
+    async ({ file_path, table_index }, extra) => heavyTool(extra, async (signal) => {
       try {
         const { buffer } = await readValidatedFile(file_path, MAX_FILE_SIZE, PARSE_EXTENSIONS)
         const format = detectFormat(buffer)
@@ -335,7 +412,7 @@ export function registerParseTools(server: McpServer): void {
           }
         }
 
-        const result = await parse(buffer)
+        const result = await parse(buffer, { signal })
 
         if (!result.success) {
           return {
@@ -344,7 +421,7 @@ export function registerParseTools(server: McpServer): void {
           }
         }
 
-        const tableBlocks = result.blocks.filter(b => b.type === "table" && b.table)
+        const tableBlocks = flattenStructuredListItems(result.blocks).filter(b => b.type === "table" && b.table)
         if (tableBlocks.length === 0) {
           return {
             content: [{ type: "text", text: `문서에 테이블이 없습니다.` }],
@@ -363,7 +440,7 @@ export function registerParseTools(server: McpServer): void {
         const tableMarkdown = blocksToMarkdown([tableBlock])
 
         return {
-          content: [{ type: "text", text: `[테이블 #${table_index} / 총 ${tableBlocks.length}개]\n\n${tableMarkdown}` }],
+          content: [{ type: "text", text: capResponseText(`[테이블 #${table_index} / 총 ${tableBlocks.length}개]\n\n${tableMarkdown}`) }],
         }
       } catch (err) {
         return {
@@ -371,7 +448,7 @@ export function registerParseTools(server: McpServer): void {
           isError: true,
         }
       }
-    }
+    })
   )
 
   // ─── 도구: compare_documents ─────────────────────────
@@ -383,10 +460,10 @@ export function registerParseTools(server: McpServer): void {
       file_path_a: z.string().min(1).describe("비교 원본 문서의 절대 경로"),
       file_path_b: z.string().min(1).describe("비교 대상 문서의 절대 경로"),
     },
-    async ({ file_path_a, file_path_b }) => {
+    async ({ file_path_a, file_path_b }, extra) => heavyTool(extra, async () => {
       try {
-        const { buffer: bufA } = await readValidatedFile(file_path_a)
-        const { buffer: bufB } = await readValidatedFile(file_path_b)
+        const { buffer: bufA } = await readValidatedFile(file_path_a, MAX_FILE_SIZE, READ_DOCUMENT_EXTENSIONS)
+        const { buffer: bufB } = await readValidatedFile(file_path_b, MAX_FILE_SIZE, READ_DOCUMENT_EXTENSIONS)
 
         const result = await compare(bufA, bufB)
         const { stats, diffs } = result
@@ -399,13 +476,16 @@ export function registerParseTools(server: McpServer): void {
 
         for (const d of diffs) {
           const prefix = d.type === "added" ? "+" : d.type === "removed" ? "-" : d.type === "modified" ? "~" : " "
-          const text = d.after?.text || d.before?.text || (d.after?.table ? "[테이블]" : d.before?.table ? "[테이블]" : "")
+          const block = d.after ?? d.before
+          const text = block?.type === "list" && block.listMarker !== undefined
+            ? blocksToMarkdown([block]).replace(/\s+/g, " ")
+            : d.after?.text || d.before?.text || (d.after?.table ? "[테이블]" : d.before?.table ? "[테이블]" : "")
           const sim = d.similarity !== undefined ? ` (${(d.similarity * 100).toFixed(0)}%)` : ""
           lines.push(`${prefix} ${text.substring(0, 200)}${sim}`)
         }
 
         return {
-          content: [{ type: "text", text: lines.join("\n") }],
+          content: [{ type: "text", text: capResponseText(lines.join("\n")) }],
         }
       } catch (err) {
         return {
@@ -413,32 +493,37 @@ export function registerParseTools(server: McpServer): void {
           isError: true,
         }
       }
-    }
+    })
   )
 
   // ─── 도구: parse_chunks ──────────────────────────────
 
   server.tool(
     "parse_chunks",
-    "문서를 RAG용 구조 청크 JSON으로 파싱합니다. 헤딩·개조식 위계(□○- / 1.·가.·1))가 breadcrumb 경로로 보존되고 표는 독립 청크로 나옵니다 — 임베딩·인덱싱 전처리용. 자르기(토큰 상한·오버랩)는 소비자 몫입니다.",
+    "문서를 RAG용 구조 청크 JSON으로 파싱합니다. 헤딩·개조식 위계(□○- / 1.·가.·1))가 breadcrumb 경로로 보존되고 표는 독립 청크로 나옵니다. 임베딩·인덱싱 전처리용. 자르기(토큰 상한·오버랩)는 소비자 몫입니다. 응답이 200,000자를 넘거나 chunk_offset 을 주면 청크 경계에서 끊은 { total, offset, next_offset, chunks } 객체로 답합니다: next_offset 을 chunk_offset 에 넣어 이어 받으세요.",
     {
-      file_path: z.string().min(1).describe("대상 문서의 절대 경로 (HWP/HWPX/PDF/XLSX/DOCX/PPTX)"),
+      file_path: z.string().min(1).describe("대상 문서의 절대 경로 (HWP/HWPX/PDF/XLSX/DOCX/PPTX/ODT)"),
       granularity: z.enum(["section", "block"]).default("section").describe("section=같은 breadcrumb 아래 연속 텍스트 병합(기본), block=IRBlock 1개=청크 1개"),
-      include_table_cells: z.boolean().default(false).describe("표 청크에 셀 텍스트 2차원 배열 포함 여부"),
+      include_table_cells: z.boolean().default(false).describe("표 청크에 셀 텍스트 2차원 배열(과 합친 칸 merges) 포함 여부"),
+      row_pages: z.boolean().optional()
+        .describe("표 청크에 행마다 원본 쪽 범위 rowPages({start, end, source}: measured·layout·inferred). 여러 쪽에 걸친 표의 행을 쪽과 함께 인용할 때 (#373, PDF·조판 쪽 HWP·HWPX, 기본 off, CLI --row-pages 대응). 청크 하나가 응답 상한을 넘으면 rowPages 를 빼고 row_pages_truncated 를 단다"),
+      reflow_pages: z.boolean().optional()
+        .describe("조판 캐시가 없어 섹션 근사가 되는 HWP·HWPX 구역을 렌더러로 줄을 다시 짜서 청크 pageNumber 를 실제 쪽에 가깝게 셉니다(기본 off, CLI --reflow-pages 대응)"),
+      chunk_offset: z.number().int().min(0).optional().describe("이 순번(0부터) 청크부터 답합니다. 앞 응답의 next_offset 을 넣어 이어 받기"),
     },
-    async ({ file_path, granularity, include_table_cells }) => {
+    async ({ file_path, granularity, include_table_cells, row_pages, reflow_pages, chunk_offset }, extra) => heavyTool(extra, async (signal) => {
       try {
         const { buffer, resolved } = await readValidatedFile(file_path, MAX_FILE_SIZE, PARSE_EXTENSIONS)
-        const parsed = await parse(buffer, { filePath: resolved })
+        const parsed = await parse(buffer, { filePath: resolved, ...(row_pages ? { rowPages: true } : {}), ...(reflow_pages ? { reflowPages: true } : {}), signal })
         if (!parsed.success) {
           return { content: [{ type: "text", text: `파싱 실패: ${parsed.error}` }], isError: true }
         }
         const { blocksToChunks } = await import("../chunks.js")
         const chunks = blocksToChunks(parsed.blocks, { granularity, includeTableCells: include_table_cells })
-        return { content: [{ type: "text", text: capResponseText(JSON.stringify(chunks, null, 2)) }] }
+        return { content: [{ type: "text", text: chunkPage(chunks, chunk_offset) }] }
       } catch (err) {
         return { content: [{ type: "text", text: `청크 파싱 실패: ${describeError(err)}` }], isError: true }
       }
-    },
+    }),
   )
 }

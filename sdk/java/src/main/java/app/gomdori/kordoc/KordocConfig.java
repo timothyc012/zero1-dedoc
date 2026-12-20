@@ -2,6 +2,7 @@ package app.gomdori.kordoc;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -116,12 +117,24 @@ public final class KordocConfig {
         return which(name, System.getenv("PATH"), System.getProperty("os.name", "").toLowerCase().contains("win"));
     }
 
-    /** path(PATH 값)에서 실행 파일 name 을 찾는다. Windows 면 .exe·.cmd 를 붙여서도 찾는다(npm 전역 설치의 kordoc 은 kordoc.cmd) */
+    /**
+     * path(PATH 값)에서 실행 파일 name 을 찾는다. Windows 면 .exe·.cmd 를 붙여서도 찾는다(npm 전역 설치의 kordoc 은 kordoc.cmd).
+     * Windows PATH 항목은 따옴표로 감쌀 수 있어("C:\Program Files\nodejs") 따옴표를 걷고, 경로로 쓸 수 없는 항목은 건너뛴다
+     * (종전엔 Path.of 예외로 클라이언트 시작이 실패했다). 빈 항목·상대 항목("."·"bin")은 현재 폴더 기준이라 건너뛴다(종전엔 현재 폴더의
+     * 같은 이름 실행 파일을 골랐다)
+     */
     static String which(String name, String path, boolean windows) {
         if (path == null) return null;
-        for (String dir : path.split(File.pathSeparator)) {
+        for (String entry : path.split(File.pathSeparator)) {
+            String dir = windows ? entry.replace("\"", "") : entry;
             for (String ext : windows ? new String[] {".exe", ".cmd", ""} : new String[] {""}) {
-                Path p = Path.of(dir, name + ext);
+                Path p;
+                try {
+                    p = Path.of(dir, name + ext);
+                } catch (InvalidPathException e) {
+                    break;
+                }
+                if (!p.isAbsolute()) break; // 빈 항목·상대 항목
                 if (Files.isRegularFile(p) && Files.isExecutable(p)) return p.toString();
             }
         }
@@ -138,7 +151,8 @@ public final class KordocConfig {
         private Duration warmupTimeout = Duration.ofMinutes(5);
         private Duration closeTimeout = Duration.ofSeconds(10);
         private Long maxWorkerRssBytes;
-        private int maxRequestBytes = 1024 * 1024;
+        /** 엔진 기본값·Python SDK 와 같은 8MiB (lint_blocks 가 문서 글을 싣는다). 종전 1MiB 는 엔진이 받는 요청을 SDK 가 먼저 거부했다 */
+        private int maxRequestBytes = 8 * 1024 * 1024;
         private int maxResponseBytes = 256 * 1024 * 1024;
         private int stderrTailBytes = 64 * 1024;
         private final Map<String, String> env = new HashMap<>();
@@ -190,12 +204,43 @@ public final class KordocConfig {
         /** 예외에 붙일 워커 stderr 끝부분 크기 */
         public Builder stderrTailBytes(int n) { this.stderrTailBytes = n; return this; }
 
-        /** 워커 환경에 덧붙일 변수(KORDOC_OFFLINE, KORDOC_MODEL_CACHE 등). 나머지는 현재 환경을 물려받는다 */
-        public Builder env(String name, String value) { this.env.put(name, value); return this; }
+        /**
+         * 워커 환경에 덧붙일 변수(KORDOC_OFFLINE, KORDOC_MODEL_CACHE 등). 나머지는 현재 환경을 물려받는다. 이름은 비지 않고 '=' 와 NUL 이
+         * 없어야 하며 값에는 NUL 이 없어야 한다(아니면 IllegalArgumentException, null 은 NullPointerException). 종전엔 검사 없이 받아
+         * 워커를 띄울 때 ProcessBuilder 의 예외가 그대로 샜다
+         */
+        public Builder env(String name, String value) {
+            Objects.requireNonNull(name, "env 이름");
+            Objects.requireNonNull(value, "env 값");
+            if (name.isEmpty() || name.indexOf('=') >= 0 || name.indexOf('\0') >= 0 || value.indexOf('\0') >= 0) {
+                throw new IllegalArgumentException("env 이름은 비지 않고 '=' 와 NUL 이 없어야 하며, 값에는 NUL 이 없어야 합니다: " + name);
+            }
+            this.env.put(name, value);
+            return this;
+        }
 
         /** parseBytes 임시 파일 위치(기본: java.io.tmpdir) */
         public Builder tempDir(Path dir) { this.tempDir = dir; return this; }
 
-        public KordocConfig build() { return new KordocConfig(this); }
+        /** 잘못된 값은 만들 때 알린다(IllegalArgumentException). 종전엔 0·음수 상한과 0초 제한 시간을 그대로 받아 워커 인자·대기에서 엉뚱하게 터졌다 */
+        public KordocConfig build() {
+            atLeast("maxRequestBytes", maxRequestBytes, 1);
+            atLeast("maxResponseBytes", maxResponseBytes, 1);
+            atLeast("stderrTailBytes", stderrTailBytes, 0);
+            if (maxWorkerRssBytes != null) atLeast("maxWorkerRssBytes", maxWorkerRssBytes, 1);
+            if (requestTimeout != null) positive("requestTimeout", requestTimeout);
+            positive("startTimeout", startTimeout);
+            positive("warmupTimeout", warmupTimeout);
+            positive("closeTimeout", closeTimeout);
+            return new KordocConfig(this);
+        }
+
+        private static void atLeast(String name, long v, long low) {
+            if (v < low) throw new IllegalArgumentException(name + " 는 " + low + " 이상이어야 합니다: " + v);
+        }
+
+        private static void positive(String name, Duration d) {
+            if (d.isZero() || d.isNegative()) throw new IllegalArgumentException(name + " 는 0 보다 길어야 합니다: " + d);
+        }
     }
 }

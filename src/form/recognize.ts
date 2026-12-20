@@ -1,7 +1,8 @@
 /** 양식(서식) 필드 인식 — 테이블 기반 label-value 패턴 매칭 */
 
 import type { IRBlock, IRCell, IRTable, FormField, FormResult } from "../types.js"
-import { scanInlineSegments, normalizeLabel } from "./match.js"
+import { scanInlineSegments, normalizeLabel, isAllLabelRow, isKeywordLabel, labelBase } from "./match.js"
+import { processChartMap } from "./process-chart.js"
 
 /** 한국 공문서 필드 라벨 키워드 */
 export const LABEL_KEYWORDS = new Set([
@@ -29,6 +30,12 @@ const NUMERIC_VALUE_RE = /^제?\d+(?:[.,]\d+)*[십백천만억조]*(?:원|명|�
 
 /** 서술형 문장 어미 — 셀에 든 안내 문구를 라벨로 오인하지 않기 위한 컷 */
 const SENTENCE_ENDING_RE = /(?:입니다|합니다|습니다|하세요|십시오|시오|바랍니다|바람|할 것|할것|하며|하고|한다|된다|됨|음|임)$/
+
+/** 서술형 문장 어미로 끝나는가. 2~3자 명사의 끝 "임"("공임"·"운임"·"책임")은 어미가 아니다: 견적서 머리 "부품 | 공임 | 계" 가 머리 행으로
+ *  잡히지 않아 "계" 값이 옆 머리 "부가가치세" 를 덮었다 (52차). "없음"·"확인됨" 같은 짧은 값은 그대로 어미로 본다 */
+function isSentenceEnding(text: string): boolean {
+  return SENTENCE_ENDING_RE.test(text) && !/^[가-힣]{1,2}임$/.test(text.replace(/\s/g, ""))
+}
 
 /** 서식 항목 번호(원문자 ①~⑳·㉠·㉮): 이름·값 글은 이것으로 시작하지 않는다 */
 const LEADING_ITEM_NO_RE = /^[\u2460-\u2473\u3260-\u326d\u326e-\u327b]\s*/
@@ -59,7 +66,7 @@ export function isLabelCell(text: string): boolean {
     && (compact.match(/[가-힣]/g) ?? []).length >= 2
     && (compact.length <= 8 || trimmed.split(/\s+/).length <= 2)
     && !NUMERIC_VALUE_RE.test(compact)
-    && !SENTENCE_ENDING_RE.test(trimmed)
+    && !isSentenceEnding(trimmed)
     && !/^[(（]주[)）]|^주식회사/.test(compact)) {
     return true
   }
@@ -91,12 +98,26 @@ export function isBlankValue(text: string): boolean {
   return /^[\s_()（）\-\u2014\u2013~.·,]*$/.test(text) // 대시(U+2014·U+2013)도 자리표시
 }
 
+/** 이름을 적는 하위 이름표("상호"·"명칭"·"성명"·"업체명"…). "명"·"상호" 로 끝나는 사람 이름("이소명"·"최상호")과 갈리게 앞 낱말을 묶는다 */
+const NAME_SUBLABEL_RE = /^(?:상호|이름)$|(?:명칭|성명|(?:법인|단체|기관|업체|업소|회사|조합|기업|사업장|사업자|시설|병원|학교|은행|대표자|상호|협회|센터|영업소|공장|농장|과정|단지|장비|제품|품목|물품|물질|사업|용역|자격증?)명)$/
+
+/**
+ * 여러 행에 걸친 행 머리 옆 칸이 이름을 적는 하위 이름표인가("신청인 | 업체(업소)명 | 사업장 규모(㎡)"). 괄호 설명을 빼고 본다. 그 옆 칸도 인쇄
+ * 글이면 isSubLabelBeside 가 안 걸려, 행 머리 값이 이름표를 지우고 들어갔다 (법령 서식 신청인 10건·신고인 4건, 65차 리뷰)
+ */
+export function isNameSubLabel(labelRowSpan: number, text: string): boolean {
+  return labelRowSpan > 1 && NAME_SUBLABEL_RE.test(text.replace(/[(（][^()（）]*[)）]/g, "").trim().replace(LEADING_ITEM_NO_RE, "").replace(/[\s:：]/g, ""))
+}
+
 /**
  * 라벨 칸 오른쪽 칸이 하위 라벨인가 — 행 머리("신청인"·위임장 "대표자") 옆 "상호 또는 법인명칭"·"성 명" 처럼 라벨 꼴이고 그 옆이 빈 값 칸이면
  * 값 자리가 아니다. 채우기(filler-hwpx·filler)가 같은 규칙을 쓴다. 입력 키와 무관한 구조 판정이라 배열 값 순서가 다른 키 구성에 따라
  * 바뀌지 않는다 (#145). 다시 채우는 "성명 | 김철수 | 빈칸" 은 행 머리(여러 행에 걸침)도 키워드 라벨도 아니라 값 자리로 둔다
  */
-export function isSubLabelBeside(labelRowSpan: number, text: string, after: string | undefined): boolean {
+export function isSubLabelBeside(labelRowSpan: number, raw: string, after: string | undefined): boolean {
+  // 가운뎃점 꼴(반각 "･"·"・")은 "·" 로 보고 판정한다: "편입되는 지역 | 시･군･자치구 | (빈칸)" 의 하위 이름표가 이름표로 잡히지 않아 값으로 덮였다.
+  // 이름표 글자 집합(isLabelCell)은 그대로 둔다 (52차)
+  const text = raw.replace(/[･・]/g, "·")
   // 여러 행에 걸친 행 머리 옆 번호 붙은 항목명·키워드 라벨("신청인 | ① 성 명 | (남ㆍ여)", "신청인 (개인) | 성명 (서명 또는 인) | 주민등록번호")은
   // 옆 칸에 인쇄 글·다음 라벨이 있어도 하위 라벨이다 (#263)
   if (labelRowSpan > 1 && after !== undefined && isLabelCell(text)) {
@@ -118,9 +139,12 @@ export function isSubLabelBeside(labelRowSpan: number, text: string, after: stri
 export function isColumnHeaderRow(heads: string[], below: Array<string | undefined>): boolean {
   if (heads.length < 2 || below.some(b => b === undefined)) return false
   const hs = heads.map(h => h.trim())
-  if (hs.some(h => !h || h.length > 40 || SENTENCE_ENDING_RE.test(h))) return false
+  if (hs.some(h => !h || h.length > 40 || isSentenceEnding(h))) return false
   const blanks = below.filter(b => isBlankValue(b!) || isDatePlaceholder(b!)).length // 날짜 자리표시도 빈 값 칸 (#146)
   if (blanks === below.length) return true
+  // 첫 칸 뒤 칸들이 모두 첫 칸 글을 되풀이하면("법 원 | ______ 법원 | ______ 법원") 이름표와 꼬리 글이 인쇄된 값 칸이다. 머리로 보면
+  // 이름표 값이 아래 행 이름표("요 지")를 덮었다 (52차)
+  if (hs.slice(1).every(h => h.replace(/\s/g, "") === hs[0].replace(/\s/g, ""))) return false
   // 머리 칸 과반이 원문자 번호 항목명이고 나머지가 짧은 라벨(묶음 머리 "목표 달성도 평가")이면 아래 칸이 채워져 있어도 머리 행이다
   // ("① 업무명 | ② 성과목표 | ③ 추진일정"). 아래 칸도 번호 항목명이면 칸 안에 적는 서식을 쌓은 것이라 머리 행이 아니다
   // ("③ 사업자등록번호 | ④ 사업장 소재지" 위아래). 아래 칸이 라벨·빈칸뿐이면 하위 머리("⑪ 폐기물 | ⑮ 운반" 아래 "종류 | 운반자")
@@ -140,10 +164,11 @@ export function extractFormFields(blocks: IRBlock[]): FormResult {
   let totalTables = 0
   let formTables = 0
 
+  const process = processChartMap(blocks)
   for (const table of collectTables(blocks)) {
     totalTables++
 
-    const tableFields = extractFromTable(table)
+    const tableFields = extractFromTable(table, process.get(table))
     if (tableFields.length > 0) {
       formTables++
       fields.push(...tableFields)
@@ -180,7 +205,7 @@ function collectTables(blocks: IRBlock[], out: IRTable[] = [], depth = 0): IRTab
 }
 
 /** IR 격자에서 병합으로 덮인 자리: 격자는 덮인 자리에도 빈 칸을 두므로 앵커와 구분해야 한다 */
-function coveredGrid(table: IRTable): boolean[][] {
+export function coveredGrid(table: IRTable): boolean[][] {
   const covered = Array.from({ length: table.rows }, () => new Array<boolean>(table.cols).fill(false))
   for (let r = 0; r < table.rows; r++) {
     for (let c = 0; c < table.cols; c++) {
@@ -250,16 +275,30 @@ function isLoneItemHead(text: string): boolean {
 
 /** 그림만 든 칸 글("![image](image_006.jpg)") */
 const IMAGE_ONLY_RE = /^(?:!\[[^\]]*\]\([^)]*\)\s*)+$/
+/** 사진 붙일 자리 표시(「(사진)」·「(사 진)」): 칸 이름이 아니다 */
+const PHOTO_SLOT_RE = /^[(（]\s*사\s*진\s*[)）]$/
 
-function extractFromTable(table: IRTable): FormField[] {
+/** 오른쪽 끝 칸 규칙(이름 뒤가 값 자리)에 쓸 칸 이름인가: 서명 자리·「귀하」·날짜 자리·괄호 안내 글(「(현 거주지)」 · 「(사진)」)·숫자 든 값 글(「처리기간 7일」)·「즉시」는 아니다 */
+function isTailLabel(text: string): boolean {
+  const t = text.trim()
+  if (!t || t.includes("\n") || !isLabelCell(t) || /\d/.test(t) || /귀하$|^즉시$/.test(t) || /^[(（].*[)）]$/.test(t)) return false
+  if (/^[(（]?\s*(?:서\s*명|날\s*인|인)(?:\s*(?:또는|및)\s*(?:서\s*명|날\s*인|인))?\s*[)）]?$/.test(t)) return false
+  return !(isDatePlaceholder(t) && t.includes("년"))
+}
+
+/** process: 처리 절차 그림 행(processChartRows). 상자·역할 이름은 칸이 아니다 */
+function extractFromTable(table: IRTable, process: Set<number> = new Set()): FormField[] {
   const fields: FormField[] = []
   const { heads, tops } = columnHeaderMap(table)
+  const covered = coveredGrid(table)
 
   // 전략 1: 인접셀 label-value (2열 이상 테이블): 열 머리 행은 아래 칸이 값 (채우기와 같은 방향)
   if (table.cols >= 2) {
     for (let r = 0; r < table.rows; r++) {
+      if (process.has(r)) continue
       const head = heads.get(r)
       if (head) {
+        if (process.has(r + 1)) continue
         for (const [c, hr] of head) {
           const below = table.cells[r + 1]?.[c]?.text ?? ""
           if (isLoneItemHead(below)) continue // 아래 칸이 또 다른 번호 항목명("⑦ 공단부담 총액")이면 값 자리가 아니다
@@ -269,29 +308,81 @@ function extractFromTable(table: IRTable): FormField[] {
         continue
       }
       if (tops.has(r)) continue
+      // 값 칸은 라벨 병합 범위 뒤 같은 행의 다음 앵커(채우기 filler.ts 와 같다). 종전엔 바로 옆 격자 칸을 읽어 가로 병합 이름표("대표자" 2칸)의
+      // 값을 병합에 덮인 빈 자리로 보고 비었다고 했지만 채우기는 그 다음 칸을 썼다
+      const nextAnchor = (from: number): number => {
+        let c = from
+        while (c < table.cols && covered[r][c]) c++
+        return c
+      }
+      // 칸이 모두 이름표인 행("구 분 | 위원장 | 위 원 | 간 사")의 옆 칸은 다음 머리다. 채우기도 그 칸에 쓰지 않는다(isAllLabelRow).
+      // 종전엔 dry-run 이 "총무과장 = 서울물연구원장" 같은 짝을 내 채우기 결과와 어긋났다
+      const anchors = table.cells[r]?.filter((_, c) => !covered[r][c]) ?? []
+      // 여러 행에 걸친 행 머리가 있는 행("성명(2행) | 김철수 | 연락처", 다시 채운 서식)은 짝 판정이 갈려 종전대로 본다
+      if ((anchors[0]?.rowSpan ?? 1) === 1 && isAllLabelRow(anchors.map(x => x?.text ?? ""), false)) continue
+      // 칸 셋 이상이 모두 이름표인 목록 머리 행: 아래 끝 칸 규칙(이름 뒤가 값 자리)을 쓰지 않는다
+      const listHead = anchors.length > 2 && isAllLabelRow(anchors.map(x => x?.text ?? ""), false)
       for (let c = 0; c < table.cols - 1; c++) {
+        if (covered[r][c]) continue
         const labelCell = table.cells[r]?.[c]
-        const valueCell = table.cells[r]?.[c + 1]
+        const vc = nextAnchor(c + (labelCell?.colSpan ?? 1))
+        const valueCell = table.cells[r]?.[vc]
         if (!labelCell || !valueCell) continue
         // 행 머리 옆 하위 라벨 칸("신청인 | 상호 또는 법인명칭 | 빈칸")은 값이 아니다 — 채우기도 그 칸에 쓰지 않는다 (#145)
-        if (isSubLabelBeside(labelCell.rowSpan, valueCell.text, table.cells[r]?.[c + 1 + valueCell.colSpan]?.text)) continue
+        if (isSubLabelBeside(labelCell.rowSpan, valueCell.text, table.cells[r]?.[nextAnchor(vc + valueCell.colSpan)]?.text)) continue
+        // 이름 칸("업체(업소)명")도 같다. 옆이 키워드 라벨("성명")이거나 칸이 모두 이름표인 행은 채우기가 행 머리 칸 안에 적으므로 종전대로 둔다
+        if (isNameSubLabel(labelCell.rowSpan, valueCell.text) && !isKeywordLabel(valueCell.text) && !isAllLabelRow(anchors.map(x => x?.text ?? ""), true)) continue
         // 번호 항목명 옆 칸이 또 번호 항목명("① 다발 구역 지도 | ② 결론 카드" 그림 설명 줄)이면 값이 아니다. 채우기도 그 칸을 남의 라벨로 본다(isForeignLabel)
         if (LEADING_ITEM_NO_RE.test(labelCell.text.trim()) && isLoneItemHead(valueCell.text)) continue
         if (IMAGE_ONLY_RE.test(valueCell.text.trim())) continue
+        // 날짜 자리표시 칸(「년 월 일부터」)은 값 자리이고, 「(사진)」은 사진 붙일 자리 표시다: 이름표로 보지 않는다(토지출입증)
+        // 「일 시」 같은 이름표도 자리표시 꼴이라 「년」이 든 칸만 자리표시로 본다
+        if ((isDatePlaceholder(labelCell.text) && labelCell.text.includes("년")) || PHOTO_SLOT_RE.test(labelCell.text.trim())) continue
+        // 오른쪽 끝 칸이 이름표뿐이면(키워드 · 끝 괄호 설명 · 묶음 옆 띄어 쓴 이름, 「홍길동」 같은 값은 아님) 짝으로 묶지 않는다. 왼쪽 칸은 여러 행에 걸치고 옆 칸보다 넓지 않으면 묶음 이름(「인적사항」 · 「설치자」 4칸 | 「성명」 14칸)이라
+        // 내지 않고, 아니면 그 칸도 이름 뒤가 값 자리인 칸이다(「상호」 11칸 | 「등록번호」 7칸, 한 행짜리 「상호(법인명)」)
+        const tail = valueCell.text.trim()
+        const tailLooksLabel = isKeywordLabel(tail) || labelBase(tail) !== undefined || (labelCell.rowSpan > 1 && /\s/.test(tail))
+        if (!listHead && (labelCell.rowSpan > 1 || labelCell.colSpan > 1) && vc + valueCell.colSpan === table.cols && isTailLabel(tail) && tailLooksLabel && isLabelCell(labelCell.text)) {
+          if (!(labelCell.rowSpan > 1 && labelCell.colSpan <= valueCell.colSpan)) fields.push({ label: labelCell.text.trim().replace(/[:：]\s*$/, ""), value: "", row: r, col: c })
+          continue
+        }
         if (isLabelCell(labelCell.text)) {
-          fields.push({
-            label: labelCell.text.trim().replace(/[:：]\s*$/, ""),
-            value: valueCell.text.trim(),
-            row: r,
-            col: c,
-          })
+          const label = labelCell.text.trim().replace(/[:：]\s*$/, "")
+          fields.push({ label, value: valueCell.text.trim(), row: r, col: c })
+          // 여러 행에 걸친 이름표(「유효기간」 옆 「년 월 일부터」/「년 월 일까지」): 이름표가 걸친 다음 행의 같은 열 빈 값 칸도 같은 이름으로
+          // 낸다. 채우기는 배열 값을 이 순서로 넣는다(filler-hwpx 전략 1). 종전엔 첫 행만 내 둘째 칸이 없는 것처럼 보였다
+          for (let rr = r + valueCell.rowSpan; rr < Math.min(r + labelCell.rowSpan, table.rows); rr++) {
+            const next = covered[rr][vc] ? undefined : table.cells[rr]?.[vc]
+            // 날짜 자리표시 칸이거나, 키워드 이름표(「성명」·「희망직종」 꼴) 아래 빈 칸만. 이름표 꼴 아닌 칸 글(「자르는 선」)까지 늘리지 않는다
+            if (!next || !(isDatePlaceholder(next.text) || (isBlankValue(next.text) && isKeywordLabel(label)))) break
+            fields.push({ label, value: next.text.trim(), row: rr, col: c })
+          }
+        }
+      }
+      // 오른쪽 끝 칸: 왼쪽이 여러 행 행 머리이고 칸에 이름표만 있으면 그 이름이 칸이다(값은 이름 뒤). 칸 안 「사건번호 :」처럼
+      // 이름과 쌍점만 있는 줄도 칸이다(옆에 값 칸이 없다). 채우기(filler-hwpx)와 같은 규칙
+      const lastC = [...Array(table.cols).keys()].reverse().find(c => !covered[r][c] && table.cells[r]?.[c])
+      if (lastC !== undefined && !listHead) {
+        const cell = table.cells[r]![lastC]
+        if (lastC + cell.colSpan === table.cols) {
+          let head: IRCell | undefined
+          for (let rr = r; rr >= 0 && lastC > 0; rr--) if (!covered[rr][lastC - 1]) { head = table.cells[rr]?.[lastC - 1]; break }
+          const text = cell.text.trim()
+          if (head && (head.rowSpan > 1 || head.colSpan > 1) && isLabelCell(head.text) && isTailLabel(text)) {
+            fields.push({ label: text, value: "", row: r, col: lastC })
+          } else {
+            for (const line of cell.text.split("\n")) {
+              const m = /^\s*([^:：\s][^:：]{0,24}?)\s*[:：]\s*$/.exec(line)
+              if (m && isTailLabel(m[1])) fields.push({ label: m[1], value: "", row: r, col: lastC })
+            }
+          }
         }
       }
     }
   }
 
   // 전략 2: 헤더+데이터 행 (첫 행이 전부 라벨이면)
-  if (fields.length === 0 && table.rows >= 2 && table.cols >= 2) {
+  if (fields.length === 0 && table.rows >= 2 && table.cols >= 2 && !process.has(0)) {
     const headerRow = table.cells[0]
     const allLabels = headerRow?.every(cell => {
       const t = cell?.text.trim() ?? ""
@@ -299,6 +390,7 @@ function extractFromTable(table: IRTable): FormField[] {
     }) ?? false
     if (allLabels) {
       for (let r = 1; r < table.rows; r++) {
+        if (process.has(r)) continue
         for (let c = 0; c < table.cols; c++) {
           const label = headerRow[c]?.text.trim() ?? ""
           const value = table.cells[r]?.[c]?.text.trim() ?? ""
@@ -375,7 +467,7 @@ const LABEL_TYPE_RULES: Array<[RegExp, FormFieldType]> = [
 
 /** 필드 타입 추론 — 기존 값의 패턴 우선, 없으면 라벨 키워드 */
 export function inferFieldType(label: string, value: string): FormFieldType {
-  if (/[□☑✓✔]|\[\s*[VvXx✓✔]?\s*\]/.test(value) || /[□☑✓✔]|\[\s*[VvXx✓✔]?\s*\]/.test(label)) return "checkbox" // 인쇄된 "[ ]" 도 네모 칸 (#263)
+  if (/[□☑✓✔]|\[\s*[VvXx✓✔√]?\s*\]/.test(value) || /[□☑✓✔]|\[\s*[VvXx✓✔√]?\s*\]/.test(label)) return "checkbox" // 인쇄된 "[ ]" 도 네모 칸 (#263)
 
   const v = value.trim()
   if (v) {

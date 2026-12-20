@@ -3,6 +3,7 @@
 import JSZip from "jszip"
 import type { FileType } from "./types.js"
 import { parseLenientCfb } from "./hwp5/cfb-lenient.js"
+import { readZipEntry } from "./hwpx/parser-shared.js"
 
 /** 매직 바이트 뷰 생성 (복사 없이 view) */
 function magicBytes(buffer: ArrayBuffer): Uint8Array {
@@ -29,21 +30,33 @@ export function isOldHwpFile(buffer: ArrayBuffer): boolean {
 /**
  * HWP 3.x (한글 워드프로세서 3.0): "HWP Document File V3.00 \x1A\x01\x02\x03\x04\x05" 30 byte.
  * CFB(OLE2) 컨테이너 아닌 단일 binary stream — isOldHwpFile 과 magic 이 다르다.
+ * 30바이트를 다 본다. 앞 23바이트 글 뒤 7바이트는 표준 값 또는 NUL(NUL 로 채운 파일이 있다, hwp3/records.ts).
+ * 23바이트만 보면 그 뒤가 쓰레기인 파일도 HWP3 로 가서 경고 없는 빈 성공이 됐다
  */
-const HWP3_PREFIX = new TextEncoder().encode("HWP Document File V3.00")
+const HWP3_SIGNATURE = new Uint8Array([...new TextEncoder().encode("HWP Document File V3.00 "), 0x1a, 1, 2, 3, 4, 5])
+const HWP3_TEXT_LEN = 23
 export function isHwp3File(buffer: ArrayBuffer): boolean {
-  if (buffer.byteLength < HWP3_PREFIX.length) return false
-  const head = new Uint8Array(buffer, 0, HWP3_PREFIX.length)
-  for (let i = 0; i < HWP3_PREFIX.length; i++) {
-    if (head[i] !== HWP3_PREFIX[i]) return false
+  if (buffer.byteLength < HWP3_SIGNATURE.length) return false
+  const head = new Uint8Array(buffer, 0, HWP3_SIGNATURE.length)
+  for (let i = 0; i < HWP3_SIGNATURE.length; i++) {
+    if (head[i] !== HWP3_SIGNATURE[i] && !(i >= HWP3_TEXT_LEN && head[i] === 0)) return false
   }
   return true
 }
 
-/** PDF 문서: %PDF */
-export function isPdfFile(buffer: ArrayBuffer): boolean {
+/** PDF 머리를 찾는 앞부분 길이(앞에 BOM·줄바꿈·메일 머리 등이 붙은 파일) */
+const PDF_HEADER_WINDOW = 1024
+
+/** PDF 머리 자리: 0번 자리의 "%PDF", 아니면 첫 1024바이트 안의 "%PDF-". 없으면 -1 */
+export function pdfHeaderOffset(buffer: ArrayBuffer): number {
   const b = magicBytes(buffer)
-  return b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46
+  if (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return 0
+  return Buffer.from(buffer, 0, Math.min(PDF_HEADER_WINDOW, buffer.byteLength)).indexOf("%PDF-")
+}
+
+/** PDF 문서: %PDF (앞에 바이트가 붙었으면 첫 1024바이트 안의 %PDF-) */
+export function isPdfFile(buffer: ArrayBuffer): boolean {
+  return pdfHeaderOffset(buffer) >= 0
 }
 
 /** OCR 경로로 보내는 이미지 형식 */
@@ -115,9 +128,10 @@ export function detectFormat(buffer: ArrayBuffer): FileType {
   if (isHwp3File(buffer)) return "hwp3"
   if (isZipFile(buffer)) return "hwpx"
   if (isOldHwpFile(buffer)) return "hwp"
-  if (isPdfFile(buffer)) return "pdf"
+  // PDF 는 HWPML·그림 뒤에 본다: 앞부분 안의 "%PDF-" 도 받으므로 그 글이 든 XML·그림 머리를 PDF 로 보지 않게. 0번 자리 "%PDF" 는 둘과 겹치지 않는다
   if (isHwpmlFile(buffer)) return "hwpml"
   if (isImageFile(buffer)) return "image"
+  if (isPdfFile(buffer)) return "pdf"
   return "unknown"
 }
 
@@ -128,6 +142,15 @@ export function detectFormat(buffer: ArrayBuffer): FileType {
  *  - 그 외 (FileHeader 등) → 'hwp'
  */
 export function detectOle2Format(buffer: ArrayBuffer): "hwp" | "xls" | "unknown" {
+  const format = inspectOle2Format(buffer)
+  return format === "hwp" || format === "xls" ? format : "unknown"
+}
+
+/**
+ * detectOle2Format 에 HWP·XLS 스트림이 없는 OLE2 를 더 가른다: Word 97-2003(WordDocument 스트림)·PowerPoint 97-2003
+ * ("PowerPoint Document")·그 밖 OLE2("other-ole2"). 컨테이너를 못 읽거나 항목이 없으면 "unknown"(손상 HWP 는 HWP 파서가 복구한다)
+ */
+export function inspectOle2Format(buffer: ArrayBuffer): "hwp" | "xls" | "doc" | "ppt" | "other-ole2" | "unknown" {
   try {
     const cfb = parseLenientCfb(Buffer.from(buffer))
     const names = cfb.entries().map(e => e.name)
@@ -135,32 +158,71 @@ export function detectOle2Format(buffer: ArrayBuffer): "hwp" | "xls" | "unknown"
     if (names.includes("FileHeader")) return "hwp"
     // FileHeader 없어도 BodyText/DocInfo 있으면 hwp
     if (names.some(n => n === "DocInfo" || n.startsWith("Section"))) return "hwp"
-    return "unknown"
+    if (names.includes("WordDocument")) return "doc"
+    if (names.includes("PowerPoint Document")) return "ppt"
+    return names.length ? "other-ole2" : "unknown"
   } catch {
     return "unknown"
   }
 }
 
-/**
- * ZIP 내부 구조 기반 포맷 세분화.
- * HWPX, XLSX, DOCX, PPTX 모두 ZIP이므로 내부 파일로 구분.
- */
-export async function detectZipFormat(buffer: ArrayBuffer): Promise<"hwpx" | "xlsx" | "docx" | "pptx" | "unknown"> {
+/** HWP·XLS 스트림이 없는 OLE2 를 사람에게 보일 이름(CLI 진행 줄·MCP detect_format). 공개 판별 값 detectOle2Format 은 unknown 그대로 */
+export const UNSUPPORTED_OLE2_LABEL: Partial<Record<ReturnType<typeof inspectOle2Format>, string>> = {
+  doc: "지원하지 않는 형식(워드 .doc)",
+  "other-ole2": "지원하지 않는 형식(HWP·XLS·PPT 아닌 OLE2)",
+}
+
+export const ODT_MIME_TYPE = "application/vnd.oasis.opendocument.text"
+const ODF_MIME_PREFIX = "application/vnd.oasis.opendocument."
+const MAX_ZIP_MIME_BYTES = 256
+
+type ZipFormat = "hwpx" | "xlsx" | "docx" | "pptx" | "odt" | "unknown"
+type ZipInspection = ZipFormat | "unsupported-odf"
+
+export function readZipMimeType(file: JSZip.JSZipObject): Promise<string> {
+  return readZipEntry(file, "text", 0, MAX_ZIP_MIME_BYTES)
+}
+
+function openDocumentFormat(mime: string): "odt" | "unsupported-odf" | "unknown" {
+  if (mime === ODT_MIME_TYPE) return "odt"
+  return mime.startsWith(ODF_MIME_PREFIX) ? "unsupported-odf" : "unknown"
+}
+
+/** ZIP 내부 구조 기반 포맷 세분화. 지원하지 않는 ODF 는 unknown 으로 반환한다. */
+export async function detectZipFormat(buffer: ArrayBuffer): Promise<ZipFormat> {
+  const format = await inspectZipFormat(buffer)
+  return format === "unsupported-odf" ? "unknown" : format
+}
+
+export async function inspectZipFormat(buffer: ArrayBuffer): Promise<ZipInspection> {
   try {
     const zip = await JSZip.loadAsync(buffer)
-    // XLSX: xl/workbook.xml
     if (zip.file("xl/workbook.xml")) return "xlsx"
-    // DOCX: word/document.xml
     if (zip.file("word/document.xml")) return "docx"
-    // PPTX: HWPX로 오인하지 않도록 presentation.xml 로 감지
     if (zip.file("ppt/presentation.xml")) return "pptx"
-    // HWPX: Contents/ 또는 content.hpf 또는 mimetype
-    if (zip.file("Contents/content.hpf") || zip.file("mimetype")) return "hwpx"
-    // 기타 ZIP 내에 section 파일이 있으면 HWPX로 추정
-    const hasSection = Object.keys(zip.files).some(f => f.startsWith("Contents/"))
-    if (hasSection) return "hwpx"
-    return "unknown"
+    const marker = zip.file("mimetype")
+    if (marker) {
+      const odf = openDocumentFormat(await readZipMimeType(marker).catch(() => ""))
+      if (odf !== "unknown") return odf
+    }
+    if (zip.file("Contents/content.hpf") || marker) return "hwpx"
+    return Object.keys(zip.files).some(f => f.startsWith("Contents/")) ? "hwpx" : "unknown"
   } catch {
-    return "unknown"
+    // 끝이 잘려 중앙 디렉터리를 못 읽어도 지역 헤더의 파일 이름은 남는다: 잘린 DOCX·PPTX·XLSX 를 "손상된 HWPX" 로 알렸다
+    if (isZipFile(buffer)) {
+      const raw = Buffer.from(buffer)
+      if (raw.indexOf("xl/workbook.xml") >= 0) return "xlsx"
+      if (raw.indexOf("word/document.xml") >= 0) return "docx"
+      if (raw.indexOf("ppt/presentation.xml") >= 0) return "pptx"
+    }
+    // ODF 1.4 §3.3: 중앙 디렉터리가 손상되어도 첫 무압축 엔트리에서 문서 종류를 읽을 수 있다.
+    if (!isZipFile(buffer) || buffer.byteLength < 38) return "unknown"
+    const header = new DataView(buffer)
+    if (header.getUint16(8, true) !== 0 || header.getUint16(26, true) !== 8 || header.getUint16(28, true) !== 0) return "unknown"
+    const size = header.getUint32(18, true)
+    if (size > MAX_ZIP_MIME_BYTES || size > buffer.byteLength - 38) return "unknown"
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true })
+    if (decoder.decode(new Uint8Array(buffer, 30, 8)) !== "mimetype") return "unknown"
+    return openDocumentFormat(decoder.decode(new Uint8Array(buffer, 38, size)))
   }
 }

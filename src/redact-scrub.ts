@@ -5,13 +5,17 @@
 
 import { createRequire } from "module"
 import JSZip from "jszip"
-import { redactText, normalizeForDetect, mdMarkerRanges, type RedactRule, type RedactHit } from "./redact.js"
+import { detectPlain, normalizeForDetect, mdMarkerRanges, dropKeptHits, type RedactRule, type RedactHit } from "./redact.js"
 import { nameParticleAt } from "./redact-name-address.js"
+import type { RedactKeep } from "./redact-keep.js"
+import { crossCellPii } from "./redact-cells.js"
+import { headingTracker } from "./redact-table.js"
 import { deflateSync, inflateSync } from "zlib"
 
 /** PNG 압축 텍스트 청크(zTXt·iTXt) 해제 상한 — 작은 청크가 수 GB 로 풀리는 폭탄으로 개인정보 지우기가 죽지 않게 */
 const PNG_TEXT_MAX = 16 * 1024 * 1024
 import { readZipEntry } from "./hwpx/parser-shared.js"
+import { assertCfbLibraryInput } from "./hwp5/cfb-read.js"
 
 const require = createRequire(import.meta.url)
 const CFB: { parse(data: Buffer): { FileIndex: Array<{ type?: number; content?: Buffer | Uint8Array }>; FullPaths: string[] } } = require("cfb")
@@ -44,6 +48,11 @@ export interface ScrubCtx {
   rules: readonly RedactRule[]
   maskChar: string
   literals: readonly Literal[]
+  /** 남길 글(redact-keep.ts): 글 단위 탐지(findPii)에서 뺀다. keepList 는 그 원래 목록(마크다운 재검사가 redactMarkdown 에 넘긴다) */
+  keep?: RedactKeep
+  keepList?: readonly string[]
+  /** 주면 규칙으로 찾은 값을 정규화한 글 기준으로 모은다: 본문 마크다운에 없던 값(머리말·미리보기)도 파일 전체에서 다시 찾게 (redact-doc.ts) */
+  found?: Map<string, Literal>
 }
 
 /** 어떤 룰도 못 걸리는 텍스트 빠른 배제 — "@" 가 없고 숫자가 4개 미만 (바이너리 문자열 조각 대부분) */
@@ -59,12 +68,16 @@ function cannotContainPii(text: string): boolean {
 
 /**
  * 리터럴 색인 — 정규화 값 앞 6글자 → 후보 (긴 값 우선), 6글자보다 짧은 값(인명 "홍길동")은 앞 2글자로 따로.
- * 목록마다 1회. 수천 개(대형 명단)여도 본문 길이에 선형
+ * 후보는 길이별 값 사전으로 둔다: 앞 글자가 같은 값이 많으면(명부 1만 5천 줄의 "김가…" 이름 3천 개, "서울특별시 …" 주소)
+ * 자리마다 후보를 하나씩 맞대 보던 것이 본문 길이 × 후보 수였다. 이제 자리마다 후보 길이 가짓수만큼만 본다.
+ * 목록마다 1회
  */
 const LIT_KEY = 6
 const LIT_KEY_SHORT = 2
-const literalIndex = new WeakMap<readonly Literal[], { long: Map<string, Literal[]>; short: Map<string, Literal[]> }>()
-function literalBuckets(lits: readonly Literal[]): { long: Map<string, Literal[]>; short: Map<string, Literal[]> } {
+/** 앞 글자가 같은 후보: 길이(긴 것부터)와 값 → 리터럴 (같은 값이 둘이면 앞의 것) */
+interface LitBucket { lens: number[]; byNorm: Map<string, Literal> }
+const literalIndex = new WeakMap<readonly Literal[], { long: Map<string, LitBucket>; short: Map<string, LitBucket> }>()
+function literalBuckets(lits: readonly Literal[]): { long: Map<string, LitBucket>; short: Map<string, LitBucket> } {
   let m = literalIndex.get(lits)
   if (!m) {
     m = { long: new Map(), short: new Map() }
@@ -72,9 +85,11 @@ function literalBuckets(lits: readonly Literal[]): { long: Map<string, Literal[]
       const short = l.norm.length < LIT_KEY
       const k = l.norm.slice(0, short ? LIT_KEY_SHORT : LIT_KEY)
       const map = short ? m.short : m.long
-      const list = map.get(k)
-      if (list) list.push(l)
-      else map.set(k, [l])
+      let b = map.get(k)
+      if (!b) map.set(k, (b = { lens: [], byNorm: new Map() }))
+      if (b.byNorm.has(l.norm)) continue
+      b.byNorm.set(l.norm, l)
+      if (b.lens[b.lens.length - 1] !== l.norm.length) b.lens.push(l.norm.length)
     }
     literalIndex.set(lits, m)
   }
@@ -100,8 +115,14 @@ export function findLiterals(norm: string, lits: readonly Literal[]): Array<{ in
   const out: Array<{ index: number; lit: Literal }> = []
   if (lits.length === 0) return out
   const { long, short } = literalBuckets(lits)
-  const hit = (cand: Literal[] | undefined, i: number): Literal | undefined =>
-    cand?.find((l) => norm.startsWith(l.norm, i) && literalBoundaryOk(norm, i, l))
+  const hit = (cand: LitBucket | undefined, i: number): Literal | undefined => {
+    if (!cand) return undefined
+    for (const len of cand.lens) {
+      const l = cand.byNorm.get(norm.slice(i, i + len))
+      if (l && literalBoundaryOk(norm, i, l)) return l
+    }
+    return undefined
+  }
   for (let i = 0; i + LIT_KEY_SHORT <= norm.length; i++) {
     if (isAlnum(norm[i - 1]) && isAlnum(norm[i])) continue
     const lit = (long.size > 0 ? hit(long.get(norm.slice(i, i + LIT_KEY)), i) : undefined)
@@ -127,17 +148,26 @@ function binaryCtx(ctx: ScrubCtx): ScrubCtx {
 
 /**
  * 텍스트 한 단위(문단·텍스트 노드·줄)에서 PII 위치 — 룰 탐지 + 리터럴 일치.
- * 반환 hit 의 masked 는 text 원문 글자에 마스킹을 입힌 것 (길이 동일).
+ * 반환 hit 의 masked 는 text 원문 글자에 마스킹을 입힌 것 (길이 동일). headerAt 은 자리 → 열 머리 글 (표 칸 글을 볼 때).
  */
-export function findPii(text: string, ctx: ScrubCtx): RedactHit[] {
+export function findPii(text: string, ctx: ScrubCtx, headerAt?: (index: number) => string | undefined): RedactHit[] {
   // 빠른 배제는 번호형 룰에만 — 리터럴(짧은 이름 포함)은 따로 본다
   const textRules = ctx.rules.some((r) => TEXT_RULES.has(r))
-  const hits = textRules ? redactText(text, { rules: ctx.rules, maskChar: ctx.maskChar }).hits
-    : text.length < 5 || cannotContainPii(text) ? [] : redactText(text, { rules: ctx.rules, maskChar: ctx.maskChar }).hits
+  const found = !text || ctx.rules.length === 0 || (!textRules && (text.length < 5 || cannotContainPii(text))) ? []
+    : detectPlain(text, ctx.rules, ctx.maskChar, headerAt)
+  const keep = ctx.keep
+  /** 남길 글이면 뺀다 (자리는 text 기준. 폭 없는 글자는 탐지처럼 빼고 맞댄다) */
+  const kept = (index: number, length: number): boolean => keep !== undefined && dropKeptHits(text, [{ rule: "name", masked: "", index, length }], keep).length === 0
+  const hits = keep ? dropKeptHits(text, found, keep) : found
+  if (ctx.found) for (const h of hits) {
+    const value = text.slice(h.index, h.index + h.length)
+    const norm = normalizeForDetect(value)
+    if (!tooShortLiteral(h.rule, norm) && !ctx.found.has(norm)) ctx.found.set(norm, { norm, value, masked: h.masked, rule: h.rule })
+  }
   if (ctx.literals.length === 0) return hits
   for (const { index: i, lit } of findLiterals(normalizeForDetect(text), ctx.literals)) {
     const end = i + lit.norm.length
-    if (hits.some((h) => i < h.index + h.length && end > h.index)) continue
+    if (hits.some((h) => i < h.index + h.length && end > h.index) || kept(i, lit.norm.length)) continue
     let masked = ""
     for (let k = 0; k < lit.norm.length; k++) masked += lit.masked[k] !== lit.value[k] ? ctx.maskChar : text[i + k]
     hits.push({ rule: lit.rule, masked, index: i, length: lit.norm.length })
@@ -149,7 +179,7 @@ export function findPii(text: string, ctx: ScrubCtx): RedactHit[] {
     for (const { index: i, lit } of findLiterals(normalizeForDetect(view.text), ctx.literals)) {
       const start = view.pos[i]
       const end = view.pos[i + lit.norm.length - 1] + 1
-      if (hits.some((h) => start < h.index + h.length && end > h.index)) continue
+      if (hits.some((h) => start < h.index + h.length && end > h.index) || kept(start, end - start)) continue
       const chars = text.slice(start, end).split("")
       for (let k = 0; k < lit.norm.length; k++) if (lit.masked[k] !== lit.value[k]) chars[view.pos[i + k] - start] = ctx.maskChar
       hits.push({ rule: lit.rule, masked: chars.join(""), index: start, length: end - start })
@@ -158,34 +188,71 @@ export function findPii(text: string, ctx: ScrubCtx): RedactHit[] {
   return hits.sort((a, b) => a.index - b.index)
 }
 
-/** 칸을 넘는 번호를 받으려면 그 행에 있어야 하는 번호 종류 라벨 (이름·주소·이메일은 칸을 이어 찾지 않는다) */
-const ROW_LABELS: Partial<Record<RedactRule, RegExp>> = {
-  rrn: /주민|외국인|등록\s*번호/, phone: /전화|휴대\s*(?:폰|번호)|핸드폰|연락처|팩스|tel|phone|mobile|fax/i,
-  account: /계좌|은행|입금|account/i, card: /카드|card/i, brn: /사업자/, crn: /법인/,
-  passport: /여권|passport/i, driver: /면허|driver/i,
+/** 한컴이 미리보기 글을 자르는 길이(1,023자 남짓) 근처. 이보다 짧은 미리보기 글은 잘리지 않았다 */
+const PREVIEW_CUT = 1000
+
+/**
+ * 미리보기 글(한컴 PrvText)에서 줄 단위 탐지(findPii)로 못 찾는 번호. 줄 탐지와 함께 쓴다 (HWPX Preview/PrvText.txt·HWP PrvText 공용).
+ * 1) 한컴은 표 한 행을 한 줄에 칸마다 "<칸 글>" 로 적는다("<주민등록번호><900101><-><1234567>"). 줄의 <…> 묶음을 칸 목록으로
+ *    갈라 본문 표와 같은 기준(crossCellPii)으로 칸을 넘는 번호를 찾는다
+ * 2) 한컴은 미리보기 글을 1,023자 남짓에서 자른다. 글 끝에 잘린 번호 조각("<010-2345-67")이 남으면 본문의 가린 꼴
+ *    ("010-●●●●-6789")과 합쳐 번호 전체가 보인다. 본문에서 찾은 값(리터럴)의 앞부분이면 그 값의 가림 꼴대로 가린다
+ * index·length 는 text 기준, masked 는 그 구간을 가린 글(길이 같음, 칸 사이 "><" 는 그대로)
+ */
+export function previewPii(text: string, ctx: ScrubCtx): RedactHit[] {
+  const out: RedactHit[] = []
+  let heads: ReturnType<typeof headingTracker> | null = null
+  for (const line of text.matchAll(/[^\r\n]+/g)) {
+    const groups = [...line[0].matchAll(/<([^<>]*)>/g)]
+    if (groups.length < 2) { heads = null; continue }
+    const header = (heads ??= headingTracker())(groups.map((g, col) => ({ col, span: 1, text: g[1] })))
+    const at: number[] = [] // 칸 글을 공백 하나로 이은 글 자리 → text 자리 (칸 사이는 -1)
+    groups.forEach((g, i) => {
+      if (i) at.push(-1)
+      const start = (line.index as number) + (g.index as number) + 1
+      for (let k = 0; k < g[1].length; k++) at.push(start + k)
+    })
+    for (const h of crossCellPii(groups.map((g, i) => ({ text: g[1], header: header[i] })), ctx)) {
+      const span = at.slice(h.index, h.index + h.length).filter((j) => j >= 0)
+      const start = span[0], end = span[span.length - 1] + 1
+      const chars = text.slice(start, end).split("")
+      for (let k = 0; k < h.length; k++) {
+        const j = at[h.index + k]
+        if (j >= 0 && h.masked[k] !== text[j]) chars[j - start] = ctx.maskChar
+      }
+      out.push({ rule: h.rule, masked: chars.join(""), index: start, length: end - start })
+    }
+  }
+  const tail = truncatedTail(text, ctx)
+  if (tail && !out.some((h) => tail.index < h.index + h.length && h.index < tail.index + tail.length)) out.push(tail)
+  return out.sort((a, b) => a.index - b.index)
 }
 
 /**
- * 표 한 행의 칸 글을 공백 하나로 이어(cells.join(" ")) 칸 경계를 넘는 번호만 찾는다. 양식은 주민등록번호 앞·뒤, 전화
- * 국번·번호를 칸을 나눠 받아("| 주민등록번호 | 900101 | - | 1234567 |") 칸마다 보면 번호 모양이 아니다. 숫자 칸이
- * 이어진 표(예산서 "○ 휴대용무전기 | 1600 | 1600") 오탐을 막으려고 번호 종류 라벨이 번호 밖의 짧은 칸(라벨 칸)이거나
- * 번호 첫 칸의 번호 앞 글일 때만 받는다. index 는 이어 붙인 글 기준
+ * 미리보기 글 끝(공백·">"·NUL 앞)의 잘린 값. 한컴이 잘랐을 만큼 긴 글(PREVIEW_CUT 자 이상, 코퍼스 잘린 미리보기 1,016~1,023자)에서만,
+ * 본문에서 찾은 값의 앞부분(끝까지는 아님)이고 그 값의 가림 꼴로 가릴 글자가 하나라도 있을 때. 조각은 한글로 시작하면(인명) 2자,
+ * 아니면 4자 이상("<수량><12" 같은 짧은 숫자는 값의 앞부분이어도 그대로). 앞 글자는 값과 이어지지 않아야 한다(영숫자 뒤 숫자·한글
+ * 뒤 한글이면 다른 낱말의 일부)
  */
-export function crossCellPii(cells: readonly string[], ctx: ScrubCtx): RedactHit[] {
-  if (cells.length < 2) return []
-  const starts: number[] = []
-  let text = ""
-  for (const c of cells) { if (starts.length) text += " "; starts.push(text.length); text += c }
-  const cellOf = (i: number): number => { let k = starts.length - 1; while (starts[k] > i) k--; return k }
-  const numeric = ctx.rules.filter((r) => ROW_LABELS[r])
-  if (!numeric.length) return []
-  return findPii(text, { ...ctx, rules: numeric, literals: [] }).filter((h) => {
-    const first = cellOf(h.index), last = cellOf(h.index + h.length - 1)
-    if (first === last) return false
-    const label = ROW_LABELS[h.rule]!
-    return label.test(text.slice(starts[first], h.index)) ||
-      cells.some((c, i) => (i < first || i > last) && c.trim().length <= 15 && label.test(c))
-  })
+function truncatedTail(text: string, ctx: ScrubCtx): RedactHit | null {
+  if (ctx.literals.length === 0 || text.length < PREVIEW_CUT) return null
+  let end = text.length
+  while (end > 0 && /[\s\0>]/.test(text[end - 1])) end--
+  let longest = 0
+  for (const l of ctx.literals) longest = Math.max(longest, l.norm.length) // 명단 수천 건이면 펼침 인자가 많다
+  const norm = normalizeForDetect(text.slice(0, end))
+  for (let i = Math.max(0, end - longest + 1); i <= end - 2; i++) {
+    const frag = norm.slice(i)
+    if (frag.length < (isHangul(frag[0]) ? 2 : 4)) continue
+    if ((isAlnum(frag[0]) && isAlnum(norm[i - 1])) || (isHangul(frag[0]) && isHangul(norm[i - 1]))) continue
+    for (const l of ctx.literals) {
+      if (l.norm.length <= frag.length || !l.norm.startsWith(frag)) continue
+      let masked = ""
+      for (let k = 0; k < frag.length; k++) masked += l.masked[k] !== l.value[k] ? ctx.maskChar : text[i + k]
+      if (masked !== text.slice(i, end)) return { rule: l.rule, masked, index: i, length: frag.length }
+    }
+  }
+  return null
 }
 
 /**
@@ -208,6 +275,11 @@ function parserView(text: string): { text: string; pos: number[] } | null {
   return { text: pos.map((i) => text[i]).join(""), pos }
 }
 
+/** 번호형은 영숫자 6개 이상(짧은 값은 흔한 숫자 조각), 인명·주소는 두 글자 이상. 표 칸 이름("| 성명 |" 열)은
+ *  파일 문단에 머리글 문맥이 없어 리터럴로만 가려진다 */
+const tooShortLiteral = (rule: RedactRule, norm: string): boolean =>
+  TEXT_RULES.has(rule) ? norm.length < 2 : norm.replace(/[^0-9A-Za-z]/g, "").length < 6
+
 /** 마크다운 탐지 결과 → 리터럴 (인라인 서식 표지 제거, 값 기준 중복 제거, 너무 짧은 값 제외) */
 export function literalsFromMarkdown(markdown: string, hits: readonly RedactHit[]): Literal[] {
   const out = new Map<string, Literal>()
@@ -229,10 +301,7 @@ export function literalsFromMarkdown(markdown: string, hits: readonly RedactHit[
     const value = rawValue.split("").filter((_, k) => !drop.has(k)).join("")
     const masked = h.masked.split("").filter((_, k) => !drop.has(k)).join("")
     const norm = normalizeForDetect(value)
-    // 번호형은 영숫자 6개 이상(짧은 값은 흔한 숫자 조각), 인명·주소는 두 글자 이상 — 표 칸 이름("| 성명 |" 열)은
-    // 파일 문단에 머리글 문맥이 없어 리터럴로만 가려진다
-    const tooShort = TEXT_RULES.has(h.rule) ? norm.length < 2 : norm.replace(/[^0-9A-Za-z]/g, "").length < 6
-    if (tooShort || out.has(norm)) continue
+    if (tooShortLiteral(h.rule, norm) || out.has(norm)) continue
     out.set(norm, { norm, value, masked, rule: h.rule })
   }
   return [...out.values()]
@@ -297,7 +366,9 @@ function blankGif(width: number, height: number): Buffer {
 
 /**
  * 미리보기 이미지(첫 쪽 렌더) → 같은 크기의 흰 이미지. 724×1024 급이라 본문 글자가 읽힌다 — PII 를
- * 가린 문서라면 함께 지운다. 한컴은 저장할 때 다시 만든다. 모르는 형식은 null.
+ * 가린 문서라면 함께 지운다. 한컴은 저장할 때 다시 만든다. 모르는 형식은 null(호출자가 미검사로 알린다).
+ * JPEG 은 흰 PNG 로 바꾼다: 한컴 저장본의 미리보기는 PNG·GIF·JPEG 이 섞여 있고 형식은 내용으로 가린다. 종전엔 JPEG(공공기관 결재문서
+ * HWP 45건 중 10건)을 모르는 형식으로 보고 첫 쪽 그림을 그대로 두었다
  */
 export function blankPreviewImage(img: Uint8Array): Buffer | null {
   const b = Buffer.from(img.buffer, img.byteOffset, img.byteLength)
@@ -305,6 +376,20 @@ export function blankPreviewImage(img: Uint8Array): Buffer | null {
     const w = b.readUInt32BE(16)
     const h = b.readUInt32BE(20)
     if (w > 0 && h > 0 && w <= 8192 && h <= 8192) return blankPng(w, h)
+    return blankPng(1, 1)
+  }
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
+    // 크기는 프레임 머리(SOF0~15, DHT·JPG·DAC 제외)의 높이·폭
+    for (let o = 2; o + 9 <= b.length && b[o] === 0xff;) {
+      const m = b[o + 1]
+      if (m === 0xff) { o++; continue }
+      if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+        const h = b.readUInt16BE(o + 5), w = b.readUInt16BE(o + 7)
+        return w > 0 && h > 0 && w <= 8192 && h <= 8192 ? blankPng(w, h) : blankPng(1, 1)
+      }
+      if (m === 0xda) break
+      o += 2 + b.readUInt16BE(o + 2)
+    }
     return blankPng(1, 1)
   }
   if (b.length >= 10 && b.toString("latin1", 0, 3) === "GIF") return blankGif(b.readUInt16LE(6), b.readUInt16LE(8))
@@ -463,12 +548,100 @@ function scrubTextBytes(b: Buffer, start: number, end: number, ctx: ScrubCtx, mo
   return changed
 }
 
+/** UTF-16 글 구간(바이트, le: 작은 끝) 탐지 → 가린 글자 자리에 마스크 문자 한 단위 (바이트 길이 불변) */
+function scrubUtf16Bytes(b: Buffer, start: number, end: number, le: boolean, ctx: ScrubCtx, mode: "mask" | "check", onHit: (h: RedactHit) => void): boolean {
+  let text = ""
+  for (let o = start; o + 1 < end; o += 2) text += String.fromCharCode(le ? b.readUInt16LE(o) : b.readUInt16BE(o))
+  let changed = false
+  for (const h of findPii(text, ctx)) {
+    onHit(h)
+    if (mode !== "mask") continue
+    for (let k = 0; k < h.length; k++) {
+      if (h.masked[k] === text[h.index + k]) continue
+      const o = start + (h.index + k) * 2
+      if (le) b.writeUInt16LE(ctx.maskChar.charCodeAt(0), o)
+      else b.writeUInt16BE(ctx.maskChar.charCodeAt(0), o)
+      changed = true
+    }
+  }
+  return changed
+}
+
 const XMP_HEADER = "http://ns.adobe.com/xap/1.0/\0"
+const EXIF_HEADER = "Exif\0\0"
+/** EXIF 윈도 글 태그 XPTitle·XPComment·XPAuthor·XPKeywords·XPSubject: BYTE 배열에 UTF-16LE */
+const EXIF_XP_TAGS = new Set([0x9c9b, 0x9c9c, 0x9c9d, 0x9c9e, 0x9c9f])
+const EXIF_USER_COMMENT = 0x9286
+/** 하위 IFD 를 가리키는 태그: Exif IFD·GPS IFD·상호 운용 IFD */
+const EXIF_IFD_POINTERS = new Set([0x8769, 0x8825, 0xa005])
 
 /**
- * 이미지 메타데이터의 글자 — JPEG XMP(APP1, 포토샵 레이어 이름·설명 등)·JPEG 주석(COM)·PNG tEXt/iTXt.
- * 같은 길이로 가린다(ASCII 자리만 "*"). PNG 는 청크 CRC 를 다시 계산한다. 압축 텍스트(zTXt·압축 iTXt)는
- * 가리지 않고 잔존으로 보고되게 탐지만 한다. 화소 데이터는 보지 않는다(오탐·손상 방지). buf 제자리 수정.
+ * EXIF(TIFF 구조, [tiff, end)) 의 글 값. ASCII 태그(설명·작성자·저작권 등)는 ASCII 자리만 "*", XP* 태그(UTF-16LE)와 UserComment
+ * (8바이트 문자 집합 머리 "ASCII"·"UNICODE" 뒤)는 같은 길이로 가린다. IFD0·다음 IFD(섬네일)·하위 IFD 를 IFD 마다 한 번씩 본다.
+ * 값 구간은 모아서 겹친 것을 합쳐 한 번만 훑는다: 항목 수만 개가 같은 큰 구간을 가리키는 그림이면 항목마다 다시 훑어 몇 시간 걸렸다
+ */
+function scrubExif(b: Buffer, tiff: number, end: number, ctx: ScrubCtx, mode: "mask" | "check", onHit: (h: RedactHit) => void): boolean {
+  if (tiff + 8 > end) return false
+  const order = b.toString("latin1", tiff, tiff + 2)
+  if (order !== "II" && order !== "MM") return false
+  const le = order === "II"
+  const u16 = (o: number): number => (le ? b.readUInt16LE(o) : b.readUInt16BE(o))
+  const u32 = (o: number): number => (le ? b.readUInt32LE(o) : b.readUInt32BE(o))
+  // 글 구간: 1바이트 글("a")·UTF-16 작은 끝("l")·큰 끝("b"). UTF-16 은 시작 짝홀이 같은 것끼리만 합친다
+  const spans = new Map<string, Array<[number, number]>>()
+  const add = (kind: "a" | "l" | "b", s: number, e: number): void => {
+    const key = kind === "a" ? kind : kind + (s & 1)
+    const list = spans.get(key)
+    if (list) list.push([s, e])
+    else spans.set(key, [[s, e]])
+  }
+  const seen = new Set<number>()
+  const queue = [u32(tiff + 4)]
+  while (queue.length > 0 && seen.size < 16) {
+    const ifd = queue.shift()!
+    if (ifd < 8 || seen.has(ifd) || tiff + ifd + 2 > end) continue
+    seen.add(ifd)
+    const at = tiff + ifd
+    const n = u16(at)
+    for (let i = 0; i < n && at + 2 + i * 12 + 12 <= end; i++) {
+      const e = at + 2 + i * 12
+      const tag = u16(e), type = u16(e + 2), count = u32(e + 4)
+      if (EXIF_IFD_POINTERS.has(tag)) { queue.push(u32(e + 8)); continue }
+      if (type !== 1 && type !== 2 && type !== 7) continue // BYTE·ASCII·UNDEFINED 만 글을 담는다 (한 단위 1바이트)
+      const vs = count <= 4 ? e + 8 : tiff + u32(e + 8)
+      if (count > end - tiff || vs < tiff || vs + count > end) continue
+      const ve = vs + count
+      if (type === 2) add("a", vs, ve)
+      else if (EXIF_XP_TAGS.has(tag)) add("l", vs, ve)
+      else if (tag === EXIF_USER_COMMENT && count > 8) {
+        const code = b.toString("latin1", vs, vs + 8)
+        if (code.startsWith("ASCII")) add("a", vs + 8, ve)
+        else if (code.startsWith("UNICODE")) add(le ? "l" : "b", vs + 8, ve)
+      }
+    }
+    if (at + 2 + n * 12 + 4 <= end) queue.push(u32(at + 2 + n * 12))
+  }
+  let changed = false
+  for (const [key, list] of spans) {
+    list.sort((x, y) => x[0] - y[0])
+    const merged: Array<[number, number]> = []
+    for (const [s, e] of list) {
+      const last = merged[merged.length - 1]
+      if (last && s < last[1]) last[1] = Math.max(last[1], e)
+      else merged.push([s, e])
+    }
+    for (const [s, e] of merged) {
+      const hit = key === "a" ? scrubTextBytes(b, s, e, ctx, mode, onHit) : scrubUtf16Bytes(b, s, e, key[0] === "l", ctx, mode, onHit)
+      if (hit) changed = true
+    }
+  }
+  return changed
+}
+
+/**
+ * 이미지 메타데이터의 글자: JPEG EXIF(APP1, 설명·작성자·XP 글 태그·UserComment)·XMP(APP1, 포토샵 레이어 이름·설명 등)·
+ * JPEG 주석(COM)·PNG tEXt/iTXt/eXIf. 같은 길이로 가린다(1바이트 글은 ASCII 자리만 "*"). PNG 는 청크 CRC 를 다시 계산한다.
+ * 압축 텍스트(zTXt·압축 iTXt)는 가리지 않고 잔존으로 보고되게 탐지만 한다. 화소 데이터는 보지 않는다(오탐·손상 방지). buf 제자리 수정.
  */
 export function scrubImageMeta(buf: Buffer, ctx: ScrubCtx, mode: "mask" | "check", onHit: (h: RedactHit) => void): boolean {
   let changed = false
@@ -482,6 +655,8 @@ export function scrubImageMeta(buf: Buffer, ctx: ScrubCtx, mode: "mask" | "check
       const segEnd = Math.min(buf.length, o + 2 + len)
       if (m === 0xe1 && buf.toString("latin1", segStart, segStart + XMP_HEADER.length) === XMP_HEADER) {
         if (scrubTextBytes(buf, segStart + XMP_HEADER.length, segEnd, ctx, mode, onHit)) changed = true
+      } else if (m === 0xe1 && buf.toString("latin1", segStart, segStart + EXIF_HEADER.length) === EXIF_HEADER) {
+        if (scrubExif(buf, segStart + EXIF_HEADER.length, segEnd, ctx, mode, onHit)) changed = true
       } else if (m === 0xfe) {
         if (scrubTextBytes(buf, segStart, segEnd, ctx, mode, onHit)) changed = true
       }
@@ -512,6 +687,8 @@ export function scrubImageMeta(buf: Buffer, ctx: ScrubCtx, mode: "mask" | "check
           }
         }
         if (k >= 0 && textStart > 0 && textStart <= dEnd) chunkChanged = scrubTextBytes(buf, textStart, dEnd, ctx, mode, onHit)
+      } else if (type === "eXIf") {
+        chunkChanged = scrubExif(buf, dStart, dEnd, ctx, mode, onHit)
       } else if (type === "zTXt" && mode === "check") {
         const k = buf.indexOf(0, dStart)
         try {
@@ -520,7 +697,7 @@ export function scrubImageMeta(buf: Buffer, ctx: ScrubCtx, mode: "mask" | "check
       }
       if (chunkChanged) {
         changed = true
-        buf.writeUInt32BE(crc32(buf.subarray(o + 4, dEnd)), dEnd)
+        if (dEnd + 4 <= buf.length) buf.writeUInt32BE(crc32(buf.subarray(o + 4, dEnd)), dEnd) // 잘린 청크는 CRC 자리가 없다
       }
       if (type === "IEND") break
       o += 12 + len
@@ -568,7 +745,12 @@ function checkXmlText(xml: string, ctx: ScrubCtx, onHit: (h: RedactHit) => void)
  */
 export async function checkEmbeddedOle(data: Buffer, ctx: ScrubCtx, onHit: (h: RedactHit) => void): Promise<void> {
   let inner: ReturnType<typeof CFB.parse>
-  try { inner = CFB.parse(data.subarray(data.indexOf(OLE_SIG))) } catch { scrubUtf16Runs(Buffer.from(data), ctx, "check", onHit); return }
+  try {
+    const ole = data.subarray(data.indexOf(OLE_SIG))
+    // 순환 사슬·깊은 디렉터리 개체는 라이브러리에 넘기지 않고 원시 조각만 본다 (라이브러리가 끝없이 돌았다)
+    assertCfbLibraryInput(ole)
+    inner = CFB.parse(ole)
+  } catch { scrubUtf16Runs(Buffer.from(data), ctx, "check", onHit); return }
   for (let i = 0; i < inner.FullPaths.length; i++) {
     const e = inner.FileIndex[i]
     if (e.type !== 2 || !e.content) continue

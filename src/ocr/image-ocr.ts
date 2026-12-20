@@ -1,7 +1,6 @@
 /**
  * 이미지 직접 입력 OCR — PNG·JPEG·WebP·TIFF·GIF·AVIF·HEIC·BMP·PCX·DCX 를 PDF 래핑 없이 바로 파싱한다. 멀티페이지 TIFF·DCX 는 페이지마다.
  *
- * 이미지는 텍스트층이 없으므로 OCR 이 항상 필요하다 — `--ocr` 플래그 없이도
  * 내장 엔진(PP-OCRv5 korean)을 기본 적용하고, OcrProvider 가 주어지면 위임한다.
  * 좌표는 이미지 해상도(imageScale — 메타데이터 DPI, 없으면 A4·Letter 판형 추정, 그것도
  * 아니면 216dpi)로 PDF pt 공간에 환산해 기존 블록 파이프라인
@@ -18,8 +17,9 @@ import { getOcrEngine, type OcrItem, type OcrPageStats } from "./engine.js"
 import { ensureOcrModelsFor } from "./models.js"
 import { applyImageFormulas } from "./image-formula.js"
 import { detectRulingLines, rulingToPdfLines, type RulingLines } from "./ruling-lines.js"
-import { MAX_OCR_PIXELS, builtinOcrConfig, cellEdgeHorizontals, cellEdgeVerticals, ocrItemsToBlocks, pageLines, recognizeOcrPage, reportModelDownload, restoreOcrPageOrientation } from "./pdf-ocr.js"
+import { MAX_OCR_PIXELS, builtinOcrConfig, cellEdgeHorizontals, cellEdgeVerticals, ocrIrText, ocrItemsToBlocks, pageLines, recognizeOcrPage, reportModelDownload, restoreOcrPageOrientation } from "./pdf-ocr.js"
 import { deskewPage, rotateQuarter, straightenPhoto, verticalsStraightened } from "./deskew.js"
+import type { ModelFetchGate } from "./fetch-gate.js"
 import type { PageRaster } from "./page-images.js"
 import { imageFormat, type ImageKind } from "../detect.js"
 import { MAX_PIXELS, bmpToRgba, encodePng } from "../image/transcode.js"
@@ -60,11 +60,13 @@ export interface ImageOcrResult {
   raster?: PageRaster
 }
 
-/** 이미지 버퍼 → OCR → IRBlock[] (표 괘선 감지 포함). page 는 1부터 — 멀티페이지 TIFF 만 2 이상 */
+/** 이미지 버퍼 → OCR → IRBlock[] (표 괘선 감지 포함). page 는 1부터, 멀티페이지 TIFF 만 2 이상.
+ *  fetchGate 는 문서 하나(멀티페이지 이미지·삽입 그림 전체)의 손글씨 rec 받기를 한 번으로 묶는다 */
 export async function parseImageDocument(
   buffer: ArrayBuffer,
   options?: ParseOptions,
   page = 1,
+  fetchGate?: ModelFetchGate,
 ): Promise<ImageOcrResult> {
   const warnings: ParseWarning[] = []
 
@@ -82,7 +84,7 @@ export async function parseImageDocument(
       warnings.push({ page, message: "OCR 결과 없음", code: "OCR_FAILED" })
       return { blocks: [], warnings }
     }
-    return { blocks: [{ type: "paragraph", text: text.trim(), pageNumber: page }], warnings }
+    return { blocks: [{ type: "paragraph", text: ocrIrText(text.trim()), pageNumber: page }], warnings }
   }
 
   const { data: decoded, width: decodedW, height: decodedH, density, shrink } = await decodeToRgba(buffer, page - 1)
@@ -100,7 +102,7 @@ export async function parseImageDocument(
   let data = deskewed.rgba
   const angle = deskewed.angle
 
-  const config = builtinOcrConfig(options)
+  const config = fetchGate ? { ...builtinOcrConfig(options), fetchGate } : builtinOcrConfig(options)
   await ensureOcrModelsFor(config.models, reportModelDownload)
   if (config.handwriting && !config.autoRec?.lazy) await ensureOcrModelsFor(config.handwriting, reportModelDownload)
   const engine = await getOcrEngine(config.models)
@@ -142,16 +144,18 @@ export async function parseImageDocument(
     return { blocks: [], warnings, lines, ...raster }
   }
 
-  return { blocks: imageOcrItemsToBlocks(items, width, height, scale, ruling, options?.tables !== false, pageRotation, page), warnings, lines, ...raster }
+  return { blocks: imageOcrItemsToBlocks(items, width, height, scale, ruling, options?.tables !== false, pageRotation, page, angle === 0 && !photo), warnings, lines, ...raster }
 }
 
 /** Lay out in the recognition raster, then return geometry in the source image frame. */
 export function imageOcrItemsToBlocks(
   items: OcrItem[], width: number, height: number, scale: number, ruling: RulingLines,
-  detectTables: boolean, pageRotation?: 90 | 180 | 270, page = 1,
+  detectTables: boolean, pageRotation?: 90 | 180 | 270, page = 1, unrotated = false,
 ): IRBlock[] {
   const pdfW = width / scale, pdfH = height / scale
-  const blocks = ocrItemsToBlocks(items, page, pdfW, pdfH, scale, rulingToPdfLines(ruling, scale, pdfH), detectTables)
+  // 돌려 세운 쪽(기울기 보정·사진 바로 세우기)은 짧은 세로선이 덜 잡혀 열린 변 추정이 다른 표와 붙이거나 표를 갈랐다
+  const extraLines = { ...rulingToPdfLines(ruling, scale, pdfH), ...(unrotated ? { unrotated: true as const } : {}) }
+  const blocks = ocrItemsToBlocks(items, page, pdfW, pdfH, scale, extraLines, detectTables)
   if (pageRotation) restoreOcrPageOrientation(blocks, pageRotation, pdfW, pdfH)
   return blocks
 }
@@ -236,7 +240,7 @@ export async function decodeToRgba(
   const kind = imageFormat(buffer)
   const pcx = kind === "pcx" ? pcxToRgba(input) : kind === "dcx" ? pcxToRgba(dcxPages(input)[page] ?? new Uint8Array(0)) : null
   const px = kind === "bmp" ? bmpToRgba(input) : kind === "heic" ? await heicToRgba(input) : pcx
-  if (kind === "bmp" && !px) throw new KordocError(`BMP 디코딩 실패: 손상된 파일, 지원하지 않는 압축 방식(BI_JPEG·BI_PNG 등) 또는 ${MAX_PIXELS / 10_000}만 픽셀 초과`)
+  if (kind === "bmp" && !px) throw new KordocError(`BMP 디코딩 실패: 손상된 파일, 지원하지 않는 압축 방식(BI_JPEG·BI_PNG 등), ${MAX_PIXELS / 10_000}만 픽셀 초과 또는 RLE 압축 바이트에 비해 화소가 지나치게 많음`)
   if ((kind === "pcx" || kind === "dcx") && !px) throw new KordocError(`${kind.toUpperCase()} 디코딩 실패: 손상된 파일, 지원하지 않는 변형 또는 ${MAX_PIXELS / 10_000}만 픽셀 초과`)
   const open = () => px ? sharp(Buffer.from(px.data.buffer, px.data.byteOffset, px.data.byteLength), { raw: { width: px.width, height: px.height, channels: 4 } })
     : kind === "tiff" ? sharp(input, { page }) : sharp(input)

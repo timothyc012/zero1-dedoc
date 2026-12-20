@@ -18,7 +18,7 @@ import JSZip from "jszip"
 import { parseHwpxDocument } from "../hwpx/parser.js"
 import { blocksToMarkdown } from "../table/builder.js"
 import { normalizedSimilarity } from "../diff/text-diff.js"
-import type { IRBlock, PatchOptions, PatchResult, PatchSkip, DiffResult, BlockDiff } from "../types.js"
+import type { ExtractedImage, IRBlock, PatchOptions, PatchResult, PatchSkip, DiffResult, BlockDiff } from "../types.js"
 import {
   scanSectionXml, buildParagraphSplices, markerRunSplices, applySplices, changedLinesegRemovalSplices, findElementEnd, decodeXmlEntities,
   type SectionScan, type ScanParagraph, type ScanCell, type ScanTable, type SpliceEdit,
@@ -26,42 +26,60 @@ import {
 import { noteFormatFrom, noteRefMark, type NoteNumberFormat } from "../hwpx/notes.js"
 import { patchZipEntries } from "./zip-patch.js"
 import { checkPatchIntegrity } from "./integrity.js"
-import { stripHeadMarker, stripShownHeadMarker, noScriptTags,
+import { stripHeadMarker, stripShownHeadMarker, noScriptTags, scriptSpans,
   splitMarkdownUnits, normForMatch, sanitizeText, unescapeGfm, summarize, parseGfmTable, parseHtmlTable, htmlCellInnerToLines,
-  alignUnits, alignUnitsEx, alignImageNames, editedFromVisual, editedFromWideCols, LAYOUT_MODE_MISMATCH, removeNoteMarks, NOTE_TEXT_UNSUPPORTED,
-  type MdUnit,
+  alignUnits, alignUnitsEx, alignImageNames, editedFromVisual, editedFromWideCols, tableShapesKnown, LAYOUT_MODE_MISMATCH, removeNoteMarks, NOTE_TEXT_UNSUPPORTED,
+  coarsePairDoubtful, COARSE_PAIR_SKIP, type MdUnit,
 } from "./markdown-units.js"
 import { patchGfmTable, patchHtmlTable, patchTextChunkTable, EMPHASIS_NOTE } from "./table-patch.js"
 import { appendBorderFills, createBorderVariants, type BorderVariants } from "./border-variants.js"
 import { collectMaxNumericId, injectCellBorderFill, buildTableParagraphXml } from "./table-insert.js"
 import { resolveSectionEntryNames } from "./hwpx-entries.js"
 import { detectFormat } from "../detect.js"
+import { unescapeLinkLabel } from "../utils.js"
 import { patchHwp } from "./hwp5-patch.js"
 import { parseEmphasis, styledInline, minimalTextSplices, flagsPerChar, restyledKept, type InsertStyle } from "./inline-edit.js"
 import { charPrBook, type CharPrBook } from "./char-pr.js"
 import { clickHereEditSplices } from "../form/click-here.js"
 import { noteEditSplices } from "./note-edit.js"
 import { lineBreakTextSplices } from "./line-break-edit.js"
-import { fallbackTextEdit, fallbackTableEdits } from "./text-fallback.js"
+import { fallbackTextEdit, fallbackTableEdits, sectionParagraphs } from "./text-fallback.js"
 import { readZipEntry } from "../hwpx/parser-shared.js"
 import { refreshHwpxPreview } from "./preview-text.js"
-import { createStructureEditor, pairTablesInGaps, charStyles } from "./structure-edit.js"
+import { createStructureEditor, dropPlacementNotes, noteMovedParas, pairTablesInGaps, charStyles } from "./structure-edit.js"
+import { takeImageSwaps } from "./image-swap.js"
+import { applyHwpxImageSwaps } from "./image-swap-hwpx.js"
 
 export type { PatchOptions, PatchResult, PatchSkip } from "../types.js"
 
 // ─── 메인 API ────────────────────────────────────────
 
 /**
+ * 패치 입구 검사(patchHwpx·patchHwp 공용): 원본은 Uint8Array(Buffer)·ArrayBuffer, 편집본은 문자열.
+ * ArrayBuffer 는 Uint8Array 로 보고, 그 밖은 던지지 않고 PatchResult 로 거절한다(ArrayBuffer 가 original.subarray TypeError 였다)
+ */
+export function patchInput(original: unknown, editedMarkdown: unknown): Uint8Array | PatchResult {
+  const fail = (error: string): PatchResult => ({ success: false, applied: 0, skipped: [], error })
+  if (typeof editedMarkdown !== "string") return fail("편집 마크다운은 문자열이어야 합니다")
+  if (original instanceof Uint8Array) return original
+  if (original instanceof ArrayBuffer) return new Uint8Array(original)
+  return fail("원본은 Uint8Array(Buffer) 또는 ArrayBuffer 여야 합니다")
+}
+
+/**
  * 원본 HWPX와 편집된 마크다운으로 서식 보존 패치본을 만든다.
  *
- * @param original 원본 HWPX 바이트 (속이 HWP 5.x 인 문서는 patchHwp 로 넘긴다)
+ * @param source 원본 HWPX 바이트(Uint8Array·Buffer·ArrayBuffer, 속이 HWP 5.x 인 문서는 patchHwp 로 넘긴다)
  * @param editedMarkdown parse(original).markdown을 편집한 마크다운
  */
 export async function patchHwpx(
-  original: Uint8Array,
+  source: Uint8Array | ArrayBuffer,
   editedMarkdown: string,
   options?: PatchOptions,
 ): Promise<PatchResult> {
+  const input = patchInput(source, editedMarkdown)
+  if (!(input instanceof Uint8Array)) return input
+  const original = input
   const skipped: PatchSkip[] = []
   let applied = 0
 
@@ -79,15 +97,19 @@ export async function patchHwpx(
   //    원본 표 서수로 위치를 찾으므로 틀 표를 풀지 않은 keep 출력이 기준 — 편집본이 기본(visual) 출력이면 분명히 알린다
   //    편집본이 끝 빈 열 보존(--keep-empty-cols) 추출이면 그 IR 이 기준 — 기본 추출은 끝 빈 입력칸을 잘라 그 칸을 채울 수 없다 (#144)
   let origBlocks: IRBlock[]
+  let origParsed: { markdown: string; images?: ExtractedImage[] }
   let keepTrailingEmptyCols = false
   try {
     const trimmed = await parseHwpxDocument(u8ToArrayBuffer(original), { layoutTables: "keep" })
     // parse() 가 바꾼 그림 확장자(BMP → PNG 등)는 원본 이름으로 — 그림 블록이 "바뀜"으로 건너뛰지 않게
     editedMarkdown = alignImageNames(editedMarkdown, trimmed.markdown)
-    const wide = await parseHwpxDocument(u8ToArrayBuffer(original), { layoutTables: "keep", keepTrailingEmptyCols: true })
-    keepTrailingEmptyCols = editedFromWideCols(trimmed.markdown, wide.markdown, editedMarkdown)
-    const parsed = keepTrailingEmptyCols ? wide : trimmed
+    // 편집본 표가 모두 끝 빈 열을 자른 추출의 표 모양이면 보존 추출과 견줄 것이 없다. 큰 표 문서를 한 번 더 파싱하지 않는다
+    const wide = tableShapesKnown(trimmed.markdown, editedMarkdown) ? null
+      : await parseHwpxDocument(u8ToArrayBuffer(original), { layoutTables: "keep", keepTrailingEmptyCols: true })
+    keepTrailingEmptyCols = !!wide && editedFromWideCols(trimmed.markdown, wide.markdown, editedMarkdown)
+    const parsed = keepTrailingEmptyCols && wide ? wide : trimmed
     origBlocks = parsed.blocks
+    origParsed = parsed
     const visual = await parseHwpxDocument(u8ToArrayBuffer(original), { keepTrailingEmptyCols })
     // 기본 출력이 keep 과 달라도 글을 고치지 않았다면 위치 매핑 없이 원본을 그대로 돌려준다 (HWP5 patchHwp 와 같은 규칙)
     if (parsed.markdown !== visual.markdown && editedMarkdown === visual.markdown) {
@@ -134,10 +156,12 @@ export async function patchHwpx(
   const origUnits = buildOrigUnits(origBlocks)
   const editedUnits = splitMarkdownUnits(editedMarkdown)
   const { pairs, coarse } = alignUnitsEx(origUnits.map(u => looseRaw(u.raw)), editedUnits.map(u => looseRaw(u.raw)))
+  // 3b) 그림 경로만 바뀐 곳(#271): 편집 유닛은 원본 경로로 되돌리고 그림 데이터는 6) 앞에서 바꾼다
+  const swaps = takeImageSwaps(pairs, origUnits, editedUnits)
 
   // 4) 본문 문단 ↔ 소스맵 문단 매핑 (정규화 텍스트 + 등장 순서)
   const paraMap = resolveParagraphMappings(origBlocks, scans)
-  const scanTables = scans.flatMap(s => s.tables.filter(t => t.rows.length > 0 && !t.channel))
+  const scanTables = scans.flatMap(s => s.tables.filter(t => t.rows.length > 0 && !t.channel && !t.deleted))
   const obTableOrdinals = buildTableOrdinals(origBlocks)
 
   // 5) 변경 적용 — 문단 추가·삭제(structure)는 정확 정렬(LCS 또는 대형 문서 Myers)일 때만: 거친 정렬(coarse)은 가운데 구간을
@@ -146,20 +170,29 @@ export async function patchHwpx(
   const structural = options?.structure !== false && !coarse
   const charBook = tableInsert && charPrBook(tableInsert.headerXml)
   const ctx: PatchCtx = { origBlocks, paraMap, scans, scanTables, obTableOrdinals, sectionSplices, skipped, tableInsert, structure: structural, borders, charBook,
-    unitKeys: origUnits.map(u => (u.kind === "text" ? fallbackPlain(u.raw, origBlocks[u.blockIdx]).replace(/\s+/g, "") : "")) }
+    unitKeys: origUnits.map(u => (u.kind === "text" ? fallbackPlain(u.raw, origBlocks[u.blockIdx]).replace(/\s+/g, "") : "")), origUnits }
+  const ordered = structural ? pairTablesInGaps(pairs, origUnits, editedUnits) : pairs
   const struct = structural ? createStructureEditor({
+    keptUnits: new Set(ordered.flatMap(([oi, ei]) => (oi !== null && ei !== null ? [oi] : []))),
     origUnits, origBlocks, paraMap, scans, scanTables, obTableOrdinals, sectionSplices, skipped,
     inlineOf: oi => textUnitInline(origUnits[oi].raw, origBlocks[origUnits[oi].blockIdx]),
-    tableXml: (edited, outerParaPrId) => newTableParagraph(edited, outerParaPrId, tableInsert),
+    tableXml: (edited, outerParaPrId) => newTableParagraph(edited, outerParaPrId, tableInsert, charBook),
     chars: tableInsert && charStyles(tableInsert.headerXml, scans.map(s => s.xml)),
+    book: charBook,
   }) : null
   let lastOi: number | null = null
-  for (const [oi, ei] of struct ? pairTablesInGaps(pairs, origUnits, editedUnits) : pairs) {
+  const added: number[] = []
+  for (const [oi, ei] of ordered) {
     if (oi !== null && ei !== null) {
       lastOi = oi
       const orig = origUnits[oi]
       const edited = editedUnits[ei]
       if (looseRaw(orig.raw) === looseRaw(edited.raw)) continue
+      // 거친 정렬은 가운데를 자리대로 짝짓는다. 문단 하나를 빼고 하나를 넣은 편집이면 사이 짝이 한 칸씩 밀려 있다
+      if (coarse && coarsePairDoubtful(orig, edited)) {
+        skipped.push({ reason: COARSE_PAIR_SKIP, before: summarize(orig.raw), after: summarize(edited.raw) })
+        continue
+      }
       const restyled = struct?.restyle(oi, edited) ?? null
       applied += restyled ?? modifyUnit(oi, orig, edited, ctx)
     } else if (oi !== null) {
@@ -167,14 +200,21 @@ export async function patchHwpx(
       if (struct) applied += struct.remove(oi)
       else skipped.push({ reason: "블록 삭제는 미지원 (structure: false) — 원본 유지", before: summarize(origUnits[oi].raw) })
     } else if (ei !== null) {
-      if (struct) applied += struct.insert(editedUnits[ei], lastOi)
+      if (struct) {
+        const n = struct.insert(editedUnits[ei], lastOi)
+        if (n) added.push(ei)
+        applied += n
+      }
       else skipped.push({ reason: "블록 추가는 미지원 (structure: false)", after: summarize(editedUnits[ei].raw) })
     }
   }
   if (struct) scans.forEach((_, i) => sectionSplices[i].push(...struct.staleCacheSplices(i)))
+  const swapped = await applyHwpxImageSwaps({ swaps, zip, sections: scans, sectionSplices, images: origParsed.images ?? [],
+    origMarkdown: origParsed.markdown, source: options?.images, edited: editedUnits, skipped })
+  applied += swapped.applied
 
   // 6) ZIP 재조립 — 수정된 섹션만 교체, 나머지는 원본 바이트 그대로
-  const replacements = new Map<string, Uint8Array>()
+  const replacements = new Map<string, Uint8Array>(swapped.files)
   const edited: Array<{ name: string; xml: string; splices: SpliceEdit[] }> = []
   const encoder = new TextEncoder()
   try {
@@ -200,12 +240,17 @@ export async function patchHwpx(
 
   let data: Uint8Array
   const warnings: string[] = []
+  // 패치본 재파싱은 한 번만: 미리보기 글과 검증이 같이 쓴다(미리보기 글 엔트리는 파서가 읽지 않는다). 원본 구조 그대로(keep)라
+  // 미리보기 글도 한글처럼 표를 행마다 칸 글로 쓴다. 종전엔 미리보기용 기본 출력 파싱을 따로 해 큰 표 문서에서 시간이 두 배였다
+  let reparsed: Promise<{ markdown: string; blocks: IRBlock[] }> | undefined
+  const reparse = (d: Uint8Array) => (reparsed ??= parseHwpxDocument(u8ToArrayBuffer(d), { layoutTables: "keep", keepTrailingEmptyCols }))
   if (replacements.size === 0) {
     data = new Uint8Array(original) // Buffer.slice는 view라 명시적 복사
   } else {
     try {
       // 미리보기 글(Preview/PrvText.txt) — 고친 본문으로 다시 쓴다. 고치기 전 글(지운 개인정보 포함)이 남지 않게 (#248)
-      data = await refreshHwpxPreview(zip, original, replacements, patchZipEntries(original, replacements), warnings)
+      data = await refreshHwpxPreview(zip, original, replacements, patchZipEntries(original, replacements, undefined, swapped.renames), warnings, swapped.renames,
+        async d => (await reparse(d)).blocks)
     } catch (err) {
       return { success: false, applied: 0, skipped, error: `ZIP 재조립 실패: ${err instanceof Error ? err.message : String(err)}` }
     }
@@ -215,11 +260,13 @@ export async function patchHwpx(
   //    편집 마크다운. 무결성이 깨졌으면 패처 결함이라 깨진 파일을 내보내지 않는다
   let verification: DiffResult | undefined
   if (options?.verify !== false) {
-    const issues = replacements.size > 0 ? checkPatchIntegrity(original, data, replacements, edited) : []
+    const issues = replacements.size > 0 ? checkPatchIntegrity(original, data, replacements, edited, swapped.renames) : []
     if (issues.length) return { success: false, applied, skipped, error: `패치본 무결성 검사 실패 — 패치 중단: ${issues.join("; ")}` }
     try {
-      const reparsed = await parseHwpxDocument(u8ToArrayBuffer(data), { layoutTables: "keep", keepTrailingEmptyCols })
-      verification = diffUnitLists(splitMarkdownUnits(reparsed.markdown), editedUnits)
+      const got = splitMarkdownUnits((await reparse(data)).markdown)
+      verification = diffUnitLists(got, editedUnits)
+      dropPlacementNotes(skipped, verification)
+      noteMovedParas(skipped, got, editedUnits, added)
     } catch (err) {
       return { success: false, applied, skipped, error: `패치본 재파싱 실패 — 패치 중단: ${err instanceof Error ? err.message : String(err)}` }
     }
@@ -300,6 +347,8 @@ export interface ParaMapping {
   prefixStripped?: boolean
   /** 파서가 본문에 끼운 각주·미주 참조 부호(문서 순서) — hp:t 에 없으므로 편집 텍스트에서 뺀다 */
   noteMarks?: string[]
+  /** 파서가 본문 앞·뒤에 옮겨 낸 머리말·꼬리말 블록. 본문 문단과 짝짓지 않는다 */
+  pageText?: "header" | "footer"
 }
 
 /**
@@ -314,6 +363,8 @@ export function resolveParagraphMappings(blocks: IRBlock[], scans: SectionScan[]
     const channel = scan.tables.flatMap(t => t.channelCell?.paragraphs ?? [])
     const paras = channel.length ? [...scan.bodyParagraphs, ...channel].sort((a, b) => a.start - b.start) : scan.bodyParagraphs
     for (const para of paras) {
+      // 변경 추적으로 지운 문단은 파서가 내지 않는다. 같은 글의 보이는 문단 대신 짝지어지면 지운 글이 바뀐다
+      if (para.deleted) continue
       const key = normForMatch(para.text)
       if (!key) continue
       let list = buckets.get(key)
@@ -321,22 +372,7 @@ export function resolveParagraphMappings(blocks: IRBlock[], scans: SectionScan[]
       list.push(para)
     }
   }
-  const headerNorms = new Set(scans.flatMap(s => s.headerTexts.map(normForMatch)).filter(Boolean))
-  const footerNorms = new Set(scans.flatMap(s => s.footerTexts.map(normForMatch)).filter(Boolean))
-
-  // applyPageText가 선두/말미에 배치한 머리말/꼬리말 블록 식별
-  // (detectHwpxHeadings가 pageText 블록을 heading으로 재타입할 수 있어 heading도 검사)
-  const pageText = new Set<number>()
-  for (let i = 0; i < blocks.length; i++) {
-    const b = blocks[i]
-    if ((b.type !== "paragraph" && b.type !== "heading") || !b.text || !headerNorms.has(normForMatch(b.text))) break
-    pageText.add(i)
-  }
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const b = blocks[i]
-    if ((b.type !== "paragraph" && b.type !== "heading") || !b.text || !footerNorms.has(normForMatch(b.text))) break
-    pageText.add(i)
-  }
+  const pageText = pageTextBlocks(blocks, scans.flatMap(s => s.headerTexts), scans.flatMap(s => s.footerTexts))
 
   // 각주·미주 문단 — 파서가 본문에 끼운 참조 부호("1)"·"문1）")만큼 IR 텍스트가 스캔 텍스트보다 길다.
   // 부호는 그 문단 XML 의 개체 속성·구역 번호 모양에서 파서와 같은 함수(notes.ts noteRefMark)로 재구성
@@ -353,7 +389,8 @@ export function resolveParagraphMappings(blocks: IRBlock[], scans: SectionScan[]
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i]
     if ((b.type !== "paragraph" && b.type !== "heading") || !b.text) continue
-    if (pageText.has(i)) { result.set(i, {}); continue }
+    const page = pageText.get(i)
+    if (page) { result.set(i, { pageText: page }); continue }
 
     // 첨자 태그는 파서 표기(원문 hp:t 엔 없다)라 떼고 맞댄다 — 종전엔 위첨자가 든 문단은 늘 매핑에 실패해 원문 글 찾기로 갔다
     const text = noScriptTags(b.text)
@@ -380,6 +417,26 @@ export function resolveParagraphMappings(blocks: IRBlock[], scans: SectionScan[]
     result.set(i, occ < list.length ? { para: list[occ], prefixStripped, noteMarks } : {})
   }
   return result
+}
+
+/**
+ * 파서가 본문 앞·뒤에 옮겨 낸 머리말·꼬리말 블록(HWPX applyPageText·HWP5 headerBlocks). 파서는 같은 글의 머리말을 한 번만, 문서
+ * 순서로 내므로 원문 머리말 글 목록(중복 뺌)을 차례로 맞대 앞에서부터, 꼬리말은 뒤에서부터 짝을 찾는다. 맞는 글이 없는 항목은
+ * 파서가 내지 않은 것(쪽 번호뿐인 머리말 등)이라 건너뛴다. 머리말 수만큼만 세므로 같은 글의 본문 문단이 바로 이어져도 본문으로 남는다.
+ * (detectHwpxHeadings 가 머리말 블록을 heading 으로 바꿀 수 있어 heading 도 본다)
+ */
+export function pageTextBlocks(blocks: IRBlock[], headerTexts: string[], footerTexts: string[]): Map<number, "header" | "footer"> {
+  const out = new Map<number, "header" | "footer">()
+  const list = (texts: string[]) => [...new Set(texts.map(normForMatch).filter(Boolean))]
+  const keyOf = (i: number): string | null => {
+    const b = blocks[i]
+    return b && (b.type === "paragraph" || b.type === "heading") && b.text ? normForMatch(b.text) : null
+  }
+  const heads = list(headerTexts)
+  for (let i = 0, k = 0; k < heads.length && keyOf(i) !== null; k++) if (keyOf(i) === heads[k]) out.set(i++, "header")
+  const feet = list(footerTexts)
+  for (let i = blocks.length - 1, k = feet.length - 1; k >= 0 && i >= 0 && !out.has(i) && keyOf(i) !== null; k--) if (keyOf(i) === feet[k]) out.set(i--, "footer")
+  return out
 }
 
 /** 구역 첫 secPr 의 footNotePr/endNotePr > autoNumFormat — 파서 notes.readSectionNoteFormats 의 정규식판 */
@@ -469,9 +526,73 @@ interface PatchCtx {
   /** 행 추가 복제 행 테두리 고침 (table-rows) */
   borders?: BorderVariants
   /** 원본 유닛별 글 열쇠(공백 뺀 평문, 글 유닛만) — 글로 찾아 고치기의 등장 순번 */
-  unitKeys?: string[]
+  unitKeys: string[]
+  /** 원본 유닛: 글로 찾아 고칠 범위(앞뒤로 원문 자리를 아는 유닛 사이) */
+  origUnits: OrigUnit[]
+  /** 글로 찾아 고치기 대상 문단 전부 (문서 순서, 처음 쓸 때 만든다) */
+  allParas?: ScanParagraph[]
   /** header 글자 모양 책 — 새 글을 마크다운 서식대로 넣을 때 서식만 다른 글자 모양 (header 를 못 읽으면 없음) */
   charBook?: CharPrBook
+}
+
+/** 원본 유닛의 원문 자리 [섹션, XML 위치, 안쪽 마지막 위치(표)]: 문단 매핑·표 서수로 짚은 유닛만 */
+function unitPos(u: OrigUnit, ctx: PatchCtx): UnitPos | undefined {
+  const b = ctx.origBlocks[u.blockIdx]
+  if (b?.type === "table" && b.table) {
+    if (ctx.obTableOrdinals.size !== ctx.scanTables.length) return undefined
+    const o = ctx.obTableOrdinals.get(u.blockIdx)
+    const t = o !== undefined ? ctx.scanTables[o] : undefined
+    const end = t ? findElementEnd(ctx.scans[t.sectionIndex].xml, t.start) : -1
+    return t && [t.sectionIndex, t.start, end > t.start ? end - 1 : t.start]
+  }
+  const p = ctx.paraMap.get(u.blockIdx)?.para
+  return p && [p.sectionIndex, p.start]
+}
+
+/** 유닛의 원문 자리 [섹션, 시작 위치, 안쪽 마지막 위치]: 셋째 값은 표처럼 안에 문단을 품은 블록만 (앞 경계로 쓸 때 그 안을 뺀다) */
+export type UnitPos = [number, number, number?]
+
+/**
+ * 좌표로 못 고친 유닛을 글로 찾을 범위: 앞뒤로 원문 자리를 아는 가장 가까운 유닛(같은 블록 제외) 사이의 문단. 종전엔 문서 전체에서
+ * 찾아 같은 글이 든 다른 표 칸·머리말을 고쳤다(글자처럼 놓은 표 앞 글, 48차 리뷰). 앞 경계가 표면 그 표의 칸은 범위 밖이다.
+ * 머리말·꼬리말 블록은 머리말·꼬리말 문단에서만, 본문 유닛은 그 밖에서만 찾는다. occ·total 은 그 사이 유닛 가운데 같은 글의
+ * 순번·수 (IR 순서 = 문서 순서인 구간)
+ */
+export function fallbackScope<P extends { sectionIndex: number; pageText?: "header" | "footer" }>(
+  oi: number, units: OrigUnit[], keys: string[], paras: P[], at: (p: P) => number,
+  posOf: (u: OrigUnit) => UnitPos | undefined, pageOf: (u: OrigUnit) => "header" | "footer" | undefined,
+): { scope: P[]; occ: number; total: number } {
+  const page = pageOf(units[oi])
+  if (page) {
+    const same = units.flatMap((u, i) => (pageOf(u) === page && keys[i] === keys[oi] ? [i] : []))
+    return { scope: paras.filter(p => p.pageText === page), occ: same.indexOf(oi), total: same.length }
+  }
+  const block = units[oi].blockIdx
+  let lo = oi - 1, hi = oi + 1
+  let prev: UnitPos | undefined, to: UnitPos | undefined
+  for (; lo >= 0; lo--) if (units[lo].blockIdx !== block && (prev = posOf(units[lo]))) break
+  for (; hi < units.length; hi++) if (units[hi].blockIdx !== block && (to = posOf(units[hi]))) break
+  const from: UnitPos | undefined = prev && [prev[0], prev[2] ?? prev[1]]
+  // paras 는 [섹션, 위치] 오름차순이라 경계는 이분 탐색
+  const first = (pos: UnitPos | undefined, strict: boolean): number => {
+    if (!pos) return strict ? 0 : paras.length
+    let a = 0, b = paras.length
+    while (a < b) {
+      const mid = (a + b) >> 1
+      const p = paras[mid], s = p.sectionIndex - pos[0] || at(p) - pos[1]
+      if (s < 0 || (strict && s === 0)) a = mid + 1
+      else b = mid
+    }
+    return a
+  }
+  const scope = paras.slice(first(from, true), first(to, false)).filter(p => !p.pageText)
+  let occ = 0, total = 0
+  for (let i = lo + 1; i < hi; i++) {
+    if (keys[i] !== keys[oi] || pageOf(units[i])) continue
+    total++
+    if (i < oi) occ++
+  }
+  return { scope, occ, total }
 }
 
 /** 글로 찾아 고치기용 평문(줄은 "\n") — 강조 표지·첨자 태그·그림 줄을 걷는다 (원문 hp:t 에 없는 표기) */
@@ -497,6 +618,23 @@ export function tableUnitCells(u: MdUnit): string[][] | null {
   return null
 }
 
+/** 중첩표·그림이 든 칸 중 그 안이 바뀐 칸 — tableUnitCells 는 이 부분을 걷어내 글 찾기 경로에 보이지 않으므로 따로 보고한다 (#287) */
+export function hiddenCellEdits(orig: MdUnit, edited: MdUnit): Array<{ before: string; after: string }> {
+  if (orig.kind !== "html-table" || edited.kind !== "html-table") return []
+  const o = parseHtmlTable(orig.raw), e = parseHtmlTable(edited.raw)
+  if (!o || !e) return []
+  const out: Array<{ before: string; after: string }> = []
+  o.forEach((r, i) => r.cells.forEach((c, j) => {
+    const ec = e[i]?.cells[j]
+    if (!ec || c.inner === ec.inner || !/<(?:table|img)[\s>]/i.test(c.inner)) return
+    // 보이는 칸 글이 바뀐 칸은 글 찾기 경로가 이미 다루거나 보고한다
+    if (htmlCellInnerToLines(c.inner).lines.join("\n") !== htmlCellInnerToLines(ec.inner).lines.join("\n")) return
+    out.push({ before: c.inner, after: ec.inner })
+  }))
+  return out
+}
+export const HIDDEN_CELL_SKIP = "중첩표·그림이 든 칸은 이 경로로 고치지 못함. 이 칸만 미적용"
+
 /**
  * 변경 유닛 처리 — 좌표 경로(handleModifiedUnit)가 한 건도 못 고쳤으면 그 경로의 splice·건너뜀을 되돌리고
  * 원문 글을 문단에서 찾아 고친다(text-fallback). 서식은 원문 문단·칸 그대로다
@@ -508,25 +646,29 @@ function modifyUnit(oi: number, orig: OrigUnit, edited: MdUnit, ctx: PatchCtx): 
   const fresh = ctx.skipped.slice(skipSnap)
   if (n > 0 || fresh.length === 0 || fresh.every(s => s.partial)) return n
   if (orig.kind === "separator" || orig.kind === "image" || orig.kind !== edited.kind) return n
+  // 첨자를 바꾼 편집은 글 찾기가 태그를 걷고 평문으로 써 "10<sup>4</sup>" 가 "104" 가 된다: 좌표 경로의 건너뜀을 그대로 둔다
+  if (scriptSpans(orig.raw) !== scriptSpans(edited.raw)) return n
   const removed = ctx.sectionSplices.map((s, i) => s.splice(snap[i]))
   const block = ctx.origBlocks[orig.blockIdx]
   let applied = 0
   let failed: Array<{ before: string; after: string }> = []
+  let hidden: Array<{ before: string; after: string }> = []
+  // 글로 찾을 범위: 앞뒤로 자리를 아는 원문 블록 사이 (문서 전체에서 찾으면 같은 글의 다른 칸·머리말을 고친다)
+  ctx.allParas ??= ctx.scans.flatMap(s => sectionParagraphs(s))
+  const range = fallbackScope(oi, ctx.origUnits, ctx.unitKeys, ctx.allParas, p => p.start,
+    u => unitPos(u, ctx), u => ctx.paraMap.get(u.blockIdx)?.pageText)
   if (orig.kind === "text") {
     const origPlain = fallbackPlain(orig.raw, block)
-    const keys = ctx.unitKeys ?? []
-    const k = keys[oi] ?? ""
-    let occ = 0, total = 0
-    keys.forEach((x, i) => { if (x === k) { total++; if (i < oi) occ++ } })
-    if (fallbackTextEdit(ctx, origPlain, fallbackPlain(edited.raw, block), occ, Math.max(total, 1))) applied = 1
+    if (fallbackTextEdit(ctx, origPlain, fallbackPlain(edited.raw, block), range.occ, Math.max(range.total, 1), range.scope)) applied = 1
   } else {
     const o = tableUnitCells(orig), e = tableUnitCells(edited)
     if (o && e && o.length === e.length && o.every((r, i) => r.length === e[i].length)
       && o.every((r, i) => r.every((c, j) => !c.startsWith("\u0000") || c === e[i][j]))) {
       const ordinal = ctx.obTableOrdinals.size === ctx.scanTables.length ? ctx.obTableOrdinals.get(orig.blockIdx) : undefined
-      const r = fallbackTableEdits(ctx, ordinal !== undefined ? ctx.scanTables[ordinal] : undefined, o, e)
+      const r = fallbackTableEdits(ctx, ordinal !== undefined ? ctx.scanTables[ordinal] : undefined, o, e, range.scope)
       applied = r.applied
       failed = r.failed
+      hidden = hiddenCellEdits(orig, edited)
     }
   }
   if (applied === 0) {
@@ -535,6 +677,7 @@ function modifyUnit(oi: number, orig: OrigUnit, edited: MdUnit, ctx: PatchCtx): 
   }
   ctx.skipped.length = skipSnap
   for (const f of failed) ctx.skipped.push({ reason: "표 칸 위치를 찾지 못함 — 이 칸만 미적용", before: summarize(f.before), after: summarize(f.after) })
+  for (const f of hidden) ctx.skipped.push({ reason: HIDDEN_CELL_SKIP, before: summarize(f.before), after: summarize(f.after) })
   return applied
 }
 
@@ -624,6 +767,7 @@ function convertParagraphToTable(
     cellParaPrId: 0,
     cellCharPrId: 0,
     tableId: ti.nextId++,
+    charPrFor: cellCharPrFor(ctx.charBook),
   })
 
   ctx.sectionSplices[para.sectionIndex].push({ start: para.start, end: pEnd, replacement: tableXml })
@@ -631,7 +775,12 @@ function convertParagraphToTable(
 }
 
 /** 추가된 GFM 표 → 표 문단 XML (문단→표 변환과 같은 빌더·셀 테두리) — 못 만들면 사유 */
-function newTableParagraph(edited: MdUnit, outerParaPrId: number, ti: TableInsertState | undefined): string | { reason: string } {
+/** 새 표 칸 글의 서식 비트 → 칸 기본 글자 모양(0)에서 그 비트만 다른 글자 모양 (header 책이 없으면 표지만 걷고 평문) */
+function cellCharPrFor(book: CharPrBook | undefined): (flags: number) => string | undefined {
+  return flags => book?.variant("0", flags)
+}
+
+function newTableParagraph(edited: MdUnit, outerParaPrId: number, ti: TableInsertState | undefined, book?: CharPrBook): string | { reason: string } {
   if (!ti) return { reason: "표 추가 불가 — header 엔트리(borderFills) 해석 실패" }
   const rows = parseGfmTable(edited.lines)
   if (rows.length === 0 || rows.every(r => r.length === 0)) return { reason: "표 내용이 비어 있음" }
@@ -641,7 +790,7 @@ function newTableParagraph(edited: MdUnit, outerParaPrId: number, ti: TableInser
     ti.borderFillId = inj.borderFillId
     ti.headerSplices.push(...inj.headerSplices)
   }
-  return buildTableParagraphXml(rows, { borderFillId: ti.borderFillId, outerParaPrId, cellParaPrId: 0, cellCharPrId: 0, tableId: ti.nextId++ })
+  return buildTableParagraphXml(rows, { borderFillId: ti.borderFillId, outerParaPrId, cellParaPrId: 0, cellCharPrId: 0, tableId: ti.nextId++, charPrFor: cellCharPrFor(book) })
 }
 
 // ── 문단 ──
@@ -792,10 +941,10 @@ function textUnitInline(raw: string, block: IRBlock, sep = " "): string {
   if (block.type === "heading" || (block.text && /^\[별표\s*\d+/.test(sanitizeText(block.text)))) {
     text = text.replace(/^#{1,6}\s+/, "")
   }
-  // 링크 — 원본이 href 블록일 때 표시 텍스트만
+  // 링크: 원본이 href 블록일 때 표시 텍스트만 (라벨의 문자 참조 &#91;·&#93; 는 [·] 로)
   if (block.href) {
     const linkMatch = text.match(/^\[([\s\S]*)\]\([^)]*\)$/)
-    if (linkMatch) text = linkMatch[1]
+    if (linkMatch) text = unescapeLinkLabel(linkMatch[1])
   }
   // *(...관련)* 이탤릭 래핑
   if (/^\*[^*][\s\S]*\*$/.test(text) && block.text && /^\([^)]*조[^)]*관련\)$/.test(sanitizeText(block.text))) {
@@ -808,12 +957,18 @@ function textUnitInline(raw: string, block: IRBlock, sep = " "): string {
 
 /** 유닛 목록 diff → DiffResult (검증 리포트용) */
 export function diffUnitLists(a: MdUnit[], b: MdUnit[]): DiffResult {
-  const pairs = alignUnits(a.map(u => looseRaw(u.raw)), b.map(u => looseRaw(u.raw)))
+  // 다시 읽은 표에는 생략했던 끝 파이프가 붙는다. 셀 안의 이스케이프한 파이프는 그대로 비교한다.
+  const comparable = (u: MdUnit) => {
+    const raw = looseRaw(u.raw)
+    return u.kind === "gfm-table" ? raw.split("\n").map(l => l.trimEnd().replace(/(?<!\\)\|$/, "").trimEnd()).join("\n") : raw
+  }
+  const left = a.map(comparable), right = b.map(comparable)
+  const pairs = alignUnits(left, right)
   const stats = { added: 0, removed: 0, modified: 0, unchanged: 0 }
   const diffs: BlockDiff[] = []
   for (const [ai, bi] of pairs) {
     if (ai !== null && bi !== null) {
-      if (looseRaw(a[ai].raw) === looseRaw(b[bi].raw)) { stats.unchanged++; continue }
+      if (left[ai] === right[bi]) { stats.unchanged++; continue }
       stats.modified++
       diffs.push({ type: "modified", before: unitToBlock(a[ai]), after: unitToBlock(b[bi]), similarity: normalizedSimilarity(a[ai].raw, b[bi].raw) })
     } else if (ai !== null) {
@@ -843,7 +998,7 @@ function u8ToArrayBuffer(u8: Uint8Array): ArrayBuffer {
 }
 
 /** header.xml ZIP 엔트리 경로 해석 — 대부분 Contents/header.xml, manifest/스캔 fallback */
-async function resolveHeaderEntryName(zip: JSZip): Promise<string | null> {
+export async function resolveHeaderEntryName(zip: JSZip): Promise<string | null> {
   for (const p of ["Contents/header.xml", "header.xml"]) {
     if (zip.file(p)) return p
   }

@@ -1,9 +1,29 @@
 /** kordoc CLI 명령 — 렌더 — render·crop·tables·render-worker */
 
-import { readFileSync, writeFileSync, mkdirSync } from "fs"
+import { writeFileSync, mkdirSync } from "fs"
 import { dirname, resolve } from "path"
 import { VERSION, toArrayBuffer, sanitizeError, KordocError } from "../utils.js"
+import { readInputFile } from "../shared/input-file.js"
 import type { Command } from "commander"
+import { createOutputGuard } from "./output-path.js"
+
+// 옵션 값은 렌더 전에 옵션 이름을 적어 거절한다. 종전엔 --max-width abc·0·-100 이 래스터에서 "문서 처리 중 오류" 로만 끝났고,
+// --padding -5000 은 1×1 화소 조각을 썼고, --reflow-mode charall(오타)은 말없이 keep 으로 돌았다
+function maxWidthOption(v: unknown): number | undefined {
+  if (v === undefined) return undefined
+  const n = Number(v)
+  if (!/^\d+$/.test(String(v)) || !Number.isSafeInteger(n) || n < 1) throw new KordocError(`--max-width 는 1 이상의 정수(px)여야 합니다: ${v}`)
+  return n
+}
+function paddingOption(v: unknown): number {
+  const n = Number(v)
+  if (String(v).trim() === "" || !Number.isFinite(n) || n < 0) throw new KordocError(`--padding 은 0 이상의 수(pt)여야 합니다: ${v}`)
+  return n
+}
+function reflowModeOption(v: unknown): "keep" | "charAll" {
+  if (v !== "keep" && v !== "charAll") throw new KordocError(`--reflow-mode 는 keep|charAll 중 하나: ${v}`)
+  return v
+}
 
 export function registerRenderCommands(program: Command): void {
   program
@@ -31,15 +51,18 @@ export function registerRenderCommands(program: Command): void {
         const fmt: string = opts.format ?? (rootOpts.format && rootOpts.format !== "markdown" ? rootOpts.format : "svg")
         const pages: string | undefined = opts.pages ?? rootOpts.pages
         if (!["svg", "html", "png", "jpeg", "pdf"].includes(fmt)) throw new KordocError(`--format 은 svg|html|png|jpeg|pdf 중 하나: ${fmt}`)
+        const maxWidthPx = maxWidthOption(opts.maxWidth), reflowMode = reflowModeOption(opts.reflowMode)
         const highlights = opts.highlight ? String(opts.highlight).split(",") : undefined
         const absPath = resolve(file)
         const stem = file.replace(/\.hwpx?$/i, "")
         if (fmt === "svg" && !outDir && !pages && !/\.hwp$/i.test(absPath)) {
           // 종전 동작(HWPX) — 전체 페이지 세로 스택 SVG 한 파일. HWP5 는 통합 렌더러(페이지별)
-          const { renderHwpxToSvg } = await import("../render/index.js")
-          const buffer = readFileSync(absPath)
-          const result = await renderHwpxToSvg(toArrayBuffer(buffer), { highlights, reflow: opts.reflow, reflowMode: opts.reflowMode, password: rootOpts.password })
           const outPath = resolve(output ?? stem + ".svg")
+          // -o 가 입력 자신(또는 그 별칭)이면 쓰지 않는다: 종전엔 원본 HWPX 를 SVG 글로 덮었다
+          createOutputGuard([absPath])([outPath])
+          const { renderHwpxToSvg } = await import("../render/index.js")
+          const buffer = await readInputFile(absPath)
+          const result = await renderHwpxToSvg(toArrayBuffer(buffer), { highlights, reflow: opts.reflow, reflowMode, password: rootOpts.password })
           mkdirSync(dirname(outPath), { recursive: true })
           writeFileSync(outPath, result.svg, "utf-8")
           if (!silent) {
@@ -50,24 +73,27 @@ export function registerRenderCommands(program: Command): void {
         }
         const { renderDocument } = await import("../render/index.js")
         const { scene, assets } = await renderDocument(absPath, {
-          format: fmt as "svg" | "html" | "png" | "jpeg" | "pdf", pages, highlights, reflow: opts.reflow, reflowMode: opts.reflowMode,
-          maxWidthPx: opts.maxWidth ? Number(opts.maxWidth) : undefined, title: opts.title, browserExecutablePath: opts.browser, password: rootOpts.password,
+          format: fmt as "svg" | "html" | "png" | "jpeg" | "pdf", pages, highlights, reflow: opts.reflow, reflowMode,
+          maxWidthPx, title: opts.title, browserExecutablePath: opts.browser, password: rootOpts.password,
         })
         const ext = fmt === "jpeg" ? "jpg" : fmt
         const written: string[] = []
         if (fmt === "html" || fmt === "pdf" || (assets.length === 1 && !outDir)) {
           const outPath = resolve(output ?? stem + "." + ext)
+          createOutputGuard([absPath])([outPath])
           mkdirSync(dirname(outPath), { recursive: true })
           writeFileSync(outPath, assets[0].data)
           written.push(outPath)
         } else {
           if (!outDir) throw new KordocError(`페이지 ${assets.length}장 산출은 --out-dir 이 필요합니다 (한 쪽만 내려면 --pages 로 선택)`)
+          const outPaths = assets.map(a => resolve(outDir, `page_${String(a.page).padStart(3, "0")}.${ext}`))
+          // 쓰기 전에 모든 쪽 파일을 함께 본다 (하나라도 입력이면 아무것도 쓰지 않는다)
+          createOutputGuard([absPath])(outPaths)
           mkdirSync(resolve(outDir), { recursive: true })
-          for (const a of assets) {
-            const outPath = resolve(outDir, `page_${String(a.page).padStart(3, "0")}.${ext}`)
-            writeFileSync(outPath, a.data)
-            written.push(outPath)
-          }
+          assets.forEach((a, i) => {
+            writeFileSync(outPaths[i], a.data)
+            written.push(outPaths[i])
+          })
         }
         if (!silent) {
           process.stderr.write(`[kordoc] 렌더 ${fmt} (${scene.pages.length}페이지 중 ${assets.length}건, 텍스트 ${scene.stats.texts}·이미지 ${scene.stats.images}·표 ${scene.stats.tables}·도형 ${scene.stats.shapes}) → ${written.length === 1 ? written[0] : resolve(outDir!)}\n`)
@@ -104,16 +130,20 @@ export function registerRenderCommands(program: Command): void {
         if (!outDir) throw new KordocError("--out-dir 이 필요합니다 (crop 은 파일 여러 개를 냅니다)")
         const types = String(opts.target).split(",").map((t: string) => t.trim()).filter(Boolean)
         for (const t of types) if (!["table", "image", "paragraph", "shape"].includes(t)) throw new KordocError(`--target 유형 오류: ${t}`)
+        const paddingPt = paddingOption(opts.padding), maxWidthPx = maxWidthOption(opts.maxWidth), reflowMode = reflowModeOption(opts.reflowMode)
         const { extractRenderedRegions } = await import("../render/index.js")
         const regions = await extractRenderedRegions(resolve(file), {
           types: types as Array<"table" | "image" | "paragraph" | "shape">, format: fmt as "png" | "jpeg", pages,
-          paddingPt: Number(opts.padding) || 0, maxWidthPx: opts.maxWidth ? Number(opts.maxWidth) : undefined, reflow: opts.reflow, reflowMode: opts.reflowMode,
+          paddingPt, maxWidthPx, reflow: opts.reflow, reflowMode,
         })
         const dir = resolve(outDir)
-        mkdirSync(dir, { recursive: true })
         const ext = fmt === "jpeg" ? "jpg" : "png"
+        const cropName = (r: typeof regions[number]): string => `${r.region.id.replace("-", "_")}_page_${String(r.page).padStart(3, "0")}.${ext}`
+        // 자른 그림·regions.json 이 입력(또는 그 별칭)이면 아무것도 쓰지 않는다
+        createOutputGuard([file])([...regions.map(r => resolve(dir, cropName(r))), resolve(dir, "regions.json")])
+        mkdirSync(dir, { recursive: true })
         const manifest = regions.map(r => {
-          const name = `${r.region.id.replace("-", "_")}_page_${String(r.page).padStart(3, "0")}.${ext}`
+          const name = cropName(r)
           writeFileSync(resolve(dir, name), r.data)
           return { file: name, id: r.region.id, type: r.region.type, sourceId: r.region.sourceId, parentId: r.region.parentId, page: r.page, bbox: r.bbox, widthPx: r.widthPx, heightPx: r.heightPx }
         })
@@ -147,14 +177,28 @@ export function registerRenderCommands(program: Command): void {
         if (policy !== "none" && !outDir) throw new KordocError("--visual 은 crop 파일을 내므로 --out-dir 이 필요합니다")
         const cropFmt = String(opts.cropFormat)
         if (!["png", "jpeg"].includes(cropFmt)) throw new KordocError(`--crop-format 은 png|jpeg: ${cropFmt}`)
+        const paddingPt = paddingOption(opts.padding)
         const { extractTables } = await import("../table/visual.js")
-        const tables = await extractTables(resolve(file), { policy: policy as "none" | "non-tabular" | "non-tabular-and-uncertain" | "all", format: cropFmt as "png" | "jpeg", paddingPt: Number(opts.padding) || 0 })
+        const tables = await extractTables(resolve(file), { policy: policy as "none" | "non-tabular" | "non-tabular-and-uncertain" | "all", format: cropFmt as "png" | "jpeg", paddingPt })
         const dir = outDir ? resolve(outDir) : undefined
-        if (dir) mkdirSync(dir, { recursive: true })
         const ext = cropFmt === "jpeg" ? "jpg" : "png"
-        const report = tables.map(t => {
-          const crops = t.crops.map(c => {
-            const name = `${t.id.replace(/[^\w.-]/g, "_")}_page_${String(c.page).padStart(3, "0")}.${ext}`
+        // 같은 id 를 여러 표가 쓰는 문서(hp:tbl id 가 모두 "0")는 이름이 겹친다: 뒤 조각에 _2·_3 을 붙인다(MCP extract_tables 와 같은 규칙).
+        // 종전엔 같은 쪽 표 셋이 한 파일에 차례로 덮어써져 tables.json 의 두 표가 남의 조각을 가리켰다
+        const used = new Set<string>()
+        const names = tables.map(t => t.crops.map(c => {
+          const id = t.id.replace(/[^\w.-]/g, "_"), page = `_page_${String(c.page).padStart(3, "0")}.${ext}`
+          let name = `${id}${page}`
+          for (let n = 2; used.has(name); n++) name = `${id}_${n}${page}`
+          used.add(name)
+          return name
+        }))
+        const jsonPath = output ? resolve(output) : dir ? resolve(dir, "tables.json") : undefined
+        // JSON·자른 그림이 입력(또는 그 별칭)이면 아무것도 쓰지 않는다: 종전엔 -o 입력이면 원본을 JSON 으로 덮었다
+        createOutputGuard([file])([...(jsonPath ? [jsonPath] : []), ...(dir ? names.flat().map(n => resolve(dir, n)) : [])])
+        if (dir) mkdirSync(dir, { recursive: true })
+        const report = tables.map((t, ti) => {
+          const crops = t.crops.map((c, ci) => {
+            const name = names[ti][ci]
             if (dir) writeFileSync(resolve(dir, name), c.data)
             return { file: dir ? name : undefined, page: c.page, bbox: c.bbox }
           })
@@ -165,7 +209,6 @@ export function registerRenderCommands(program: Command): void {
           }
         })
         const json = JSON.stringify(report, null, 2)
-        const jsonPath = output ? resolve(output) : dir ? resolve(dir, "tables.json") : undefined
         if (jsonPath) { mkdirSync(dirname(jsonPath), { recursive: true }); writeFileSync(jsonPath, json + "\n") }
         else process.stdout.write(json + "\n")
         if (!silent) {
@@ -186,27 +229,30 @@ export function registerRenderCommands(program: Command): void {
       //  요청 {"id":1,"file":"a.hwpx","out":"a.svg","reflow":true,"highlight":["term"]}
       //  응답 {"id":1,"ok":true,"out":"a.svg","width":..,"height":..,"pageCount":..,"stats":{..},"warnings":[..]}
       //  {"cmd":"quit"} 로 종료. 모듈은 최초 1회만 로드 → 이후 요청은 콜드스타트 없음.
-      const { createInterface } = await import("node:readline")
-      const rl = createInterface({ input: process.stdin })
+      const { renderHwpxToSvg } = await import("../render/index.js")
+      // 요청 한 줄 상한은 parse-worker protocol 2 와 같다: 종전 readline 은 줄바꿈 없는 입력을 끝없이 모아 워커 메모리가 입력만큼 늘었다
+      const { readLines, DEFAULT_MAX_REQUEST_BYTES } = await import("./parse-worker-v2.js")
       const write = (o: unknown): void => void process.stdout.write(JSON.stringify(o) + "\n")
       write({ ready: true, version: VERSION })
-      for await (const line of rl) {
-        const t = line.trim()
+      for await (const { line, tooLarge } of readLines(process.stdin, DEFAULT_MAX_REQUEST_BYTES)) {
+        if (tooLarge) { write({ ok: false, error: `요청이 상한(${DEFAULT_MAX_REQUEST_BYTES}바이트)을 넘습니다` }); continue }
+        const t = line!.trim()
         if (!t) continue
         let req: { id?: number; cmd?: string; file?: string; out?: string; reflow?: boolean; reflowMode?: string; highlight?: string[] }
         // 비JSON 라인도 응답은 낸다 — 무음 삼킴이면 id 대기 클라이언트가 영구 행
         try { req = JSON.parse(t) } catch { write({ ok: false, error: "잘못된 JSON 라인" }); continue }
         if (req === null || typeof req !== "object") { write({ ok: false, error: "JSON 객체가 아닙니다" }); continue }
-        if (req.cmd === "quit") { rl.close(); break }
+        if (req.cmd === "quit") break
         const id = req.id
         try {
           if (!req.file || !req.out) throw new Error("file·out 필수")
-          const buffer = readFileSync(resolve(req.file))
-          const { renderHwpxToSvg } = await import("../render/svg-render.js")
+          // out 이 file 자신(또는 그 별칭)이면 렌더하기 전에 거절한다: 종전엔 원본 HWPX 를 SVG 로 덮었다
+          const outPath = resolve(req.out)
+          createOutputGuard([req.file])([outPath])
+          const buffer = await readInputFile(resolve(req.file))
           const result = await renderHwpxToSvg(toArrayBuffer(buffer), {
             highlights: req.highlight, reflow: req.reflow, reflowMode: req.reflowMode as "keep" | "charAll" | undefined,
           })
-          const outPath = resolve(req.out)
           mkdirSync(dirname(outPath), { recursive: true })
           writeFileSync(outPath, result.svg, "utf-8")
           write({ id, ok: true, out: outPath, width: result.width, height: result.height, pageCount: result.pageCount, stats: result.stats, warnings: result.warnings })

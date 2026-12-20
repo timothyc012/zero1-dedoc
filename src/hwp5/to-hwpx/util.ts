@@ -98,20 +98,29 @@ export const BORDER_WIDTHS = ["0.1 mm", "0.12 mm", "0.15 mm", "0.2 mm", "0.25 mm
 export const NUM_FORMATS = ["DIGIT", "CIRCLED_DIGIT", "ROMAN_CAPITAL", "ROMAN_SMALL", "LATIN_CAPITAL", "LATIN_SMALL", "CIRCLED_LATIN_CAPITAL",
   "CIRCLED_LATIN_SMALL", "HANGUL_SYLLABLE", "CIRCLED_HANGUL_SYLLABLE", "HANGUL_JAMO", "CIRCLED_HANGUL_JAMO", "HANGUL_PHONETIC",
   "IDEOGRAPH", "CIRCLED_IDEOGRAPH", "DECAGON_CIRCLE", "DECAGON_CIRCLE_HANJA"] as const
+/** 각주·미주·자동 번호 모양(autoNumFormat). 표 134 의 주석 전용 0x80(4가지 문자 차례로 반복)·0x81(사용자 지정 문자 반복)은 SYMBOL·USER_CHAR */
+export const noteNumFormat = (code: number): string => (code === 0x80 ? "SYMBOL" : code === 0x81 ? "USER_CHAR" : pick(NUM_FORMATS, code))
 
 export type Param = number | string | number[] | ParamSet
 export interface ParamSet { [id: number]: Param }
 
+/** 묶음 안 묶음 깊이 상한: 넘으면 거기서 읽기를 멈춘다(묶음 10만 겹이 호출 스택을 넘겼다). 쓰는 묶음은 3겹 안이다 */
+const MAX_PARAM_DEPTH = 16
+
 /** 매개변수 묶음(CTRL_DATA) — 묶음 id(WORD)·항목 수(DWORD), 항목마다 id(WORD)·종류(WORD)·값. 묶음 안 묶음(0x8000)·배열(0x8001: 개수 WORD·0·종류+값)은 펼친다 */
-export function readParamSet(d: Buffer, at: { o: number }): ParamSet {
+export function readParamSet(d: Buffer, at: { o: number }, depth = 0): ParamSet {
   const set: ParamSet = {}
+  // 값 머리가 레코드 끝에서 잘린 항목이나 깊이 상한을 넘는 묶음에서는 읽기를 멈추고 그때까지 읽은 항목을 돌려준다
+  if (depth > MAX_PARAM_DEPTH) { at.o = d.length; return set }
   if (at.o + 6 > d.length) return set
   const n = d.readUInt32LE(at.o + 2)
   at.o += 6
   for (let i = 0; i < n && at.o + 4 <= d.length; i++) {
     const id = d.readUInt16LE(at.o), type = d.readUInt16LE(at.o + 2)
     at.o += 4
-    if (type === 0x8000) set[id] = readParamSet(d, at)
+    const head = type === 0x8000 ? 0 : type === 0x8001 || type === 0x8002 || type === 1 ? 2 : 4
+    if (at.o + head > d.length) { at.o = d.length; break }
+    if (type === 0x8000) set[id] = readParamSet(d, at, depth + 1)
     else if (type === 0x8001) {
       const cnt = d.readUInt16LE(at.o), arr: number[] = []
       at.o += 4

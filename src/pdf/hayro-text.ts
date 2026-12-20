@@ -53,6 +53,20 @@ export interface HayroTextPage {
   fonts: string[]
   /** 글꼴 열쇠 → BaseFont */
   fontNames: Map<string, string>
+  /** 일 상한에 닿아 쪽 뒷부분(또는 주석·소프트 마스크)을 읽지 않았다 */
+  cut: boolean
+  /** MAX_GLYPH_TEXT 자를 넘어 자른 글리프 글(문자열 표 항목) 수 */
+  clippedGlyphTexts: number
+  /** 내용 스트림이 있는데 글자·경로·그림·폼을 하나도 얻지 못했다(엔진이 잘못된 연산자에서 해석을 멈춘 쪽 등) */
+  unread: boolean
+  /** 내용 스트림이 비었다(없거나, 압축 폭탄이라 풀지 않았거나) */
+  emptyContent: boolean
+  /** 엔진이 내용 스트림 하나(쪽·폼·주석)를 읽을 수 없는 피연산자·연산자에서 멈춰 뒷부분을 읽지 않았다 */
+  aborted: boolean
+  /** 이 쪽에서 처음 푼 스트림 가운데 풀린 크기 상한을 넘어 읽지 않은 것의 수 */
+  decodeLimits: number
+  /** 쪽 밖(또는 자리가 NaN)에 찍혀 버린 글자 수. 큰 cm·Tc 뒤 글은 보이는 자리에 없다 */
+  offPage: number
 }
 
 export interface HayroFontInfo { name: string; subtype: string; composite: boolean; differences: Array<[number, string]>; toUnicode: Array<[number, string]> }
@@ -88,11 +102,59 @@ function applyActualText(ev: ArrayLike<number> & { [i: number]: number }, strs: 
   }
 }
 
+/**
+ * 글리프 하나가 매기는 글의 상한(글자 수). ToUnicode 는 글리프 하나를 합자·결합 글자 몇 자로 매긴다(코퍼스 PDF 1,911개, 글리프 1,193만 개에서
+ * 여러 글자 매김은 최대 2자). 글리프 하나를 아주 긴 글로 매기면 그 글리프를 찍을 때마다 글이 불어 1.4KB PDF 가 4초 만에 RSS 3GB 를 넘었다
+ */
+export const MAX_GLYPH_TEXT = 32
+
+/**
+ * 사건열을 한 번 훑는다: 글리프가 가리키는 여러 글자 매김(문자열 표)을 앞 MAX_GLYPH_TEXT 자로 자르고(제자리, clipped 는 자른 문자열 수),
+ * /ActualText 묶음이 있나(hasActualText, 없으면 applyActualText 를 건너뛴다), 글자·경로·그림·폼 그리기가 하나라도 있나(hasDraw)를 센다
+ */
+function prepareEvents(ev: ArrayLike<number>, strs: string[]): { clipped: number; hasActualText: boolean; hasDraw: boolean } {
+  let clipped = 0
+  let hasActualText = false
+  let hasDraw = false
+  let seen: Set<number> | undefined
+  for (let i = 0; i < ev.length; i += eventLength(ev, i)) {
+    const t = ev[i]!
+    if (t === GLYPH) {
+      hasDraw = true
+      const cp = ev[i + 1]!
+      if (cp < 0) {
+        const k = -cp - 1
+        seen ??= new Set<number>()
+        if (!seen.has(k)) {
+          seen.add(k)
+          const s = strs[k]
+          if (s !== undefined && s.length > MAX_GLYPH_TEXT) {
+            const chars = Array.from(s)
+            if (chars.length > MAX_GLYPH_TEXT) {
+              strs[k] = chars.slice(0, MAX_GLYPH_TEXT).join("")
+              clipped++
+            }
+          }
+        }
+      }
+    } else if (t === MARK_BEGIN) {
+      if (ev[i + 3]) hasActualText = true
+    } else if (!hasDraw && (t === EV.PATH || t === EV.IMAGE || t === EV.XOBJECT || t === EV.FORM_BEGIN)) {
+      hasDraw = true
+    }
+  }
+  return { clipped, hasActualText, hasDraw }
+}
+
 /** 쪽(1부터)의 글 조각과 사건열 */
 export function hayroTextPage(doc: HayroDoc, pageNumber: number): HayroTextPage {
-  const { events, strings } = doc.events(pageNumber - 1)
-  applyActualText(events, strings)
-  return { ...buildItems(events, strings, doc.pageView(pageNumber - 1)), events, strings }
+  const { events, strings, cut, ops, aborted, decodeLimits } = doc.events(pageNumber - 1)
+  // /ActualText 로 바꾼 글(묶음 하나에 한 번씩 싣는다)은 자르지 않게 그 앞에서 자른다
+  const { clipped: clippedGlyphTexts, hasActualText, hasDraw } = prepareEvents(events, strings)
+  if (hasActualText) applyActualText(events, strings)
+  // 첫 연산자에서 멈춘 쪽은 센 일이 0 이어도 내용 스트림이 있다
+  return { ...buildItems(events, strings, doc.pageView(pageNumber - 1)), events, strings, cut, clippedGlyphTexts, unread: (ops > 0 || aborted) && !hasDraw,
+    emptyContent: ops === 0 && !aborted, aborted, decodeLimits }
 }
 
 /** 글꼴 열쇠(hy_객체번호_세대)의 사전 정보 */
@@ -101,7 +163,8 @@ export function hayroFontInfo(doc: HayroDoc, key: string): HayroFontInfo | null 
   return raw ? JSON.parse(raw) as HayroFontInfo : null
 }
 
-interface Item { str: string[]; t: number[]; fontName: string }
+/** gaps: 공백 글리프 없이 글자 틈만으로 낱말을 가른 자리마다 [str 순번, 틈 시작, 틈 끝](조각 시작에서 잰 진행 거리). tight: 낱말 안 글자 틈의 최댓값(글자 크기 배) */
+interface Item { str: string[]; t: number[]; fontName: string; gaps?: number[]; tight: number }
 
 /**
  * pdfjs textContentItem 의 값 가운데 조각을 끊어도(flush) 다음 조각을 열 때까지 남는 것 — 끝자리·폭·배율·높이·글자 크기·글꼴.
@@ -121,12 +184,26 @@ function unrotate(x: number, y: number, m: number[], lx: number, ly: number, pm:
   return [...inv(x, y, m), ...inv(lx, ly, pm)] as [number, number, number, number]
 }
 
+/** 글자 틈 자리를 낱말 순번으로: 조각 글은 뒤에서 공백·호환 문자가 정리돼도 낱말 수는 그대로다. at 은 [앞 낱말 수, 틈 시작, 틈 끝] 을 늘어놓은 것 */
+function wordGaps(str: string[], gaps: number[], tight: number): PdfTextItem["gaps"] {
+  const at: number[] = []
+  let words = 0, inWord = false, g = 0
+  for (let i = 0; i < str.length; i++) {
+    if (g < gaps.length && gaps[g] === i) { at.push(words, gaps[g + 1]!, gaps[g + 2]!); g += 3 }
+    for (const ch of str[i]!) { const space = !ch.trim(); if (!space && !inWord) words++; inWord = !space }
+  }
+  // 조각 끝 틈(뒤에 글자가 없다)은 가를 자리가 아니다
+  while (at.length && at[at.length - 3] === words) at.length -= 3
+  return { words, at, tight }
+}
+
 /** 글자 사건에서 pdf.js 셈 값이 시작하는 자리 — [시작 행렬 6, 끝자리 2, CTM a·b, Tlm a·b, 글자 크기, 폭, 폭 × Tz] (rust/hayro-pdf Pj::glyph) */
 const PJ = 16
 
 /** @param view pdfjs page.view [x0,y0,x1,y1] — 이 상자 밖에 찍히는 글자는 pdfjs 처럼 버린다(자리만 나아가고 조각·끝자리는 그대로) */
-function buildItems(ev: ArrayLike<number>, strs: string[], view: number[]): Omit<HayroTextPage, "events" | "strings"> {
+function buildItems(ev: ArrayLike<number>, strs: string[], view: number[]): Omit<HayroTextPage, "events" | "strings" | "cut" | "clippedGlyphTexts" | "unread" | "emptyContent" | "aborted" | "decodeLimits"> {
   const items: PdfTextItem[] = []
+  let offPage = 0
   const fonts: string[] = []
   const fontNames = new Map<string, string>()
   /** font 는 글꼴 열쇠(FONT_KEY 뒤에는 글꼴 사전 객체), res 는 Tf 의 자원 이름 — pdfjs 는 같은 이름·크기의 Tf 에서 조각을 끊지 않는다 */
@@ -143,6 +220,7 @@ function buildItems(ev: ArrayLike<number>, strs: string[], view: number[]): Omit
     tci.totalWidth += tci.width * tci.scale
     // pdfjs runBidiTransform — normalizeUnicode 로 합자(ﬁ ﬂ)·호환 문자를 풀고, bidi 로 오른쪽에서 왼쪽으로 쓰는 글자를 논리 순서로 되돌린다
     const it: PdfTextItem & { hasEOL?: boolean } = { str: bidi(normalizeUnicode(item.str.join(""))).str, transform: item.t, width: tci.totalWidth, height: tci.height, fontName: item.fontName }
+    if (item.gaps) it.gaps = wordGaps(item.str, item.gaps, item.tight)
     if (eol) it.hasEOL = true
     items.push(it)
     item = null
@@ -197,7 +275,10 @@ function buildItems(ev: ArrayLike<number>, strs: string[], view: number[]): Omit
     else if (type === GLYPH) {
       const cp = ev[i + 1]!
       // 유니코드 없음(cp 0)은 pdf.js 처럼 글자 코드를 글자로(크레이트 shadow.rs 의 폭 셈과 같게). 이 글자로 quality 가 NEEDS_OCR 을 판정한다
-      const u = cp === 0x110000 ? "\u0000" : cp > 0 ? String.fromCodePoint(cp) : cp < 0 ? strs[-cp - 1] ?? "" : String.fromCharCode(ev[i + 2]!)
+      let u = cp === 0x110000 ? "\u0000" : cp > 0 ? String.fromCodePoint(cp) : cp < 0 ? strs[-cp - 1] ?? "" : String.fromCharCode(ev[i + 2]!)
+      // Word 가 수학 글꼴의 보조 평면 글자(𝜇 U+1D707 등)를 낸 PDF 는 ToUnicode 에 글리프 하나를 같은 글자 두 번("𝜇𝜇")으로 적는다.
+      // 한 번만 낸다("10 𝜇𝜇L" → "10 𝜇L", ODL 122). pdf.js·pdftotext 는 두 번 낸다
+      if (u.length === 4 && u.codePointAt(0)! > 0xffff && u.slice(0, 2) === u.slice(2)) u = u.slice(0, 2)
       // 자리·배율은 pdf.js 셈 값(hayro 의 글 상태는 f32 라 끝자리가 다르다)
       const t = [ev[i + PJ]!, ev[i + PJ + 1]!, ev[i + PJ + 2]!, ev[i + PJ + 3]!, ev[i + PJ + 4]!, ev[i + PJ + 5]!]
       const x = t[4]!, y = t[5]!, endX = ev[i + PJ + 6]!, endY = ev[i + PJ + 7]!
@@ -215,8 +296,9 @@ function buildItems(ev: ArrayLike<number>, strs: string[], view: number[]): Omit
       if (cat?.[3]) continue
       // pdfjs isZeroWidthDiacritic — 결합 문자(\p{Mn})는 자리 비교 없이 지금 조각에 붙이고 폭은 0 이다(크레이트 Pj::glyph 도 나아가지 않는다)
       const diacritic = !!cat?.[2]
-      // pdfjs compareWithLastPosition 첫 검사 — 글자 폭은 텍스트 공간 값 그대로 더한다(pdfjs 와 같은 셈)
-      if (!diacritic && view.length === 4 && (x + sd < view[0]! || x > view[2]! || y < view[1]! || y > view[3]!)) continue
+      // pdfjs compareWithLastPosition 첫 검사: 글자 폭은 텍스트 공간 값 그대로 더한다(pdfjs 와 같은 셈).
+      // 자리가 NaN 인 글자(행렬에 무한대가 섞여 ∞ − ∞ 가 된 자리)도 쪽 밖으로 본다: 비교가 모두 거짓이라 그냥 두면 NaN 조각이 읽기 순서를 흐트러뜨린다
+      if (!diacritic && view.length === 4 && !(x + sd >= view[0]! && x <= view[2]! && y >= view[1]! && y <= view[3]!)) { offPage++; continue }
       // pdfjs compareWithLastPosition — 조각을 끊은 뒤에도 마지막 글자 끝자리(prevTransform)와 비교한다
       const prev = tci.prev
       if (!diacritic && prev && (x !== prev[4] || y !== prev[5])) {
@@ -231,9 +313,16 @@ function buildItems(ev: ArrayLike<number>, strs: string[], view: number[]): Omit
           if (advanceX <= o * (f * NOT_A_SPACE)) resetLastChars()
           if (advanceX <= o * (f * TRACKING)) {
             if (shouldAddWhitespace()) { resetLastChars(); flush(); pushWhitespace(Math.abs(advanceX)) }
-            else tci.width += advanceX
+            else { tci.width += advanceX; if (item && f) item.tight = Math.max(item.tight, o * advanceX / f) }
           } else if (o * (f * IN_FLOW_MIN) <= advanceX && advanceX <= o * (f * IN_FLOW_MAX)) {
-            if (item) { resetLastChars(); item.str.push(" ") }
+            if (item) {
+              // 가장 최근 글자는 lastPos 의 다음 자리에 있다(saveLastChar). 공백 글리프가 있던 자리는 친 공백이라 빼고 글자 틈만 적는다
+              if (last[(lastPos + 1) % 2] !== " ") {
+                const [sx] = unrotate(item.t[4]!, item.t[5]!, t, 0, 0, prev)
+                ;(item.gaps ??= []).push(item.str.length, lx - sx, px - sx)
+              }
+              resetLastChars(); item.str.push(" ")
+            }
             if (!item) { resetLastChars(); pushWhitespace(Math.abs(advanceX)) }
             else tci.width += advanceX
           } else {
@@ -244,7 +333,7 @@ function buildItems(ev: ArrayLike<number>, strs: string[], view: number[]): Omit
       }
       // pdfjs ensureTextContentItem — 조각을 열 때 자리·높이·배율·문턱(글자 크기)을 잡는다
       if (!item) {
-        item = { str: [], t, fontName: font ?? "" }
+        item = { str: [], t, fontName: font ?? "", tight: 0 }
         tci.fontName = item.fontName; tci.width = tci.totalWidth = 0; tci.height = Math.hypot(t[2]!, t[3]!); tci.scale = scale(); tci.fs = fs
       }
       tci.width += sdx
@@ -255,5 +344,5 @@ function buildItems(ev: ArrayLike<number>, strs: string[], view: number[]): Omit
     }
   }
   flush()
-  return { items, fonts, fontNames }
+  return { items, fonts, fontNames, offPage }
 }

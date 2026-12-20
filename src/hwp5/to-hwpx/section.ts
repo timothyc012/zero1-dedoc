@@ -6,10 +6,11 @@
  * 하이픈)은 hp:t 안 요소, 개체(표·그림·도형·수식)는 hp:t 와 같은 run 의 형제다. 줄 나눔 정보(PARA_LINE_SEG)는 hp:linesegarray.
  */
 
-import { Cur, type RecNode, el, attrs, escText, color, bit, bits, pick, readParamSet, subSet, type Param, BORDER_TYPES, BORDER_WIDTHS, NUM_FORMATS } from "./util.js"
+import { Cur, type RecNode, el, attrs, escText, color, bit, bits, pick, readParamSet, subSet, type Param, BORDER_TYPES, BORDER_WIDTHS, noteNumFormat } from "./util.js"
 import { XML_DECL, NS, GRADATIONS } from "./header.js"
 import { controlXml, listGroups, subListAttrs, type ConvertContext } from "./controls.js"
 import { fieldEndXml } from "./fields.js"
+import { unfoldHancomPua } from "../record.js"
 
 export const TAG = {
   PARA_HEADER: 0x42, PARA_TEXT: 0x43, PARA_CHAR_SHAPE: 0x44, PARA_LINE_SEG: 0x45, PARA_RANGE_TAG: 0x46, CTRL_HEADER: 0x47,
@@ -69,17 +70,36 @@ function paragraphXml(p: RecNode, ctx: ConvertContext): string {
   const ctrls = p.kids.filter(k => k.rec.tagId === TAG.CTRL_HEADER)
   const ranges = rangeTags(p.kids.find(k => k.rec.tagId === TAG.PARA_RANGE_TAG), crPos)
   const toks = tokenize(text, ctrls, ctx, new Set([...runs.map(r => r[0]), ...ranges.styles.flatMap(r => [r[0], r[1]])]), ranges.marks)
-  for (const k of toks) if (k.t !== "ctrl") k.cs = ranges.styles.find(r => k.pos >= r[0] && k.pos < r[1])?.[2]
+  const styled = toks.filter((k): k is Exclude<Tok, { t: "ctrl" }> => k.t !== "ctrl")
+  firstCover(ranges.styles, styled.map(k => k.pos)).forEach((v, i) => { styled[i].cs = v })
 
-  const units = text.length / 2
+  const units = text.length / 2, end = Math.max(units, nChars)
   const hasCtrl = toks.some(t => t.t === "ctrl")
+  let lastEnd = -1
+  for (const k of toks) if (k.t === "inline" && (k.end ?? -1) > lastEnd) lastEnd = k.end!
+  // 구간 [시작, 다음 구간 시작) 마다 토큰. 토큰마다 제 구간을 이분 탐색으로 찾는다(구간마다 토큰 전체를 거르면 구간 16만 개 문단이 23초).
+  // 앞 구간보다 앞선 시작(어긋난 기록)은 앞 구간 시작으로 본다. 구간이 겹치면 같은 글을 두 번 썼다
+  const starts = runs.map(r => r[0])
+  for (let i = 1; i < starts.length; i++) starts[i] = Math.max(starts[i], starts[i - 1])
+  const segs: Tok[][] = runs.map(() => [])
+  for (const k of toks) {
+    let lo = 0, hi = starts.length
+    while (lo < hi) { const m = (lo + hi) >> 1; if (starts[m] <= k.pos) lo = m + 1; else hi = m }
+    if (lo > 0 && (lo < starts.length || k.pos < end)) segs[lo - 1].push(k)
+  }
+  const charTc = firstCover(ranges.charTc, starts)
+  const styleToCr = crPos > 0 && ranges.styles.some(r => r[1] === crPos)
   let body = ""
   for (let i = 0; i < runs.length; i++) {
-    const from = runs[i][0], to = i + 1 < runs.length ? runs[i + 1][0] : Math.max(units, nChars)
-    let seg = toks.filter(t => t.pos >= from && t.pos < to)
+    const from = starts[i]
+    let seg = segs[i]
     // 문단 끝(CR)만 담은 run — 문단에 개체·컨트롤이 있거나 구간 끝이 이 run 자리에서 닫혔으면(앞 run 으로 옮김) 빈 글 마디를 둔다(없으면 빈 run)
-    if (!seg.length && i > 0 && from >= crPos && (hasCtrl || toks.some(k => k.t === "inline" && (k.end ?? -1) >= from))) seg = [{ pos: from, t: "text", s: "" }]
-    body += runXml(runs[i][1], seg, ranges.charTc.find(r => from >= r[0] && from < r[1])?.[2])
+    if (!seg.length && i > 0 && from >= crPos && (hasCtrl || lastEnd >= from)) seg = [{ pos: from, t: "text", s: "" }]
+    // 글자 스타일이 CR 바로 앞에서 끝나고 CR 이 이 run 이면 CR 자리에 스타일 없는 빈 글 마디(<hp:t cs>글</hp:t><hp:t/>)
+    const last = seg.at(-1)
+    if (styleToCr && from <= crPos && (i + 1 >= runs.length || starts[i + 1] > crPos) && last && last.t !== "ctrl" && last.cs !== undefined)
+      seg = [...seg, { pos: crPos, t: "text", s: "" }]
+    body += runXml(runs[i][1], seg, charTc[i])
   }
 
   const ls = p.kids.find(k => k.rec.tagId === TAG.PARA_LINE_SEG)
@@ -95,8 +115,8 @@ function paragraphXml(p: RecNode, ctx: ConvertContext): string {
     ["columnBreak", bit(breaks, 3)], ["merged", merged], ...(ranges.paraTc ? [["paraTcId", ranges.paraTc] as [string, number]] : [])], body)
 }
 
-/** 변경 추적 영역 태그 종류 → 구간 요소 이름 (변경 추적 문서의 ViewText 에서 한글 저장본과 맞춘 값: 0x11 지움, 0x12 글자 모양, 0x13 문단 모양) */
-const TRACK_RANGES: Record<number, string> = { 0x11: "delete" }
+/** 변경 추적 영역 태그 종류 → 구간 요소 이름 (변경 추적 문서의 ViewText 에서 한글 저장본과 맞춘 값: 0x10 넣음, 0x11 지움, 0x12 글자 모양, 0x13 문단 모양) */
+const TRACK_RANGES: Record<number, string> = { 0x10: "insert", 0x11: "delete" }
 const TRACK_CHAR_SHAPE = 0x12, TRACK_PARA_SHAPE = 0x13
 
 /**
@@ -137,6 +157,24 @@ function rangeTags(node: RecNode | undefined, crPos: number): {
 const MARKPEN_END = "<hp:markpenEnd/>"
 
 /**
+ * 위치마다 그 위치를 담은 첫 구간([시작, 끝, 값], 기록 차례)의 값. 정렬한 위치에서 아직 값이 없는 자리만 건너뛰며 채운다
+ * (구간마다 위치를 다 훑으면 구간 × 위치)
+ */
+function firstCover(ranges: Array<[number, number, number]>, positions: number[]): Array<number | undefined> {
+  if (!ranges.length) return positions.map(() => undefined)
+  const ps = [...new Set(positions)].sort((a, b) => a - b)
+  const lower = (x: number): number => { let lo = 0, hi = ps.length; while (lo < hi) { const m = (lo + hi) >> 1; if (ps[m] < x) lo = m + 1; else hi = m } return lo }
+  // 채운 자리는 다음 자리를 가리킨다(경로 반 줄임)
+  const next = Array.from({ length: ps.length + 1 }, (_, i) => i)
+  const free = (i: number): number => { while (next[i] !== i) i = next[i] = next[next[i]]; return i }
+  const vals = new Map<number, number>()
+  for (const [s, e, v] of ranges) {
+    for (let i = free(lower(s)), stop = lower(e); i < stop; i = free(i + 1)) { vals.set(ps[i], v); next[i] = i + 1 }
+  }
+  return positions.map(p => vals.get(p))
+}
+
+/**
  * 영역 표시 → 토큰. 변경 추적 구간은 시작을 쓰는 차례로 번호를 매긴다(구간 안 표·글상자 속 구간이 그 뒤 번호). 구간 끝(형광펜·변경 추적)은
  * 끝 앞 글자의 run 에 둔다 — 끝이 다음 글자 모양 구간의 시작이어도 한글은 구간 안 글과 같은 hp:t 에 닫는다
  */
@@ -156,7 +194,6 @@ function tokenize(text: Buffer, ctrls: RecNode[], ctx: ConvertContext, cuts: Set
   const n = text.length / 2
   let ci = 0
   let buf = "", bufPos = 0
-  const pageNums = new Set<string>()
   const flush = (): void => { if (buf) toks.push({ pos: bufPos, t: "text", s: buf }); buf = "" }
   for (let i = 0; i < n;) {
     const c = text.readUInt16LE(i * 2)
@@ -165,7 +202,11 @@ function tokenize(text: Buffer, ctrls: RecNode[], ctx: ConvertContext, cuts: Set
     if (mk) { flush(); for (const m of mk) toks.push(markTok(i, m, ctx)) }
     if (c >= 32) {
       if (!buf) bufPos = i
-      buf += String.fromCharCode(c)
+      // 접힌 한컴 기호(U+A12B 등)는 한글 HWPX 저장본처럼 본디 코드(U+F012B "(인)")로, 짝 없는 서로게이트 반쪽은 한글처럼 □ 로(appendParaText
+      // 와 같다). 그대로 옮기면 서명란이 "ꄫ" 로 보이고 도장이 "(인)" 자리를 찾지 못했다
+      const other = c >= 0xd800 && c <= 0xdbff ? i + 1 : c >= 0xdc00 && c <= 0xdfff ? i - 1 : -1
+      const paired = other >= 0 && other < n && (text.readUInt16LE(other * 2) & 0xfc00) === (c & 0xfc00 ^ 0x400)
+      buf += (c & 0xf800) === 0xd800 && !paired ? "\u25a1" : unfoldHancomPua(c)
       i++
       continue
     }
@@ -196,28 +237,37 @@ function tokenize(text: Buffer, ctrls: RecNode[], ctx: ConvertContext, cuts: Set
     const node = ctrls[ci++]
     if (node) {
       const r = controlXml(node, ctx)
-      // 같은 문단에 똑같은 쪽 번호 위치가 또 있으면 한글은 하나만 쓴다 — 빈 토큰으로 자리(8 WCHAR)만 남겨 뒤 글 자리는 그대로
-      const dup = r !== null && ctrlId(node) === "pgnp" && pageNums.has(r.xml)
-      if (r && ctrlId(node) === "pgnp") pageNums.add(r.xml)
-      if (r) toks.push({ pos: i, t: "ctrl", obj: r.obj, xml: dup ? "" : r.xml, def: r.def })
+      // 같은 문단에 똑같은 쪽 번호 위치가 또 있어도 한글은 기록 수대로 모두 쓴다(한글 저장 짝 2건 · 컨트롤 5개 전부)
+      if (r) toks.push({ pos: i, t: "ctrl", obj: r.obj, xml: r.xml, def: r.def })
     }
     i += 8
   }
   flush()
   // 글 끝 너머에서 닫히는 영역은 마지막 글자 자리에서 닫는다(짝이 깨지지 않게)
-  // 글자가 없는 문단(빈 문단)은 끝 표시도 0 자리에 둔다. markTok 가 끝을 앞 글자 자리(−1)로 옮겨 run 밖으로 빠졌다(짝 없는 deleteBegin)
-  for (const [pos, list] of marks) if (pos >= n) for (const m of list) toks.push(markTok(n > 0 || (typeof m !== "string" && m.begin) ? n : 1, m, ctx))
+  // 글자가 없는 문단(빈 문단)은 끝 표시도 0 자리에 둔다. markTok 가 끝을 앞 글자 자리(−1)로 옮겨 run 밖으로 빠졌다(짝 없는 deleteBegin).
+  // 시작 표시(변경 추적·형광펜)는 0 자리 그대로: 형광펜 시작을 1 자리에 두면 run 밖으로 빠져 끝 표시만 남았다
+  const opens = (m: string | TrackMark): boolean => typeof m === "string" ? m !== MARKPEN_END : m.begin
+  for (const [pos, list] of marks) if (pos >= n) for (const m of list) toks.push(markTok(n > 0 || opens(m) ? n : 1, m, ctx))
   // 컨트롤 뒤 글 자리 — 바로 뒤(8 WCHAR 다음)에 아무것도 없으면(문단 끝) 빈 글을 둔다. 그 자리가 다음 글자 모양 구간이면 빈 hp:t 도
   // 다음 run 에 든다. 개체가 잇달아 오면(수식 둘) 사이에 빈 글이 없다. 바로 뒤가 변경 추적 표시뿐이면 표시 뒤에 따로 빈 글을 둔다
   // (한글: <hp:t><hp:deleteEnd/></hp:t><hp:t/>)
-  for (let k = toks.length - 1; k >= 0; k--) {
+  // 끼울 자리를 먼저 모아 새 배열로 한 번에 엮는다. 자리마다 splice 하면 컨트롤 수 × 토큰 수(컨트롤 16만 개, 압축 13KB 가 10초)
+  const fill = new Map<number, Tok>()
+  for (let k = 0; k < toks.length; k++) {
     const o = toks[k]
     if (o.t !== "ctrl") continue
     let j = k + 1
     while (isTrack(toks[j]) && toks[j].pos <= o.pos + 8) j++
-    if (toks[j]?.pos !== o.pos + 8) toks.splice(j, 0, { pos: o.pos + 8, t: "text", s: "", fresh: j > k + 1 })
+    if (toks[j]?.pos !== o.pos + 8) fill.set(j, { pos: o.pos + 8, t: "text", s: "", fresh: j > k + 1 })
   }
-  return toks
+  if (!fill.size) return toks
+  const out: Tok[] = []
+  for (let k = 0; k <= toks.length; k++) {
+    const f = fill.get(k)
+    if (f) out.push(f)
+    if (k < toks.length) out.push(toks[k])
+  }
+  return out
 }
 
 /**
@@ -292,7 +342,7 @@ function notePrXml(name: string, data: Buffer, endNote: boolean): string {
   const length = c.i32()
   const above = c.i16(), below = c.i16(), between = c.i16()
   const lineType = c.u8(), lineWidth = c.u8(), lineColor = c.u32()
-  return el(name, [], el("hp:autoNumFormat", [["type", pick(NUM_FORMATS, bits(a, 0, 8))], ["userChar", ch(user)], ["prefixChar", ch(prefix)],
+  return el(name, [], el("hp:autoNumFormat", [["type", noteNumFormat(bits(a, 0, 8))], ["userChar", ch(user)], ["prefixChar", ch(prefix)],
     ["suffixChar", ch(suffix)], ["supscript", bit(a, 12)]])
     + el("hp:noteLine", [["length", length], ["type", pick(BORDER_TYPES, lineType)], ["width", pick(BORDER_WIDTHS, lineWidth)], ["color", color(lineColor)]])
     + el("hp:noteSpacing", [["betweenNotes", between], ["belowLine", below], ["aboveLine", above]])
@@ -397,8 +447,9 @@ function splitLinkedBoxes(top: RecNode[]): Map<number, RecNode[]> {
   }
   for (const [id, head] of boxes) {
     if (nexts.has(id) || !head.next) continue
-    const chain = [id]
-    for (let n = head.next; n && boxes.has(n) && !chain.includes(n); n = boxes.get(n)!.next) chain.push(n)
+    // 사슬에 든 id 는 Set 으로 본다(배열을 다시 훑으면 사슬 길이 제곱)
+    const chain = [id], inChain = new Set(chain)
+    for (let n = head.next; n && boxes.has(n) && !inChain.has(n); n = boxes.get(n)!.next) { chain.push(n); inChain.add(n) }
     let k = 0
     const parts: RecNode[][] = [[]]
     head.paras.forEach((p, i) => {

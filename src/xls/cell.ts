@@ -8,7 +8,7 @@
  */
 
 import { escapeLiteralTags } from "../script-tags.js"
-import { escapeLiteralDollar } from "../table/builder.js"
+import { escapeLiteralDollar, MAX_TABLE_CELLS } from "../table/builder.js"
 import {
   OP_NUMBER,
   OP_RK,
@@ -23,14 +23,19 @@ import {
   OP_MERGECELLS,
   OP_SHRFMLA,
   OP_ARRAY,
+  OP_HLINK,
   OP_BOF,
   OP_EOF,
+  DT_CHART,
+  OP_CONTINUE,
   decodeMulRk,
   decodeRk,
   readCellHeader,
   type BiffRecord,
 } from "./record.js"
-import { decodeUtf16Le } from "./encoding.js"
+import { decodeUtf16Le, decodeCompressed } from "./encoding.js"
+import { decodeHLink } from "./hlink.js"
+import type { SheetLink } from "../xlsx/sheet-links.js"
 import type { SourceCellProvenance } from "../types.js"
 
 export type CellValue = string | number | boolean | null
@@ -56,7 +61,16 @@ export interface RawSheet {
   merges: MergeRange[]
   /** Formula records whose result cache is absent. */
   uncachedFormulas?: number
+  /** 칸이 표 칸 상한(MAX_TABLE_CELLS)에 닿아 뒤 칸을 담지 않았다 */
+  capped?: boolean
+  /** 병합이 표 칸 상한에 닿아 뒤 병합을 담지 않았다 */
+  mergesCapped?: boolean
+  /** 칸 하이퍼링크(HLink): 범위의 왼쪽 위 칸과 거르기 전 바깥 주소, 레코드 차례대로 */
+  links?: SheetLink[]
 }
+
+/** BIFF8 열 끝(IV): 그 밖 좌표는 손상 레코드다. 시트 칸은 표 열 상한(200)이 아니라 칸 예산으로 막는다(xlsx/sheet-blocks) */
+export const BIFF8_COLS = 256
 
 /** BIFF8 표준 에러 코드 → 표시 문자열 */
 function errorCodeToText(code: number): string {
@@ -136,27 +150,27 @@ function decodeFormulaResult(val: Buffer): FormulaResult {
   return { kind: "value", value: val.readDoubleLE(0) }
 }
 
-/**
- * Formula 직후의 String 레코드에서 결과 문자열 디코딩.
- * 구조: cch(2) flags(1) rgb(...)
- */
-function decodeFormulaStringRecord(data: Buffer): string {
-  if (data.length < 3) return ""
-  const cch = data.readUInt16LE(0)
-  const flags = data.readUInt8(2)
-  const highByte = (flags & 0x01) !== 0
-  const start = 3
+/** 글자 폭(wide = UTF-16LE, 아니면 1바이트)대로 많아야 n 글자 */
+function readChars(body: Buffer, wide: boolean, n: number): string {
+  return wide ? decodeUtf16Le(body.subarray(0, Math.min(body.length, n * 2))) : decodeCompressed(body.subarray(0, Math.min(body.length, n)))
+}
 
-  if (highByte) {
-    const end = Math.min(start + cch * 2, data.length)
-    return decodeUtf16Le(data.subarray(start, end))
-  } else {
-    const end = Math.min(start + cch, data.length)
-    const slice = data.subarray(start, end)
-    const padded = Buffer.alloc(slice.length * 2)
-    for (let i = 0; i < slice.length; i++) padded[i * 2] = slice[i]
-    return decodeUtf16Le(padded)
+/**
+ * Formula 직후의 String 레코드(records[at])에서 결과 문자열 디코딩. last 는 읽은 마지막 레코드(뒤 CONTINUE 까지).
+ * 구조: cch(2) flags(1) rgb(...). 글이 레코드 한도(8,224바이트)를 넘으면 뒤 CONTINUE 에 이어지고, 조각마다 첫 바이트가
+ * 그 조각의 글자 폭이다. 종전엔 첫 레코드만 읽어 20,000자 결과가 경고 없이 4,110자로 잘렸다
+ */
+function decodeFormulaString(records: BiffRecord[], at: number): { text: string; last: number } {
+  const data = records[at].data
+  if (data.length < 3) return { text: "", last: at }
+  const cch = data.readUInt16LE(0)
+  let text = readChars(data.subarray(3), (data[2] & 0x01) !== 0, cch)
+  let last = at
+  while (text.length < cch && records[last + 1]?.opcode === OP_CONTINUE && records[last + 1].data.length > 0) {
+    const d = records[++last].data
+    text += readChars(d.subarray(1), (d[0] & 0x01) !== 0, cch - text.length)
   }
+  return { text, last }
 }
 
 /**
@@ -177,7 +191,18 @@ export function extractSheetCells(
   const cells: RawCell[] = []
   const merges: MergeRange[] = []
   let uncachedFormulas = 0
+  const links: SheetLink[] = []
   const bofOffset = records[bofIndex].offset
+  // 이스케이프한 SST 글: 같은 문자열을 가리키는 칸은 한 글을 같이 쓴다($·< 가 든 문자열을 칸마다 새로 만들면 칸 수만큼 곱으로 커졌다)
+  const escapedSst = new Map<number, string>()
+  // 칸은 BIFF8 열 끝 안만, 시트마다 표 칸 상한까지만 담는다. 종전엔 밖 칸도 객체로 다 만든 뒤 표로 펼 때 버려, MULRK 레코드
+  // (칸 10,920개)로 된 16.5MB XLS 가 RSS 953MB, 열 256 안 칸만 31MB 면 2.2GB 였다. 상한에 닿으면 뒤 칸은 건너뛰고 병합만 더 읽는다
+  let capped = false, mergesCapped = false
+  const add = (row: number, col: number, value: CellValue, sourceCell?: RawCell["sourceCell"]): void => {
+    if (col >= BIFF8_COLS) return
+    if (cells.length >= MAX_TABLE_CELLS) { capped = true; return }
+    cells.push({ row, col, value, ...(sourceCell ? { sourceCell } : {}) })
+  }
 
   let i = bofIndex + 1
   while (i < records.length) {
@@ -187,7 +212,18 @@ export function extractSheetCells(
       break
     }
     if (rec.opcode === OP_BOF) {
-      // 새 서브스트림 시작 — 안전장치
+      // 칸에 띄운 차트는 시트 흐름 가운데의 차트 하위 흐름(BOF dt=0x20 … EOF)이다([MS-XLS] 2.1.7.20.5·2.1.7.20.6 OBJ = Obj *Continue *CHART).
+      // 제 EOF 까지 건너뛴다: 그 뒤에 병합(MergeCells)이 온다. 종전엔 여기서 멈춰 차트가 든 시트의 병합이 다 빠졌다
+      if (rec.data.length >= 4 && rec.data.readUInt16LE(2) === DT_CHART) {
+        let depth = 0
+        for (i++; i < records.length; i++) {
+          if (records[i].opcode === OP_BOF) depth++
+          else if (records[i].opcode === OP_EOF && depth-- === 0) break
+        }
+        i++
+        continue
+      }
+      // 그 밖의 새 서브스트림 시작(EOF 없이 다음 시트) — 안전장치
       break
     }
 
@@ -197,8 +233,9 @@ export function extractSheetCells(
         if (h && rec.data.length >= 14) {
           const n = rec.data.readDoubleLE(6)
           const value = convertNum ? convertNum(n, h.ixfe) : n
-          cells.push({ row: h.row, col: h.col, value,
-            ...(captureProvenance ? { sourceCell: { storedType: "number", rawValue: String(n), ...(typeof value === "string" ? { dateFormatted: true } : {}) } as const } : {}) })
+          add(h.row, h.col, value, captureProvenance
+            ? { storedType: "number", rawValue: String(n), ...(typeof value === "string" ? { dateFormatted: true } : {}) }
+            : undefined)
         }
         break
       }
@@ -207,18 +244,20 @@ export function extractSheetCells(
         if (h && rec.data.length >= 10) {
           const n = decodeRk(rec.data.readInt32LE(6))
           const value = convertNum ? convertNum(n, h.ixfe) : n
-          cells.push({ row: h.row, col: h.col, value,
-            ...(captureProvenance ? { sourceCell: { storedType: "number", rawValue: String(n), ...(typeof value === "string" ? { dateFormatted: true } : {}) } as const } : {}) })
+          add(h.row, h.col, value, captureProvenance
+            ? { storedType: "number", rawValue: String(n), ...(typeof value === "string" ? { dateFormatted: true } : {}) }
+            : undefined)
         }
         break
       }
       case OP_MULRK: {
-        const m = decodeMulRk(rec.data)
+        const m = decodeMulRk(rec.data, BIFF8_COLS)
         if (m) {
           for (const c of m.cells) {
             const value = convertNum ? convertNum(c.value, c.ixfe) : c.value
-            cells.push({ row: m.row, col: c.col, value,
-              ...(captureProvenance ? { sourceCell: { storedType: "number", rawValue: String(c.value), ...(typeof value === "string" ? { dateFormatted: true } : {}) } as const } : {}) })
+            add(m.row, c.col, value, captureProvenance
+              ? { storedType: "number", rawValue: String(c.value), ...(typeof value === "string" ? { dateFormatted: true } : {}) }
+              : undefined)
           }
         }
         break
@@ -228,8 +267,9 @@ export function extractSheetCells(
         if (h && rec.data.length >= 10) {
           const isst = rec.data.readUInt32LE(6)
           const raw = sst[isst] ?? ""
-          cells.push({ row: h.row, col: h.col, value: escapeLiteralTags(escapeLiteralDollar(raw)), // 태그 모양 글자 "<sub>" 는 \<sub> (#122)
-            ...(captureProvenance ? { sourceCell: { storedType: "string", rawValue: raw } as const } : {}) })
+          let value = escapedSst.get(isst)
+          if (value === undefined) escapedSst.set(isst, (value = escapeLiteralTags(escapeLiteralDollar(raw)))) // 태그 모양 글자 "<sub>" 는 \<sub> (#122)
+          add(h.row, h.col, value, captureProvenance ? { storedType: "string", rawValue: raw } : undefined)
         }
         break
       }
@@ -237,8 +277,9 @@ export function extractSheetCells(
         const h = readCellHeader(rec.data)
         if (h) {
           const raw = decodeLabelString(rec.data)
-          cells.push({ row: h.row, col: h.col, value: escapeLiteralTags(escapeLiteralDollar(raw)),
-            ...(captureProvenance ? { sourceCell: { storedType: "string", rawValue: raw } as const } : {}) })
+          add(h.row, h.col, escapeLiteralTags(escapeLiteralDollar(raw)), captureProvenance
+            ? { storedType: "string", rawValue: raw }
+            : undefined)
         }
         break
       }
@@ -252,28 +293,23 @@ export function extractSheetCells(
             while (j < records.length && (records[j].opcode === OP_SHRFMLA || records[j].opcode === OP_ARRAY)) j++
             const next = records[j]
             if (next && next.opcode === OP_STRING) {
-              const raw = decodeFormulaStringRecord(next.data)
-              cells.push({
-                row: h.row,
-                col: h.col,
-                value: escapeLiteralTags(escapeLiteralDollar(raw)),
-                ...(captureProvenance ? { sourceCell: { storedType: "formula", rawValue: raw, cachedValue: raw } as const } : {}),
-              })
-              i = j // String 레코드까지 건너뛰기
+              const { text, last } = decodeFormulaString(records, j)
+              add(h.row, h.col, escapeLiteralTags(escapeLiteralDollar(text)), captureProvenance
+                ? { storedType: "formula", rawValue: text, cachedValue: text }
+                : undefined)
+              i = last // String 레코드(와 이어진 CONTINUE)까지 건너뛰기
             } else {
               uncachedFormulas++
-              cells.push({ row: h.row, col: h.col, value: "",
-                ...(captureProvenance ? { sourceCell: { storedType: "formula", rawValue: null, cachedValue: null } as const } : {}) })
+              add(h.row, h.col, "", captureProvenance
+                ? { storedType: "formula", rawValue: null, cachedValue: null }
+                : undefined)
             }
           } else {
             const v = result.value
             if (v === null) uncachedFormulas++
-            cells.push({
-              row: h.row,
-              col: h.col,
-              value: convertNum && typeof v === "number" ? convertNum(v, h.ixfe) : v,
-              ...(captureProvenance ? { sourceCell: { storedType: "formula", rawValue: v === null ? null : String(v), cachedValue: v === null ? null : String(v) } as const } : {}),
-            })
+            add(h.row, h.col, convertNum && typeof v === "number" ? convertNum(v, h.ixfe) : v, captureProvenance
+              ? { storedType: "formula", rawValue: v === null ? null : String(v), cachedValue: v === null ? null : String(v) }
+              : undefined)
           }
         }
         break
@@ -285,11 +321,9 @@ export function extractSheetCells(
           const isErr = rec.data.readUInt8(7) === 1
           if (isErr) {
             const value = errorCodeToText(v)
-            cells.push({ row: h.row, col: h.col, value,
-              ...(captureProvenance ? { sourceCell: { storedType: "error", rawValue: value } as const } : {}) })
+            add(h.row, h.col, value, captureProvenance ? { storedType: "error", rawValue: value } : undefined)
           } else {
-            cells.push({ row: h.row, col: h.col, value: v === 1,
-              ...(captureProvenance ? { sourceCell: { storedType: "boolean", rawValue: String(v) } as const } : {}) })
+            add(h.row, h.col, v === 1, captureProvenance ? { storedType: "boolean", rawValue: String(v) } : undefined)
           }
         }
         break
@@ -309,10 +343,20 @@ export function extractSheetCells(
             const r2 = rec.data.readUInt16LE(off + 2)
             const c1 = rec.data.readUInt16LE(off + 4)
             const c2 = rec.data.readUInt16LE(off + 6)
-            merges.push({ r1, c1, r2, c2 })
             off += 8
+            // 칸처럼 열 끝 밖 병합은 버리고 표 칸 상한까지만 담는다(병합 하나가 칸 하나를 머리로 가지므로 그 밖은 쓰이지 않는다).
+            // 종전엔 레코드마다 병합 1,027개를 다 객체로 만들어 8.3MB XLS(병합 102만 개)가 RSS 342MB 로, 크기에 비례해 늘었다
+            if (c1 >= BIFF8_COLS) continue
+            if (merges.length >= MAX_TABLE_CELLS) { mergesCapped = true; break }
+            merges.push({ r1, c1, r2, c2 })
           }
         }
+        break
+      }
+      case OP_HLINK: {
+        // 칸 하이퍼링크: 칸 읽기와 같은 걸음에서 모은다(링크 칸은 칸 상한 안만 쓰이므로 링크도 그 수까지)
+        const l = links.length < MAX_TABLE_CELLS ? decodeHLink(rec.data) : null
+        if (l && l.col < BIFF8_COLS) links.push({ row: l.row, col: l.col, target: l.url, ...(l.location ? { location: l.location } : {}) })
         break
       }
       default:
@@ -324,7 +368,7 @@ export function extractSheetCells(
   }
 
   return {
-    sheet: { bofOffset, cells, merges, uncachedFormulas },
+    sheet: { bofOffset, cells, merges, uncachedFormulas, ...(links.length ? { links } : {}), ...(capped ? { capped } : {}), ...(mergesCapped ? { mergesCapped } : {}) },
     endIndex: i,
   }
 }

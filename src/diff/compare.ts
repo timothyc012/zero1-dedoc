@@ -1,11 +1,19 @@
 /** 문서 비교 엔진 — IR 레벨 블록 비교로 신구대조표 생성 */
 
 import { parse } from "../index.js"
-import { normalizedSimilarity, textProfile, similarityUpperBound } from "./text-diff.js"
-import type { IRBlock, IRTable, DiffResult, BlockDiff, CellDiff, DiffChangeType, ParseOptions } from "../types.js"
+import { blocksToMarkdown, flattenStructuredListItems } from "../table/builder.js"
+import { normalize, normalizedSimilarity, similarity, similarityCost, textProfile, similarityUpperBound, type TextProfile } from "./text-diff.js"
+import { alignSequences } from "./align.js"
+import { KordocError } from "../utils.js"
+import type { IRBlock, IRTable, IRCell, DiffResult, BlockDiff, CellDiff, DiffChangeType, ParseOptions } from "../types.js"
 
 /** 유사도 임계값 — 이 이상이면 modified, 미만이면 removed+added */
 const SIMILARITY_THRESHOLD = 0.4
+/**
+ * 비교 한 번(블록과 바뀐 표의 행 짝짓기 모두)이 쌍 거르기·유사도에 쓸 계산 예산(similarityCost 단위, 1초 안팎).
+ * 다 쓰면 남은 쌍(구간 대각선에서 먼 쌍)은 짝으로 보지 않는다. 바뀐 블록은 삭제+추가로 나오고 숨지 않는다
+ */
+const SIMILARITY_BUDGET = 200_000_000
 
 /**
  * 두 문서를 비교하여 블록 단위 diff 생성.
@@ -21,202 +29,256 @@ export async function compare(
     parse(bufferB, options),
   ])
 
-  if (!resultA.success) throw new Error(`문서A 파싱 실패: ${resultA.error}`)
-  if (!resultB.success) throw new Error(`문서B 파싱 실패: ${resultB.error}`)
+  // KordocError 라야 MCP·CLI 가 까닭(암호 문서 안내 등)을 그대로 보인다(일반 Error 는 "문서 처리 중 오류" 로 뭉개졌다)
+  if (!resultA.success) throw new KordocError(`문서A 파싱 실패: ${resultA.error}`)
+  if (!resultB.success) throw new KordocError(`문서B 파싱 실패: ${resultB.error}`)
+  // 비교 결과에는 읽지 못한 곳을 표시할 수 없다. 빠진 부분만 다른 문서를 같다고 판정하지 않는다.
+  for (const [side, result] of [["A", resultA], ["B", resultB]] as const) {
+    const partial = result.warnings?.find(w => w.code === "PARTIAL_PARSE" || w.code === "TRUNCATED_TABLE" || w.code === "UNSUPPORTED_ELEMENT" || w.code === "NEEDS_OCR" || w.code === "OCR_FAILED")
+    if (partial) throw new KordocError(`문서${side}의 일부를 읽지 못해 전체 비교를 중단했습니다. ${partial.message}`)
+  }
 
-  return diffBlocks(resultA.blocks, resultB.blocks)
+  // 강조·인용·그림 설명은 형식마다 읽는 정도가 달라(PDF 는 굵게를 다르게 읽고 인용·그림 설명이 없다) 형식이 같을 때만 견준다
+  return diffBlocks(resultA.blocks, resultB.blocks, { markup: resultA.fileType === resultB.fileType })
 }
 
-/** IRBlock[] 간 diff — LCS 기반 정렬 */
-export function diffBlocks(blocksA: IRBlock[], blocksB: IRBlock[]): DiffResult {
-  const aligned = alignBlocks(blocksA, blocksB)
+/** diffBlocks 옵션 */
+export interface DiffBlocksOptions {
+  /**
+   * 마크다운에 보이는 꾸밈(인라인 강조 span·인용·그림 설명)만 바뀐 블록도 바뀜으로 본다 (기본 켬).
+   * 형식이 다른 두 문서(HWP ↔ PDF 등)는 형식마다 이 값을 읽는 정도가 달라 가짜 바뀜이 나므로 끈다(compare 는 형식이 다르면 끈다)
+   */
+  markup?: boolean
+}
+
+/**
+ * IRBlock[] 간 diff: 정규화한 글(표는 차원과 모든 칸 글)이 같은 블록을 기준점으로 맞추고(Myers),
+ * 기준점 사이 블록만 유사도로 짝짓는다. unchanged 는 글이 같은 짝뿐이고, 나머지 짝은 modified 와 실제 유사도
+ */
+export function diffBlocks(blocksA: IRBlock[], blocksB: IRBlock[], options?: DiffBlocksOptions): DiffResult {
+  const markup = options?.markup ?? true
+  const prep = (b: IRBlock) => prepareBlock(b, markup)
+  const left = blocksA.map(prep), right = blocksB.map(prep)
+  const ids = new Map<string, number>()
+  const idOf = ({ key }: ComparisonBlock): number => {
+    let id = ids.get(key)
+    if (id === undefined) ids.set(key, (id = ids.size))
+    return id
+  }
+  const idsA = Int32Array.from(left, idOf), idsB = Int32Array.from(right, idOf)
+  const budget = { left: SIMILARITY_BUDGET }
+  const scorer = pairScorer(left, right, budget)
+  const similar = (i: number, j: number): number | undefined => {
+    const x = left[i], y = right[j]
+    if (x.block.type !== y.block.type) return undefined
+    // 글 없는 같은 종류 블록(separator·글 없는 그림)은 완전 일치로 본다
+    return x.textless || y.textless ? 1 : scorer(i, j)
+  }
+
   const stats = { added: 0, removed: 0, modified: 0, unchanged: 0 }
   const diffs: BlockDiff[] = []
-
-  for (const [a, b] of aligned) {
-    if (a && b) {
-      const sim = blockSimilarity(a, b)
-      if (sim >= 0.99) {
-        diffs.push({ type: "unchanged", before: a, after: b, similarity: 1 })
-        stats.unchanged++
-      } else {
-        const diff: BlockDiff = { type: "modified", before: a, after: b, similarity: sim }
-        if (a.type === "table" && b.type === "table" && a.table && b.table) {
-          diff.cellDiffs = diffTableCells(a.table, b.table)
-        }
-        diffs.push(diff)
-        stats.modified++
-      }
-    } else if (a) {
-      diffs.push({ type: "removed", before: a })
-      stats.removed++
-    } else if (b) {
-      diffs.push({ type: "added", after: b })
-      stats.added++
-    }
+  let ai = 0, bi = 0
+  const flush = (i: number, j: number) => {
+    for (; ai < i; ai++) { diffs.push({ type: "removed", before: left[ai].block }); stats.removed++ }
+    for (; bi < j; bi++) { diffs.push({ type: "added", after: right[bi].block }); stats.added++ }
   }
+  for (const [i, j, pairSim] of alignSequences(idsA, idsB, similar, () => budget.left > 0)) {
+    flush(i, j)
+    const a = left[i].block, b = right[j].block
+    if (idsA[i] === idsB[j]) {
+      diffs.push({ type: "unchanged", before: a, after: b, similarity: 1 })
+      stats.unchanged++
+    } else {
+      let sim = pairSim
+      if (a.type === "list" && b.type === "list" && (left[i].listMarkdown !== undefined || right[j].listMarkdown !== undefined)) {
+        const before = left[i].listMarkdown ?? blocksToMarkdown([a])
+        const after = right[j].listMarkdown ?? blocksToMarkdown([b])
+        if (before !== after) sim = Math.min(sim, normalizedSimilarity(before, after))
+      }
+      // 글이 다른데 값이 1 인 짝(표 칸 경계만 옮김·목록 들여쓰기만 바뀜)은 1 로 적지 않는다
+      const diff: BlockDiff = { type: "modified", before: a, after: b, similarity: sim < 1 ? sim : 0.99 }
+      if (a.type === "table" && b.type === "table" && a.table && b.table && cellDiffsFit(a.table, b.table)) {
+        diff.cellDiffs = diffTableCells(a.table, b.table, budget)
+      }
+      diffs.push(diff)
+      stats.modified++
+    }
+    ai = i + 1
+    bi = j + 1
+  }
+  flush(left.length, right.length)
 
   return { stats, diffs }
 }
 
-// ─── 블록 정렬 (LCS 기반) ───────────────────────────
-
-function alignBlocks(a: IRBlock[], b: IRBlock[]): [IRBlock | null, IRBlock | null][] {
-  const m = a.length, n = b.length
-
-  // 대형 문서 보호
-  if (m * n > 10_000_000) return fallbackAlign(a, b)
-
-  // 블록마다 한 번: 비교 글(표는 셀 글 이음 — blockSimilarity 와 같은 글)의 정규화 길이·글자 구성
-  const textOf = (blk: IRBlock): string => blk.text !== undefined
-    ? blk.text
-    : blk.type === "table" && blk.table ? blk.table.cells.flat().map(c => c?.text ?? "").join(" ") : ""
-  const pa = a.map(blk => textProfile(textOf(blk)))
-  const pb = b.map(blk => textProfile(textOf(blk)))
-
-  // 쌍마다 "유사도 ≥ 임계" 만 쓰인다 (값은 diffBlocks 가 짝지은 쌍만 다시 잰다) — 0 모름·1 이상·2 미만.
-  // 종전 Map<"i,j", 유사도> 는 쌍마다 Levenshtein 을 돌려 2,000블록 쌍에 120초·수백 MB 였다 (v4.14.4 리뷰 실측)
-  const passCache = new Uint8Array(m * n)
-  const passes = (i: number, j: number): boolean => {
-    const k = i * n + j
-    if (passCache[k] === 0) passCache[k] = pairReaches(i, j) ? 1 : 2
-    return passCache[k] === 1
+/**
+ * 비교용 블록. key 는 정렬 기준점용 같은 글 판정(종류 + 정규화 글, 구조 목록은 마크다운, 표는 차원과 칸마다 정규화 글·병합 크기·칸 안 표,
+ * 그리고 마크다운에 보이는 각주 글·헤딩 단계·링크 주소·목록 종류·하위 항목과 각주 속 블록, markup 이면 강조 span·인용·그림 설명),
+ * norm 은 유사도를 잴 정규화 글(표는 칸 글 이음, 각주 글과 하위 항목·각주 속 블록 글을 뒤에 이음), dims 는 표 칸 수
+ */
+function prepareBlock(block: IRBlock, markup: boolean): ComparisonBlock {
+  const structuredList = block.type === "list" && block.listMarker !== undefined
+  const text = structuredList && !block.text?.trim() ? listBodyText(block) : block.text
+  const listMarkdown = structuredList ? blocksToMarkdown([block]) : undefined
+  const table = block.type === "table" ? block.table : undefined
+  const own = normalize(text ?? (table ? tableText(table) : ""))
+  // 표 칸은 글과 병합 크기(1×1 이 아닐 때만): 종전엔 병합만 바뀐 표(<td colspan="2"> ↔ 빈 칸 둘)를 unchanged 로 냈다.
+  // 칸 안 표(cell.blocks)도 그 key 로 본다: 칸 글은 안쪽 표 글만 담아 안쪽 병합만 바뀐 표가 unchanged 였다. markup 이면 칸 문단 강조도
+  const span = (cell: IRCell | undefined): string => cell && ((cell.colSpan ?? 1) !== 1 || (cell.rowSpan ?? 1) !== 1) ? `\u0004${cell.colSpan ?? 1},${cell.rowSpan ?? 1}` : ""
+  const inner = (cell: IRCell | undefined): string => {
+    let s = ""
+    for (const b of cell?.blocks ?? []) s += b.type === "table" ? `\u0005${prepareBlock(b, markup).key}` : markup ? markupKey(b) : ""
+    return s
   }
-  const pairReaches = (i: number, j: number): boolean => {
+  const content = listMarkdown !== undefined ? `L${listMarkdown}`
+    : table && text === undefined ? `T${table.rows}x${table.cols}\u0000${table.cells.map(row => row.map(cell => normalize(cell?.text ?? "") + span(cell) + inner(cell)).join("\u0000")).join("\u0001")}`
+    : `P${own}`
+  // 구조 목록 마크다운은 각주·하위 항목을 이미 담는다. 그 밖엔 글 key 에 없던 것을 따로 더한다
+  // (종전엔 각주·헤딩 단계·링크·목록 종류·부호 없는 목록 하위 항목만 바뀐 블록을 unchanged 로 냈다)
+  const nested = listMarkdown === undefined ? [...block.children ?? [], ...block.footnoteBlocks ?? []].map(b => prepareBlock(b, markup)) : []
+  const note = listMarkdown === undefined ? normalize(block.footnoteText ?? "") : ""
+  const attrs = listMarkdown === undefined
+    ? `\u0002${block.type === "heading" ? block.level ?? "" : ""}\u0002${block.href ?? ""}\u0002${block.type === "list" ? block.listType ?? "" : ""}\u0002${note}\u0002${nested.map(n => n.key).join("\u0003")}${markup ? markupKey(block) : ""}`
+    : ""
+  const norm = [own, note, ...nested.map(n => n.norm)].filter(Boolean).join(" ")
+  return {
+    block,
+    text,
+    listMarkdown,
+    key: `${block.type}\u0000${content}${attrs}`,
+    norm,
+    dims: table && text === undefined ? table.rows * table.cols : undefined,
+    textless: text === undefined && !table,
+  }
+}
+
+/**
+ * 마크다운에 보이는 꾸밈: 강조가 걸린 span 마다 (앞 글의 공백 아닌 글자 수, 강조 종류, 정규화 글), 그리고 인용·그림 설명.
+ * 자리를 공백 아닌 글자 수로 재서 공백만 다른 두 블록(글 key 는 같다)이 강조 자리 때문에 갈리지 않는다. 강조 없는 span 은 보지 않고,
+ * 이웃한 같은 강조 span 은 하나로 본다(run 을 어디서 갈랐는지는 보이지 않는다)
+ */
+function markupKey(block: IRBlock): string {
+  let s = "", at = 0, runAt = 0, runKind = "", runText = ""
+  const flush = () => { if (runKind && normalize(runText)) s += `\u0006${runAt}:${runKind}:${normalize(runText)}` }
+  for (const sp of block.spans ?? []) {
+    const kind = `${sp.bold ? "b" : ""}${sp.italic ? "i" : ""}${sp.strike ? "s" : ""}${sp.underline ? "u" : ""}${sp.code ? "c" : ""}${sp.placeholder ? "p" : ""}`
+    if (kind !== runKind) { flush(); runKind = kind; runAt = at; runText = "" }
+    runText += sp.text
+    at += sp.text.replace(/\s+/g, "").length
+  }
+  flush()
+  if (block.quote) s += "\u0007q"
+  if (block.alt) s += `\u0007a${normalize(block.alt)}`
+  return s
+}
+
+function listBodyText(block: IRBlock): string {
+  const parts = [block.footnoteText ?? ""]
+  for (const child of flattenStructuredListItems(block.children ?? [])) {
+    parts.push(child.text ?? (child.table ? tableText(child.table) : ""), child.footnoteText ?? "")
+  }
+  return parts.join(" ")
+}
+
+interface ComparisonBlock {
+  block: IRBlock
+  text: string | undefined
+  listMarkdown: string | undefined
+  key: string
+  norm: string
+  dims: number | undefined
+  textless: boolean
+}
+
+// ─── 쌍 유사도 ──────────────────────────────────────
+
+/**
+ * 쌍 유사도(글은 정규화 글 유사도, 표는 차원 0.3 + 칸 글 0.7): 임계 미달이거나 계산 예산을 넘으면 undefined.
+ * 길이 차(편집 거리 ≥ 길이 차)와 글자 구성 상한(similarityUpperBound, 1글자 q-gram 하한)으로 먼저 거른다.
+ * 2글자 이상 q-gram 하한은 임계 0.4 에서 아무 쌍도 거르지 못해(편집 하나가 q-gram q 개를 바꾼다) 쓰지 않는다.
+ * 표는 상한에도 같은 가중을 건다
+ */
+function pairScorer(
+  a: Array<{ norm: string; dims?: number }>,
+  b: Array<{ norm: string; dims?: number }>,
+  budget: { left: number },
+): (i: number, j: number) => number | undefined {
+  const profileA: Array<TextProfile | undefined> = [], profileB: Array<TextProfile | undefined> = []
+  return (i, j) => {
+    if (budget.left <= 0) return undefined
+    budget.left -= 16 // 거르기도 예산에서 뺀다 (기준점이 드문 큰 문서에서 거르기만 수천만 번 하지 않게)
     const x = a[i], y = b[j]
-    if (x.type !== y.type) return false // blockSimilarity 0
-    // 길이비 프리필터 — Levenshtein 하한(sim ≤ 1 − 길이차/max)으로 임계 미달이
-    // 확정인 쌍은 계산 없이 0 (전쌍 O(len²) 캡). 표는 dimSim 0.3 가중이 있어
-    // 6/7 초과일 때만 확정 (0.3 + 0.7×(1/7) = 0.4 = 임계).
-    const mx = Math.max(pa[i].len, pb[j].len)
-    const cut = x.type === "table" ? 6 / 7 : 1 - SIMILARITY_THRESHOLD
-    if (mx > 0 && (mx - Math.min(pa[i].len, pb[j].len)) / mx > cut) return false
-    // 글자 구성 상한(similarityUpperBound) — 값은 blockSimilarity 와 같고 계산만 건너뛴다. 상한 글이 실제 비교 글과
-    // 같은 두 경우만: 둘 다 text 가 있는 블록, 둘 다 text 없는 표
-    if (x.text !== undefined && y.text !== undefined) {
-      if (similarityUpperBound(pa[i], pb[j]) < SIMILARITY_THRESHOLD) return false
-    } else if (x.text === undefined && y.text === undefined && x.table && y.table) {
-      if (tableDimSim(x.table, y.table) * 0.3 + similarityUpperBound(pa[i], pb[j]) * 0.7 < SIMILARITY_THRESHOLD) return false
-    }
-    return blockSimilarity(x, y) >= SIMILARITY_THRESHOLD
+    const dim = x.dims !== undefined && y.dims !== undefined ? 1 - Math.abs(x.dims - y.dims) / Math.max(x.dims, y.dims, 1) : undefined
+    const weigh = (content: number): number => dim === undefined ? content : dim * 0.3 + content * 0.7
+    const la = x.norm.length, lb = y.norm.length, mx = Math.max(la, lb)
+    if (mx > 0 && weigh(1 - (mx - Math.min(la, lb)) / mx) < SIMILARITY_THRESHOLD) return undefined
+    const pa = profileA[i] ??= textProfile(x.norm), pb = profileB[j] ??= textProfile(y.norm)
+    budget.left -= (pa.codes.length + pb.codes.length) >> 2
+    if (weigh(similarityUpperBound(pa, pb)) < SIMILARITY_THRESHOLD) return undefined
+    const cost = similarityCost(la, lb)
+    if (cost > budget.left) return undefined
+    budget.left -= cost
+    const sim = weigh(similarity(x.norm, y.norm))
+    return sim >= SIMILARITY_THRESHOLD ? sim : undefined
   }
-
-  // 짝 점수 — 짝 수가 먼저, 같으면 글이 같은 짝이 많은 정렬. 짝 수만 세면 비슷한 문단 사이에 하나가 끼었을 때
-  // 그대로인 문단을 끼인 문단과 짝지은 정렬과 동점이 되어, 역추적이 그대로인 문단을 '추가'로 밀어낼 수 있다.
-  // 짝 하나 = K, 같은 글이면 K + 1 (K > 짝 최대 수라 동일 가산점이 짝 수를 넘지 못한다. 최대값 ≈ min(m,n)² 라 Int32 안)
-  const na = a.map(blk => textOf(blk).replace(/\s+/g, " ").trim()) // normalizedSimilarity 와 같은 공백 정규화
-  const nb = b.map(blk => textOf(blk).replace(/\s+/g, " ").trim())
-  const K = Math.min(m, n) + 1
-  const weight = (i: number, j: number): number => na[i] === nb[j] ? K + 1 : K
-
-  // LCS with similarity threshold
-  const dp: Int32Array[] = Array.from({ length: m + 1 }, () => new Int32Array(n + 1))
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      if (passes(i - 1, j - 1)) {
-        dp[i][j] = Math.max(dp[i - 1][j - 1] + weight(i - 1, j - 1), dp[i - 1][j], dp[i][j - 1])
-      } else {
-        dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1])
-      }
-    }
-  }
-
-  // 역추적
-  const pairs: [number, number][] = []
-  let i = m, j = n
-  while (i > 0 && j > 0) {
-    if (passes(i - 1, j - 1) && dp[i][j] === dp[i - 1][j - 1] + weight(i - 1, j - 1)) {
-      pairs.push([i - 1, j - 1]); i--; j--
-    } else if (dp[i - 1][j] >= dp[i][j - 1]) {
-      i--
-    } else {
-      j--
-    }
-  }
-  pairs.reverse()
-
-  // 정렬 결과 조립
-  const result: [IRBlock | null, IRBlock | null][] = []
-  let ai = 0, bi = 0
-  for (const [pi, pj] of pairs) {
-    while (ai < pi) result.push([a[ai++], null])
-    while (bi < pj) result.push([null, b[bi++]])
-    result.push([a[ai++], b[bi++]])
-  }
-  while (ai < m) result.push([a[ai++], null])
-  while (bi < n) result.push([null, b[bi++]])
-
-  return result
 }
 
-function fallbackAlign(a: IRBlock[], b: IRBlock[]): [IRBlock | null, IRBlock | null][] {
-  const result: [IRBlock | null, IRBlock | null][] = []
-  const len = Math.max(a.length, b.length)
-  for (let i = 0; i < len; i++) {
-    result.push([a[i] || null, b[i] || null])
-  }
-  return result
-}
-
-// ─── 블록 유사도 ────────────────────────────────────
-
-function blockSimilarity(a: IRBlock, b: IRBlock): number {
-  if (a.type !== b.type) return 0
-
-  // 텍스트 기반 블록: paragraph, heading, list, image(alt text)
-  if (a.text !== undefined && b.text !== undefined) {
-    return normalizedSimilarity(a.text || "", b.text || "")
-  }
-
-  if (a.type === "table" && a.table && b.table) {
-    return tableSimilarity(a.table, b.table)
-  }
-
-  // separator 등 텍스트 없는 동일 타입 → 완전 일치
-  if (a.type === b.type) return 1
-
-  return 0
-}
-
-/** 표 구조 유사도 (차원) */
-function tableDimSim(a: IRTable, b: IRTable): number {
-  return 1 - Math.abs(a.rows * a.cols - b.rows * b.cols) / Math.max(a.rows * a.cols, b.rows * b.cols, 1)
-}
-
-function tableSimilarity(a: IRTable, b: IRTable): number {
-  const dimSim = tableDimSim(a, b)
-
-  // 내용 유사도 (셀 텍스트) — ragged 입력 방어(?.)
-  const textsA = a.cells.flat().map(c => c?.text ?? "").join(" ")
-  const textsB = b.cells.flat().map(c => c?.text ?? "").join(" ")
-  const contentSim = normalizedSimilarity(textsA, textsB)
-
-  return dimSim * 0.3 + contentSim * 0.7
+function tableText(table: IRTable): string {
+  return table.cells.flat().map(cell => cell?.text ?? "").join(" ")
 }
 
 // ─── 테이블 셀 diff ─────────────────────────────────
 
-function diffTableCells(a: IRTable, b: IRTable): CellDiff[][] {
-  const maxRows = Math.max(a.rows, b.rows)
-  const maxCols = Math.max(a.cols, b.cols)
-  const result: CellDiff[][] = []
+/**
+ * 칸 diff 를 낼 짝인가. 칸 diff 는 많아야 (두 표 행 수 합) × (큰 열 수) 칸이라, 차원이 크게 다른 짝은 입력 칸보다 훨씬 많아진다
+ * (1×200 표와 2,000×1 표: 칸 2,200개에 칸 diff 40만 개, 표 100쌍이면 4,002만 개·RSS 2.6GB). 이 크기가 두 표의 실제 칸 수 합의
+ * 2배(작은 표는 256칸)를 넘으면 칸 diff 를 내지 않는다(BlockDiff.cellDiffs 없음). 같은 차원·행이나 열 몇 개를 넣고 뺀 표는 늘 낸다
+ */
+function cellDiffsFit(a: IRTable, b: IRTable): boolean {
+  const cells = (t: IRTable) => t.cells.reduce((n, row) => n + (row?.length ?? 0), 0)
+  return (a.rows + b.rows) * Math.max(a.cols, b.cols) <= Math.max(256, 2 * (cells(a) + cells(b)))
+}
 
-  for (let r = 0; r < maxRows; r++) {
+/**
+ * 표 칸 diff: 행 글이 같은 행을 기준점으로 행부터 맞추고(넣은·뺀 행은 added·removed 행), 짝지은 행끼리 열 자리대로 칸을 견준다.
+ * 기준점 사이 행은 행 글 유사도로 짝짓는다. 종전엔 같은 자리 행끼리 견줘 가운데 행 하나를 넣으면 뒤 행이 모두 modified 였다
+ */
+function diffTableCells(a: IRTable, b: IRTable, budget: { left: number }): CellDiff[][] {
+  const maxCols = Math.max(a.cols, b.cols)
+  // 선언 rows/cols보다 실제 cells가 짧은 비정합(ragged) 입력 방어
+  const rowsOf = (t: IRTable) => Array.from({ length: t.rows }, (_, r) => Array.from({ length: t.cols }, (_, c) => t.cells[r]?.[c]?.text))
+  const rowsA = rowsOf(a), rowsB = rowsOf(b)
+  const ids = new Map<string, number>()
+  const idOf = (row: Array<string | undefined>): number => {
+    const key = row.map(text => text === undefined ? "\u0001" : normalize(text)).join("\u0000")
+    let id = ids.get(key)
+    if (id === undefined) ids.set(key, (id = ids.size))
+    return id
+  }
+  const item = (row: Array<string | undefined>) => ({ norm: normalize(row.map(text => text ?? "").join(" ")) })
+  const scorer = pairScorer(rowsA.map(item), rowsB.map(item), budget)
+
+  const result: CellDiff[][] = []
+  const emit = (rowA?: Array<string | undefined>, rowB?: Array<string | undefined>) => {
     const row: CellDiff[] = []
     for (let c = 0; c < maxCols; c++) {
-      // 선언 rows/cols보다 실제 cells가 짧은 비정합(ragged) 입력 방어
-      const cellA = r < a.rows && c < a.cols ? a.cells[r]?.[c]?.text : undefined
-      const cellB = r < b.rows && c < b.cols ? b.cells[r]?.[c]?.text : undefined
-
+      const cellA = rowA?.[c], cellB = rowB?.[c]
       let type: DiffChangeType
       if (cellA === undefined) type = "added"
       else if (cellB === undefined) type = "removed"
       else if (cellA === cellB) type = "unchanged"
       else type = "modified"
-
       row.push({ type, before: cellA, after: cellB })
     }
     result.push(row)
   }
+  let ra = 0, rb = 0
+  for (const [i, j] of alignSequences(Int32Array.from(rowsA, idOf), Int32Array.from(rowsB, idOf), scorer, () => budget.left > 0)) {
+    while (ra < i) emit(rowsA[ra++], undefined)
+    while (rb < j) emit(undefined, rowsB[rb++])
+    emit(rowsA[ra++], rowsB[rb++])
+  }
+  while (ra < rowsA.length) emit(rowsA[ra++], undefined)
+  while (rb < rowsB.length) emit(undefined, rowsB[rb++])
   return result
 }

@@ -9,6 +9,8 @@
  *    "11"처럼 흔한 수는 행 번호와 우연히 겹치므로 단위가 맞아야 한다
  */
 
+import { flattenStructuredListItems } from "../table/builder.js"
+
 /** 대조 입력 블록 — 표는 칸 글 행렬, 그 밖은 글 */
 export interface NumberCheckBlock {
   type: "table" | "text"
@@ -68,11 +70,16 @@ const isDistinctive = (value: string): boolean => value.includes(".") || value.r
 
 interface TableIndex {
   at: number
-  /** 단위 → 그 단위로 볼 수 있는 값들 */
+  /** 단위 → 칸 숫자에 그 단위가 붙은 값들 */
   valuesByUnit: Map<string, Set<string>>
+  /** 단위 표기("(억원)", "단위: 명")로 걸린 단위. 이 단위로는 표의 모든 수(bare)를 본다 */
+  noteUnits: Set<string>
   /** 표에 적힌 모든 수(단위 무관) */
   bare: Set<string>
 }
+
+/** 표가 이 단위를 쓰는가(칸 숫자에 붙었거나 단위 표기) */
+const usesUnit = (t: TableIndex, unit: string): boolean => t.valuesByUnit.has(unit) || t.noteUnits.has(unit)
 
 function indexTable(rows: string[][], at: number): TableIndex | null {
   const cells = rows.flat().map((c) => c ?? "")
@@ -80,19 +87,18 @@ function indexTable(rows: string[][], at: number): TableIndex | null {
   for (const cell of cells) for (const m of cell.matchAll(BARE_RE)) bare.add(canonicalValue(m[1]))
   if (bare.size < TABLE_MIN_NUMBERS) return null
   const valuesByUnit = new Map<string, Set<string>>()
-  const bucket = (unit: string): Set<string> => {
-    let set = valuesByUnit.get(unit)
-    if (!set) valuesByUnit.set(unit, (set = new Set()))
-    return set
-  }
+  const noteUnits = new Set<string>()
   for (const cell of cells) {
-    for (const m of cell.matchAll(QUANTITY_RE)) bucket(canonicalUnit(m[2])).add(canonicalValue(m[1]))
-    for (const m of cell.matchAll(UNIT_NOTE_RE)) {
-      const set = bucket(canonicalUnit(m[1] ?? m[2]))
-      for (const v of bare) set.add(v)
+    for (const m of cell.matchAll(QUANTITY_RE)) {
+      const unit = canonicalUnit(m[2])
+      let set = valuesByUnit.get(unit)
+      if (!set) valuesByUnit.set(unit, (set = new Set()))
+      set.add(canonicalValue(m[1]))
     }
+    // 단위 표기는 단위만 적어 두고 찾을 때 bare 를 본다. 표기 칸마다 표의 모든 수를 옮겨 담으면 칸 수의 제곱이었다("(억원)" 2만 칸 3.6초)
+    for (const m of cell.matchAll(UNIT_NOTE_RE)) noteUnits.add(canonicalUnit(m[1] ?? m[2]))
   }
-  return { at, valuesByUnit, bare }
+  return { at, valuesByUnit, noteUnits, bare }
 }
 
 /** 표 가까이의 본문 수치 가운데 그 표에서 찾지 못한 것 */
@@ -112,6 +118,9 @@ export function checkTableNumbers(blocks: NumberCheckBlock[]): { checked: number
     if (neighbours.length === 0) return
     const searchable = tables.filter((t) => Math.abs(t.at - i) <= FIND_BLOCKS)
     const done = new Set<string>()
+    // 문맥은 블록마다 한 번, 원문과 떨어진 평평한 글로 만든다. 지적마다 문단 전체를 접어 80자를 잘라 두면 조각마다 접은 문단 전체를
+    // 붙잡았다(표에 없는 수치 1만 개 문단 하나에 1.4GB)
+    let context: string | undefined
     for (const m of text.matchAll(QUANTITY_RE)) {
       const start = m.index ?? 0
       const end = start + m[0].length
@@ -121,19 +130,27 @@ export function checkTableNumbers(blocks: NumberCheckBlock[]): { checked: number
       const key = `${value}${unit}`
       if (done.has(key)) continue
       done.add(key)
-      if (!neighbours.some((t) => t.valuesByUnit.has(unit))) continue
+      if (!neighbours.some((t) => usesUnit(t, unit))) continue
       checked++
       const distinctive = isDistinctive(value)
-      const found = searchable.some((t) => t.valuesByUnit.get(unit)?.has(value) || (distinctive && t.bare.has(value)))
-      if (!found) review.push({ match: `${m[1]}${m[2]}`, context: text.replace(/\s+/g, " ").trim().slice(0, 80) })
+      const found = searchable.some((t) => t.valuesByUnit.get(unit)?.has(value) || ((distinctive || t.noteUnits.has(unit)) && t.bare.has(value)))
+      if (!found) review.push({ match: `${m[1]}${m[2]}`, context: (context ??= [...text.replace(/\s+/g, " ").trim().slice(0, 80)].join("")) })
     }
   })
   return { checked, review }
 }
 
+interface NumberLintIRBlock {
+  type: string
+  text?: string
+  table?: { cells: Array<Array<{ text: string } | undefined>> }
+  listMarker?: string
+  children?: NumberLintIRBlock[]
+}
+
 /** 파싱한 문서 IR → 대조 블록 (표는 칸 글, 문단·제목·목록은 글. 칸 안 표는 겉 표 칸 글로만 본다) */
-export function numberBlocksFromIR(blocks: Array<{ type: string; text?: string; table?: { cells: Array<Array<{ text: string } | undefined>> } }>): NumberCheckBlock[] {
-  return blocks.flatMap((b): NumberCheckBlock[] => {
+export function numberBlocksFromIR(blocks: NumberLintIRBlock[]): NumberCheckBlock[] {
+  return flattenStructuredListItems(blocks).flatMap((b): NumberCheckBlock[] => {
     if (b.type === "table" && b.table) return [{ type: "table", rows: b.table.cells.map((row) => row.map((c) => c?.text ?? "")) }]
     return b.text ? [{ type: "text", text: b.text }] : []
   })

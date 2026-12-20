@@ -1,6 +1,6 @@
 {
   "name": "zero1-dedoc",
-  "version": "4.25.40-zero1.1",
+  "version": "4.25.106-zero1.1",
   "description": "Zero1 Dedoc — multilingual text-layer PDF parsing and Korean HWP/HWPX, Office, CLI and MCP tools; a Kordoc fork",
   "type": "module",
   "exports": {
@@ -28,6 +28,7 @@
     "dev": "node scripts/build.mjs --watch",
     "test": "node --import tsx --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
+    "preflight": "node scripts/preflight.mjs",
     "bench:gate": "node bench/verify-pages.mjs --gate && node bench/score.mjs && node bench/roundtrip.mjs --gate && node bench/pdf-table-gt.mjs --gate --no-ocr && node bench/pdf-text-gt.mjs --gate && node bench/annex-gt.mjs --gate && node bench/formats-sweep.mjs --gate && node bench/fuzz-sweep.mjs --gate && node bench/verify-reflow.mjs --gate && node bench/redact-bench.mjs --gate && node bench/ocr-accuracy.mjs --gate && node bench/hwp2hwpx.mjs --gate",
     "bench:visual": "node bench/visual/verify-visual.mjs --gate",
     "bench:german-smoke": "node bench/zero1-german-smoke.mjs",
@@ -42,6 +43,7 @@
     "sync-meta": "node scripts/sync-meta.mjs",
     "license:check": "node scripts/check-licenses.mjs",
     "sbom": "npm sbom --sbom-format cyclonedx --omit dev --sbom-type library > sbom.cdx.json",
+    "prepack": "node scripts/check-dist-version.mjs",
     "prepublishOnly": "node scripts/sync-meta.mjs --check && node scripts/check-notices.mjs && node scripts/check-licenses.mjs && npm audit --audit-level=low && npm run typecheck && npm run test && npm run build && node bench/gate-if-corpus.mjs"
   },
   "keywords": [

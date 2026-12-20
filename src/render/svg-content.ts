@@ -1,10 +1,12 @@
 /** 문단·글상자·그룹 개체 그리기와 페이지 출력 문맥. */
 
 import { findChildByLocalName } from "../hwpx/parser-shared.js"
+import { stripXmlIllegal } from "../hwpx/gen-ids.js"
 import { measureTextWidth, faceClassOf } from "../hwpx/text-metrics.js"
-import { DEFAULT_CHAR, type RenderStyles } from "./head-styles.js"
+import { DEFAULT_CHAR, docColor, type RenderStyles } from "./head-styles.js"
 import { glyphWidth, joinsJamo } from "./reflow.js"
 import { mapPuaText } from "../shared/pua.js"
+import { KordocError } from "../utils.js"
 import { latexToPlain } from "./equation-text.js"
 import { layoutFractions } from "./equation-layout.js"
 import { hwpEquationToLatex } from "../hwp5/equation.js"
@@ -12,15 +14,16 @@ import { RegionCollector, type PageBBox } from "./scene.js"
 import { nextParaNumber, type NumberCounters } from "./para-number.js"
 import { ln, elements, num, type Seg, type ParaChar, OBJ_TAGS, FORM_TAGS, type ParaObj, type ParaModel, buildPara, tabAdvance, paraHeadAdvance, type ExtentMemo, cellContentExtent, measureTableHeight, captionOf, captionExtra } from "./para-model.js"
 import { planTableRows } from "./table-pages.js"
+import { maxOf } from "./layout.js"
 import { mulAffine, objectGeometry, renderingMatrix, shapeGeometry, rotatedBounds, SHAPE_TAGS, type Affine, type RegionRotation } from "./shape-geometry.js"
-import { anchorObject, linePushedBy } from "./object-anchor.js"
+import { anchorObject, linePushedBy, paraVertOffset, stackedFloatTops } from "./object-anchor.js"
+import type { RenderProbe } from "./page-probe.js"
 
 export function escapeXml(s: string): string {
-  return s
-    // XML 1.0 금지 C0 제어문자 제거(탭 0x09·개행 0x0A·CR 0x0D는 유지) — 남기면 산출 SVG가
-    // 불법 XML이라 뷰어·브라우저가 그 페이지 렌더를 통째로 중단한다("PCDATA invalid Char value").
-    // gen-ids.escapeXml·source-map.escapeXmlText와 같은 계약 (rhwp #3382 동종)
-    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
+  // XML 1.0 에 쓸 수 없는 글자를 지운다: C0 제어문자(탭 0x09·개행 0x0A·CR 0x0D는 유지), U+FFFE·U+FFFF, 짝 없는 대리 쌍.
+  // 남기면 산출 SVG가 불법 XML이라 뷰어·브라우저가 그 페이지 렌더를 통째로 중단한다("PCDATA invalid Char value").
+  // 생성 경로 gen-ids.escapeXml 과 같은 글자를 지운다 (rhwp #3382 동종)
+  return stripXmlIllegal(s)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
 }
 
@@ -41,6 +44,8 @@ export interface Ctx {
   escOrigin?: { x: number; y: number; w: number }
   /** 다단 구역의 단 폭·간격 — 최상위 떠 있는 개체의 단(COLUMN·PARA) 기준을 앵커 줄의 단으로 잡는다 */
   cols?: { w: number; gap: number }
+  /** 지역 좌표 다단 구역의 본문 — 쪽을 넘는 최상위 표는 다음 단으로 이어진다(단 수·폭·간격·본문 왼쪽) */
+  colFlow?: { n: number; w: number; gap: number; x0: number }
   /** 쪽에서 갈린 본문 표 칸의 문단을 그리는 중 — 그 문단의 떠 있는 표도 쪽에서 가른다 */
   splitCell?: boolean
   /** 갈린 칸 안 표가 이어지는 쪽에서 다시 시작하는 자리(바깥 표의 이어진 쪽 위 + 칸 위 여백) */
@@ -55,9 +60,10 @@ export interface Ctx {
   page: number
   geom: PageGeom
   styles: RenderStyles
-  images: Map<string, { dataUri: string; symId?: string; orgW?: number; orgH?: number }>
-  /** 이미지 심볼 defs — dataURI는 여기 1회만, 본문은 <use> 참조 (occurrence당 재emit 금지) */
-  defs: string[]
+  images: Map<string, RenderImage>
+  /** defs(칸 잘라 내기·그라데이션·그림 심볼·그림 채움). 그림은 심볼 하나로 두고 본문은 <use> 참조 (occurrence당 재emit 금지).
+   *  그림 항목은 원본 바이트만 들고 data URI 는 쪽 SVG 를 조립할 때 만든다(svgDefText) */
+  defs: SvgDef[]
   /** 검색어 형광펜 (소문자 정규화, 빈 문자열 제거) */
   highlights: string[]
   /** 문단 번호 카운터 — 그리는 순서(문서 순서)로 센다. 전 구역 공유 */
@@ -65,6 +71,8 @@ export interface Ctx {
   warnings: string[]
   warned: Set<string>
   stats: { texts: number; images: number; tables: number; shapes: number }
+  /** 남은 SVG 그리기 글자(MAX_SVG_CHARS 부터): 전 구역 공유 */
+  svgBudget: { left: number }
   /** 셀/표 측정 메모 — 중첩표 지수 재계산 캡 (렌더 1회 공유) */
   extentMemo: ExtentMemo
   /** 개체 region 수집 — 그리는 순서로 결정적 id (#75). 전 구역 공유 */
@@ -73,13 +81,42 @@ export interface Ctx {
   parentStack: string[]
   /** 앞선 구역들의 페이지 수 누계 — 전역 1-based 페이지 = pageBase + page + 1 */
   pageBase: number
+  /** 앞선 구역에서 이어지는 찍는 쪽 번호 누계: 새 번호(newNum)로 다시 센 구역 뒤는 쪽 수 누계(pageBase)와 다르다 */
+  pageNumBase: number
+  /** 앞선 구역의 쪽 번호 위치(pageNum): 위치 컨트롤이 없는 구역은 이것을 잇는다 */
+  pageNumDecl?: PageNumDecl
   /** 이 구역 페이지의 실높이(HWPUNIT) — 단일 페이지 캔버스 연장 포함. region 하단 클램프용 */
   pageH: number
   paintJobs: PaintJob[] | null
   /** Same ancestor rotations as the SVG groups containing this object's paint. */
   regionRotations: Array<RegionRotation | Affine>
+  /** reflowPages 쪽 세기: 그린 문단 줄·개체의 쪽을 알린다(page-probe.ts). 그리기에는 쓰지 않는다 */
+  probe?: RenderProbe
 }
+/** 쪽 번호 위치 컨트롤과 그것이 든 쪽(구역 안 0부터)·run 글자 모양 */
+export interface PageNumDecl { el: Element; page: number; prId: string | null }
 export interface PaintJob { page: number; layer: number; z: number; draw: () => void; body?: boolean }
+
+/** 그림 원본(바이트·MIME). 조판 장면은 이것만 든다: data URI(base64 로 1.33배)는 쪽 SVG 를 조립할 때 그 쪽이 쓰는 그림만 만든다 */
+export interface RenderImage { bytes: Uint8Array; mime: string; symId?: string; orgW?: number; orgH?: number }
+
+/**
+ * 그림을 싣는 defs 항목(그림 심볼·그림 채움 무늬): 조립할 때 head + data URI + tail 로 푼다.
+ * symbol 은 그림 심볼 id(binN)로, 쪽 조립이 그 쪽 본문이 쓰는 심볼만 고른다. 그림 채움 무늬는 없다(종전처럼 쪽마다 싣는다)
+ */
+export interface ImageDef { head: string; image: RenderImage; tail: string; symbol?: string }
+export type SvgDef = string | ImageDef
+
+/** 그림 원본 → data URI(MIME 은 고정 낱말, base64 는 XML 에 그대로 쓸 수 있는 글자뿐) */
+export function imageDataUri(img: RenderImage): string {
+  const b = img.bytes
+  return `data:${img.mime};base64,${Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("base64")}`
+}
+
+/** defs 항목 → SVG 글. 그림 항목은 여기서 data URI 를 만든다(uri 를 주면 그 글) */
+export function svgDefText(d: SvgDef, uri?: (img: RenderImage) => string): string {
+  return typeof d === "string" ? d : d.head + (uri ?? imageDataUri)(d.image) + d.tail
+}
 
 export const pt = (u: number): string => String(Math.round(u) / 100)
 /** HWPUNIT → pt (소수 둘째 자리) */
@@ -104,7 +141,14 @@ export function parentId(ctx: Ctx): string | undefined {
   return ctx.parentStack.length ? ctx.parentStack[ctx.parentStack.length - 1] : undefined
 }
 
+/**
+ * 문서 하나의 쪽 SVG 그리기 글자 상한(그림 data URI 는 defs 라 빼고): 글·도형마다 요소를 쌓아 59KB HWPX 가 SVG 2.5억 바이트·RSS 1.78GB 였다.
+ * 코퍼스 표본 50건 가운데 가장 큰 384쪽 편람이 그리기 570만 자라 그 10배 남짓
+ */
+export const MAX_SVG_CHARS = 64 * 1024 * 1024
+
 export function emit(ctx: Ctx, s: string): void {
+  if ((ctx.svgBudget.left -= s.length) < 0) throw new KordocError(`SVG 그리기 총량이 문서 상한(${MAX_SVG_CHARS.toLocaleString("en-US")}자)을 넘었습니다`)
   ctx.pages[ctx.page].push(s)
 }
 
@@ -172,7 +216,7 @@ function planLines(m: ParaModel, styles: RenderStyles, numText = ""): LinePlan[]
   const bu = geom?.bullet ?? (numText && geom?.number ? { ch: numText, ...geom.number } : undefined)
   const firstPr = m.chars.find(c => c.ch !== "")?.prId ?? null
   const bst = (bu?.charPrId != null ? styles.charPr.get(bu.charPrId) : firstPr != null ? styles.charPr.get(firstPr) : undefined) ?? DEFAULT_CHAR
-  const headW = bu?.useInstWidth === false ? [...bu.ch].reduce((w, ch) => w + glyphWidth(ch, bst, false).w, 0) : bu ? measureTextWidth(bu.ch, bst.height, bst.ratio, { spacingPct: bst.spacing, faceClass: faceClassOf(bst.face) }) : 0
+  const headW = bu?.useInstWidth === false ? [...bu.ch].reduce((w, ch) => w + glyphWidth(ch, bst, ch === "\u00ad").w, 0) : bu ? measureTextWidth(bu.ch, bst.height, bst.ratio, { spacingPct: bst.spacing, faceClass: faceClassOf(bst.face) }) : 0
   const bulletW = bu ? paraHeadAdvance(bu, bst.height, headW) : 0
   const plans: LinePlan[] = []
   // 탭 앞 x 에는 글자처럼 취급하는 개체 폭(바깥 여백 좌우 포함)도 든다 — reflow 와 같다. 빼면 내어쓰기 자동 탭이 개체 폭만큼 더 길어진다
@@ -319,6 +363,7 @@ export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx:
   for (let li = 0; li < plans.length; li++) {
     const plan = plans[li]
     if (segPages && segPages[li] !== undefined) ctx.page = segPages[li]
+    ctx.probe?.line(p, ctx.pageBase + ctx.page, li)
     const { seg } = plan
     if (hasText) {
       const lineBox = bboxOf(ctx, ox + seg.horzpos, oy + seg.vertpos, seg.horzsize, seg.textheight)
@@ -347,11 +392,26 @@ export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx:
       emit(ctx, `<text ${attrs.join(" ")}>${escapeXml(plan.bullet.ch)}</text>`)
       ctx.stats.texts++
     }
+    // 확장 평면 글자(서로게이트 쌍, 뒤 슬롯이 빈 자리)는 빈 자리에서 조각이 끊겨 글자마다 <text> 하나였다(확장 B 한자 59KB HWPX 가
+    // SVG 2.5억 바이트). 서로게이트 빈 자리로만 갈린 잇단 조각은 꼴(x 밖 속성)이 같으면 한 <text> 안에 조각마다 <tspan x> 로 묶는다.
+    // 글자 자리는 조각마다 x 를 주던 때와 같다. 조각이 하나면 종전 그대로 낸다
+    let group: { head: string; one: string; spans: string[] } | null = null
+    /** 지금 조각이 앞 조각과 서로게이트 빈 자리로만 갈렸다 */
+    let joinable = false
+    const flush = (): void => {
+      if (!group) return
+      emit(ctx, group.spans.length === 1 ? group.one : `<text ${group.head}>${group.spans.join("")}</text>`)
+      group = null
+    }
     while (i < plan.end && i < m.chars.length) {
-      if (i >= plan.textEnd && m.chars[i].ch === " ") { i++; continue }
+      if (i >= plan.textEnd && m.chars[i].ch === " ") { i++; joinable = false; continue }
       // 필러 슬롯(컨트롤·서로게이트 자리)은 그리지 않고 건너뛴다 —
       // 인라인 개체의 폭 전진은 개체 첫 슬롯에서 1회 수행
       if (m.chars[i].ch === "") {
+        // 서로게이트 뒤 빈 자리(그리는 것·폭 없음)면 앞뒤 조각을 묶을 수 있다
+        const prevCh = i > 0 ? m.chars[i - 1].ch : ""
+        joinable = !m.chars[i].ctrlText && !m.chars[i].tab && (prevCh.codePointAt(0) ?? 0) > 0xffff && !m.objs.some(o => o.inline && o.index === i)
+        if (!joinable) flush()
         // 글을 그리는 컨트롤(주석 머리 번호 "1)"·각주·미주 본문 참조 번호) — reflow 와 같은 폭으로 그 자리에 그린다(참조 번호는 위첨자 크기·위로)
         const ct = m.chars[i].ctrlText
         if (ct) {
@@ -407,15 +467,21 @@ export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx:
       }
       const renderSeg = (text: string, cx: number, hit: boolean): number => {
         const sw = measure(text) * scale + (plan.spaceAdd && i >= plan.fixedTo ? plan.spaceAdd * spacesIn(text) : 0) + (plan.charAdd && i >= plan.fixedTo ? plan.charAdd * [...text].filter(ch => ch !== " ").length : 0)
+        // 앞 조각과 이어 묶을 수 있는 것은 이 조각의 첫 마디뿐(형광펜으로 나뉜 뒤 마디는 아니다)
+        const join = joinable
+        joinable = false
+        if (st.shade || hit) flush()
         // 글자 음영 — 글자 상자(기준선 위 0.85·크기부터 크기만큼, 한컴 PDF 13pt 글자의 음영 상자 13.07pt)
         if (st.shade) emit(ctx, `<rect x="${pt(cx)}" y="${pt(glyphY(st.height) - Math.round(st.height * 0.85))}" width="${pt(sw)}" height="${pt(st.height)}" fill="${escapeXml(st.shade)}"/>`)
         if (hit) {
           emit(ctx, `<rect x="${pt(cx)}" y="${pt(oy + seg.vertpos)}" width="${pt(sw)}" height="${pt(seg.textheight)}" fill="#ffd54f" fill-opacity="0.45"/>`)
         }
-        if (text.trim().length > 0) {
+        // 크기 0 글자는 그리지 않는다(한컴 인쇄에 없다. 쪽 글 뽑기·나란히 비교에 안 보이는 글이 잡혔다)
+        if (text.trim().length > 0 && fh > 0) {
           const attrs: string[] = [`x="${pt(cx)}"`, `y="${pt(glyphY(st.height) - raise)}"`, `font-size="${pt(fh)}"`]
           if (st.fontFamily) attrs.push(`font-family="${escapeXml(st.fontFamily)}"`)
-          if ([...text].length > 1 && sw > 50) {
+          const fit = [...text].length > 1 && sw > 50
+          if (fit) {
             attrs.push(`textLength="${pt(sw)}"`, `lengthAdjust="${scale < 1 ? "spacingAndGlyphs" : "spacing"}"`)
           }
           if (st.bold) attrs.push(`font-weight="bold"`)
@@ -423,7 +489,16 @@ export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx:
           if (st.underline) attrs.push(`text-decoration="underline"`)
           if (st.color) attrs.push(`fill="${escapeXml(st.color)}"`)
           // 한컴 기호 PUA(Wingdings 계열·보충 사용자 영역)는 파서와 같은 표로 표준 기호로 바꿔 그린다 — 폭은 원래 글자로 쟀다(뷰어에 그 글꼴이 없어 빈 상자가 되던 것)
-          emit(ctx, `<text ${attrs.join(" ")}>${escapeXml(mapPuaText(text))}</text>`)
+          const body = escapeXml(mapPuaText(text))
+          const one = `<text ${attrs.join(" ")}>${body}</text>`
+          // 폭 맞춤(textLength)은 <text> 전체에 걸려 묶지 않는다
+          if (fit || hit) { flush(); emit(ctx, one) }
+          else {
+            const head = attrs.slice(1).join(" ")
+            const span = `<tspan ${attrs[0]}>${body}</tspan>`
+            if (group && join && group.head === head) group.spans.push(span)
+            else { flush(); group = { head, one, spans: [span] } }
+          }
           ctx.stats.texts++
         }
         return sw
@@ -461,7 +536,9 @@ export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx:
         cursor = segCur
       }
       i = j
+      joinable = false
     }
+    flush()
   }
   if (gOpenOn >= 0) ctx.pages[gOpenOn].push("</g>")
 
@@ -551,10 +628,17 @@ export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx:
       // 앵커 줄이 다음 쪽 첫 줄로 넘어간 문단의 위아래 개체는 앞 쪽, 그 줄이 앞 쪽에 이어졌을 자리(앞 줄 끝 + 줄 간격)에 남는다
       // (한컴 PDF: 인라인 표 줄 64153 뒤 둘째 줄(저장 vertpos 0, 다음 쪽)에 앵커한 글상자가 앞 쪽 표 줄 아래 — 다음 쪽 줄 자리를 앞 쪽에 쓰면 쪽 맨 위)
       let carried: number | undefined
+      /** 앞 쪽에 들지 않아 앵커 줄 쪽에 둘 개체의 쪽 */
+      let ownPage: number | undefined
       if (segPages && anchorK > 0 && segPages[anchorK] !== segPages[0] && segPages[anchorK - 1] === segPages[0] && wrapA === "TOP_AND_BOTTOM" &&
         (findChildByLocalName(o.el, "pos")?.getAttribute("vertRelTo") ?? "PARA") === "PARA") {
         const s0 = plans[anchorK - 1].seg
         carried = s0.vertpos + s0.textheight + (s0.spacing ?? 0)
+        // 앞 쪽 남은 자리에 개체(오프셋·바깥 여백·캡션 포함)가 들지 않으면 앞 쪽으로 끌어오지 않는다: 앵커 줄 쪽에서 그 쪽 맨 위를 문단 위로 본다
+        // (한컴 PDF: 쪽을 넘긴 문단 10째 줄에 오프셋 8400 으로 앵커한 363pt 그림이 다음 쪽 본문 위 + 84pt. 앞 쪽에 두면 캡션까지 용지 밖)
+        const posK = findChildByLocalName(o.el, "pos"), omK = findChildByLocalName(o.el, "outMargin")
+        const need = paraVertOffset(posK) + num(omK, "top") + o.height + captionExtra(o.el) + num(omK, "bottom")
+        if (carried + need > ctx.geom.BODY_H && need <= ctx.geom.BODY_H) { carried = undefined; ownPage = segPages[anchorK] }
       }
       const firstLine = anchorLineV === undefined || anchorLineV === baseV
       let { x, y } = anchorObject(o, ax, oy, objBaseV, aw, ctx, anchorLineV, stay ? sbA : false, (firstLine || wrapA === "SQUARE") && pTop !== undefined && pTop < baseV ? pTop : undefined, anchorLineH, firstLine ? sbA : 0,
@@ -562,8 +646,11 @@ export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx:
         m.chars.slice(o.index).some(c => c.ch.trim() !== "") && !!anchorSeg && plans.length > 0 && plans[0].seg !== anchorSeg &&
           Math.abs(plans[0].seg.horzsize - anchorSeg.horzsize) <= 100 && anchorSeg.horzpos + anchorSeg.horzsize < aw - 1000 ? "top" : m.chars.slice(o.index).some(c => c.ch.trim() !== "") ? "mid" : "end")
       if (carried !== undefined) {
-        const posC = findChildByLocalName(o.el, "pos"), rawC = num(posC, "vertOffset")
-        y = oy + carried + num(findChildByLocalName(o.el, "outMargin"), "top") + Math.max(0, rawC >= 2 ** 31 ? rawC - 2 ** 32 : rawC)
+        y = oy + carried + num(findChildByLocalName(o.el, "outMargin"), "top") + paraVertOffset(findChildByLocalName(o.el, "pos"))
+      }
+      if (ownPage !== undefined) {
+        ctx.page = ownPage
+        y = oy + num(findChildByLocalName(o.el, "outMargin"), "top") + paraVertOffset(findChildByLocalName(o.el, "pos"))
       }
       // 같은 문단의 위아래 배치 개체 둘 이상은 문단 영역 위부터 겹치지 않고 차례로 쌓인다 — reflow 와 같은 규칙
       // (한컴 PDF: 보도자료 머리 표 셋 3481·2797·12846 이 쪽 위부터 차례로, 첫 줄 20822 는 그 아래)
@@ -571,24 +658,13 @@ export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx:
       let stackTop = depth === 0 ? pTop ?? 0 : cellParaTop(p, ctx.styles.paraGeom)
       if (tbFloats >= 2 && wrapA === "TOP_AND_BOTTOM" && stackTop !== undefined) {
         if (!tbStack) {
-          // 문서 순서(앵커 글자 순)로 쌓는다 — 개체 목록은 그리는 순서일 수 있다. 겹침 허용(allowOverlap=1) 개체는 쌓지 않는다
-          // (한컴 PDF: 겹침 허용 글상자 둘은 같은 자리에 겹친다)
-          tbStack = new Map()
-          // 가로로 겹치는 앞 개체 아래로만 쌓는다 — 옆에 나란한 개체(가로 오프셋 24181, 세로 −1630)는 제 오프셋 자리
-          const placed: { x0: number; x1: number; bottom: number }[] = []
-          const stackable = m.objs.filter(q => !q.inline && (q.el.getAttribute("textWrap") ?? "TOP_AND_BOTTOM") === "TOP_AND_BOTTOM" && (findChildByLocalName(q.el, "pos")?.getAttribute("vertRelTo") ?? "PARA") === "PARA" && findChildByLocalName(q.el, "pos")?.getAttribute("allowOverlap") !== "1")
-          for (const q of stackable.length >= 2 ? stackable.sort((a, b) => a.index - b.index) : []) {
-            const posQ = findChildByLocalName(q.el, "pos"), omQ = findChildByLocalName(q.el, "outMargin"), raw = num(posQ, "vertOffset")
-            const x0 = num(posQ, "horzOffset"), x1 = x0 + num(omQ, "left") + q.width + num(omQ, "right")
-            const below = Math.max(0, ...placed.filter(r => r.x0 < x1 && x0 < r.x1).map(r => r.bottom))
-            // 칸 안에선 위로 올린 오프셋이 문단 위에서 멈춘다(anchorObject 와 같다)
-            const top = Math.max(below, depth > 0 ? Math.max(0, raw) : raw)
-            tbStack.set(q.el, top + num(omQ, "top"))
-            placed.push({ x0, x1, bottom: top + num(omQ, "top") + (q.tag === "tbl" ? Math.max(q.height, measureTableHeight(q.el, ctx.extentMemo)) : q.height) + num(omQ, "bottom") })
-          }
+          // 문서 순서로, 가로로 겹치는 앞 개체 아래로만 쌓는다(stackedFloatTops — 쪽 앞 패스와 같은 자리)
+          // (한컴 PDF: 겹침 허용 글상자 둘은 같은 자리에 겹친다, 옆에 나란한 개체(가로 오프셋 24181, 세로 −1630)는 제 오프셋 자리)
+          const st = stackedFloatTops(m, ctx.extentMemo, depth > 0)
+          tbStack = st.tops
           // 칸 안: 줄이 쌓은 개체 아래로 밀려 저장됐으면 문단 위 = 줄 − 쌓은 높이 — 앞 문단의 떠 있는 표가 칸 안 앞 문단 끝보다 아래로 뻗었다
           // (같은 판 PDF: 앞 문단 끝 1600, 줄 4532 − 쌓은 1700 = 2832 에 두 표)
-          if (depth > 0 && placed.length) tbStackTop = Math.max(stackTop, baseV - Math.max(...placed.map(r => r.bottom)))
+          if (depth > 0 && st.bottoms.length) tbStackTop = Math.max(stackTop, baseV - maxOf(st.bottoms))
         }
         if (depth > 0 && tbStackTop !== undefined) stackTop = tbStackTop
         const st = tbStack.get(o.el)
@@ -622,16 +698,19 @@ export function cellParaTop(p: Element, geom: RenderStyles["paraGeom"]): number 
 
 
 function drawObject(o: ParaObj, x: number, y: number, baseV: number, areaW: number, ctx: Ctx, depth: number): void {
+  ctx.probe?.obj(o.el, ctx.pageBase + ctx.page)
   if (!o.inline && depth === 0 && ctx.paintJobs) {
     const wrap = o.el.getAttribute("textWrap")
     const layer = wrap === "BEHIND_TEXT" ? -1 : wrap === "IN_FRONT_OF_TEXT" ? 1 : 0
-    const page = ctx.page, parents = [...ctx.parentStack], esc = ctx.escOrigin
+    const page = ctx.page, parents = [...ctx.parentStack], esc = ctx.escOrigin, flow = ctx.colFlow
     ctx.paintJobs.push({ page, layer, z: num(o.el, "zOrder"), body: !!ctx.bodyDx, draw: () => {
       ctx.page = page
       const saved = ctx.parentStack
       ctx.parentStack = parents
       ctx.escOrigin = esc
+      ctx.colFlow = flow
       drawObject(o, x, y, baseV, areaW, ctx, depth)
+      ctx.colFlow = undefined
       ctx.parentStack = saved
     } })
     return
@@ -673,7 +752,8 @@ function drawObject(o: ParaObj, x: number, y: number, baseV: number, areaW: numb
       const k = Math.min(o.width / (frac.w * size), o.height / ((frac.a + frac.d) * size)), em = size * Math.max(0.5, Math.min(1.5, k))
       const by = y + Math.round(o.height * (Number.isFinite(bl) && bl > 0 ? bl / 100 : frac.a / (frac.a + frac.d)))
       const x0 = x + Math.max(0, (o.width - frac.w * em) / 2)
-      const color = o.el.getAttribute("textColor"), fill = color && color !== "#000000" ? escapeXml(color) : null
+      // 글색은 #RRGGBB 만(docColor). 칠 속성에 url(…) 이 그대로 나가면 쪽 SVG 를 연 브라우저가 바깥 주소를 받아 간다
+      const color = docColor(o.el.getAttribute("textColor")), fill = color && color !== "#000000" ? escapeXml(color) : null
       for (const op of frac.ops) {
         const ox = x0 + op.x * em, oy = by - op.y * em
         if (op.rule) emit(ctx, `<line x1="${pt(ox)}" y1="${pt(oy)}" x2="${pt(ox + op.rule * em)}" y2="${pt(oy)}" stroke="${fill ?? "#000"}" stroke-width="${pt(em * 0.05)}"/>`)
@@ -685,7 +765,7 @@ function drawObject(o: ParaObj, x: number, y: number, baseV: number, areaW: numb
     } else if (text && o.width > 0) {
       const bl = Number(o.el.getAttribute("baseLine")), size = num(o.el, "baseUnit", 1000)
       const by = y + Math.round(o.height * (Number.isFinite(bl) && bl > 0 ? bl / 100 : 0.85))
-      const color = o.el.getAttribute("textColor")
+      const color = docColor(o.el.getAttribute("textColor"))
       const attrs = [`x="${pt(x)}"`, `y="${pt(by)}"`, `font-size="${pt(size)}"`, `font-family="'Times New Roman','HCR Batang','Noto Serif KR',serif"`]
       if ([...text].length > 1) attrs.push(`textLength="${pt(o.width)}"`, `lengthAdjust="spacingAndGlyphs"`)
       if (color && color !== "#000000") attrs.push(`fill="${escapeXml(color)}"`)

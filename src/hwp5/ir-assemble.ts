@@ -6,7 +6,7 @@
  * 좌표 셀 → builder 직접 배치(후행 빈 열 트림 계약)와 손상 표(겹친 앵커) 정리.
  */
 
-import { buildTable, captionedText, convertTableToText, MAX_COLS, MAX_ROWS } from "../table/builder.js"
+import { buildTable, captionedText, convertTableToText, MAX_COLS, MAX_TABLE_CELLS } from "../table/builder.js"
 import type { CellContext, IRBlock, IRTable, IRSpan, InlineStyle } from "../types.js"
 import { CELL_EDGES, type Edges } from "../table/layout-frames.js"
 import { TOC_ENTRY_BLOCKS } from "../toc-entry.js"
@@ -48,6 +48,9 @@ export interface ParaEmitInput {
   /** 인라인 강조 span (굵게·기울임·취소선·밑줄) — 글이 한 문단 블록으로만 나갈 때 붙인다(HWPX run-spans 대칭) */
   spans?: IRSpan[]
 }
+
+/** 문단 머리표(자동번호·글머리표) 자리의 강조 없는 span — 칸 혼합 가드가 본문 글로 셈하지 않는다 */
+const HEAD_MARKER_SPANS = new WeakSet<IRSpan>()
 
 /** 문단 1개 → [문단 블록(들), 개체 블록] */
 export function emitParagraphBlocks(p: ParaEmitInput): IRBlock[] {
@@ -93,7 +96,7 @@ export function emitParagraphBlocks(p: ParaEmitInput): IRBlock[] {
         if (obj.inline && lineOpen) for (const b of obj.blocks) INLINE_JOIN.add(b)
         lineOpen = obj.inline
       }
-      blocks.push(...obj.blocks)
+      for (const b of obj.blocks) blocks.push(b) // 하나씩: 글상자 문단 12만 개면 push(...) 펼침이 호출 스택을 넘는다
     }
     while (segIdx < segments.length) flush()
     // 글 조각이 하나도 없는 각주 anchor — 각주 내용 자체를 문단으로 보존 (아래 단일 문단 경로와 같다)
@@ -109,7 +112,13 @@ export function emitParagraphBlocks(p: ParaEmitInput): IRBlock[] {
       pageNumber,
     }
     if (p.headingLevel > 0) block.level = p.headingLevel
-    else if (p.spans) block.spans = headMarker ? [{ text: `${headMarker} ` }, ...p.spans] : p.spans
+    else if (p.spans) {
+      if (headMarker) {
+        const marker: IRSpan = { text: `${headMarker} ` }
+        HEAD_MARKER_SPANS.add(marker)
+        block.spans = [marker, ...p.spans]
+      } else block.spans = p.spans
+    }
     if (p.tocEntry) TOC_ENTRY_BLOCKS.add(block)
     if (style) {
       block.style = style
@@ -124,7 +133,7 @@ export function emitParagraphBlocks(p: ParaEmitInput): IRBlock[] {
     // 본문 없는 각주 anchor — 각주 내용 자체를 문단으로 보존
     blocks.push({ type: "paragraph", text: `(주: ${footnotes.join("; ")})`, pageNumber })
   }
-  for (const obj of objects) blocks.push(...obj.blocks)
+  for (const obj of objects) for (const b of obj.blocks) blocks.push(b)
   return blocks
 }
 
@@ -189,7 +198,8 @@ export function cellTextFromBlocks(blocks: IRBlock[]): { text: string; hasStruct
       add(b.text.replace(/[ \t]+/g, " "), b)
       // 칸 문단은 HWPX 외래 문서처럼 혼합 가드 — 칸 전체가 굵게·기울임이면(머리 행·라벨 열의 구조 서식) 표지를 달지 않는다.
       // 남은 강조 span 이 있는 칸은 블록째 남긴다(칸 마크다운에 강조 표지)
-      if (b.spans && !b.spans.some(s => s.strike || s.underline) && !b.spans.some(s => !(s.bold || s.italic))) delete b.spans
+      // 문단 머리표 span 은 셈하지 않는다 — HWPX 는 자동번호·글머리표 접두를 빼고 run 만 본다(굵은 부제 "- **…**" 칸)
+      if (b.spans && !b.spans.some(s => s.strike || s.underline) && !b.spans.some(s => !(s.bold || s.italic) && !HEAD_MARKER_SPANS.has(s))) delete b.spans
       if (b.spans?.length) hasStructure = true
     }
   }
@@ -215,7 +225,9 @@ function resolveCellOverlaps<T extends AddressedCell>(cells: T[], rows: number, 
   const owner = new Map<number, T>()
   const out: T[] = []
   for (const cell of cells) {
-    const r0 = cell.rowAddr ?? 0, c0 = cell.colAddr ?? 0
+    // 격자 밖 앵커(행·열·칸 상한)는 마지막 행·열 칸으로: 그 칸 주인이 있으면 글을 잇고, 없으면 그 자리에 놓는다
+    const r0 = Math.min(cell.rowAddr ?? 0, rows - 1), c0 = Math.min(cell.colAddr ?? 0, cols - 1)
+    const moved = r0 !== (cell.rowAddr ?? 0) || c0 !== (cell.colAddr ?? 0)
     const hit = owner.get(r0 * cols + c0)
     if (hit) {
       if (cell.blocks?.length) {
@@ -234,11 +246,23 @@ function resolveCellOverlaps<T extends AddressedCell>(cells: T[], rows: number, 
     scan: for (let r = r0 + 1; r < r0 + rsIn; r++) {
       for (let c = c0; c < c0 + Math.min(cs, csIn); c++) if (owner.has(r * cols + c)) { rs = r - r0; break scan }
     }
-    const placed = cs === cell.colSpan && rs === cell.rowSpan ? cell : { ...cell, colSpan: cs, rowSpan: rs }
+    const placed = moved ? { ...cell, rowAddr: r0, colAddr: c0, colSpan: cs, rowSpan: rs }
+      : cs === cell.colSpan && rs === cell.rowSpan ? cell : { ...cell, colSpan: cs, rowSpan: rs }
     for (let r = r0; r < Math.min(r0 + rs, rows); r++) for (let c = c0; c < Math.min(c0 + cs, cols); c++) owner.set(r * cols + c, placed)
     out.push(placed)
   }
   return out
+}
+
+/** buildAddressedTable 이 세울 격자의 행·열 수. 호출측이 표를 세우기 전에 칸 수(행 × 열)를 잴 때도 쓴다 */
+export function addressedGridSize(cells: AddressedCell[], rows: number, cols: number, rowCap = Infinity): { rows: number; cols: number } {
+  for (const c of cells) {
+    rows = Math.max(rows, (c.rowAddr ?? 0) + 1)
+    cols = Math.max(cols, (c.colAddr ?? 0) + 1)
+  }
+  cols = Math.min(cols, MAX_COLS)
+  rows = Math.min(rows, rowCap, Math.floor(MAX_TABLE_CELLS / Math.max(cols, 1)))
+  return { rows, cols }
 }
 
 /**
@@ -247,12 +271,15 @@ function resolveCellOverlaps<T extends AddressedCell>(cells: T[], rows: number, 
  * 자체 그리드를 그대로 IRTable 로 내 빈 입력란 열이 남았다 — 같은 문서 HWPX 보다 1~9열 넓음(서식 표 300+ 실측).
  * 행 묶음은 rowAddr 기준(HWPX <tr> 과 같은 경계), 셀 blocks·제목 셀은 좌표로 재부착.
  * 손상 레코드(행·열 0, 표 밖 앵커)는 표를 버리지 않고 셀 좌표까지 넓힌다 — 글 손실 금지
+ * 격자는 열 MAX_COLS, 행은 칸 예산(MAX_TABLE_CELLS: 열이 적은 긴 표는 1만 행을 넘어도 담는다, builder buildTable 과 같은 예산)과
+ * 호출자 상한(rowCap) 안. 그 밖 앵커의 글은 마지막 행·열 칸에 합치고 onFold 로 그 칸 수를 알린다(종전엔 1만 행·200열 뒤 칸 글이
+ * 경고 없이 빠졌다: 같은 문서 HWPX 는 남는다)
  */
-export function buildAddressedTable(cells: AddressedCell[], rows: number, cols: number, keepAnchoredEmptyCols?: boolean): IRTable | null {
-  for (const c of cells) {
-    rows = Math.max(rows, Math.min((c.rowAddr ?? 0) + 1, MAX_ROWS))
-    cols = Math.max(cols, Math.min((c.colAddr ?? 0) + 1, MAX_COLS))
-  }
+export function buildAddressedTable(cells: AddressedCell[], rows: number, cols: number, keepAnchoredEmptyCols?: boolean,
+  rowCap = Infinity, onFold?: (cells: number) => void): IRTable | null {
+  ;({ rows, cols } = addressedGridSize(cells, rows, cols, rowCap))
+  const outside = cells.filter(c => (c.rowAddr ?? 0) >= rows || (c.colAddr ?? 0) >= cols).length
+  if (outside > 0) onFold?.(outside)
   const placed = resolveCellOverlaps(cells, rows, cols)
   const byRow: AddressedCell[][] = Array.from({ length: rows }, () => [])
   for (const c of placed) {

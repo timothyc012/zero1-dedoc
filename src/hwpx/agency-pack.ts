@@ -12,14 +12,16 @@
 
 import JSZip from "jszip"
 import { createHash } from "crypto"
-import { loadTemplateZip, packTemplateZip } from "./template-zip.js"
+import { loadTemplateZip, packTemplateZip, scrubMeta } from "./template-zip.js"
 import { markdownToHwpxFromTemplate, pickBodySection } from "./gen-from-template.js"
-import { elementAt, isMarkerChar, lineRole, paraPlain, parsePara, removeElements, type RoleKey } from "./template-scan.js"
+import { docHeadCells, elementAt, hostTable, isMarkerChar, lineRole, paraPlain, parsePara, removeElements, tableInfo, type RoleKey } from "./template-scan.js"
 import { topLevelParagraphs } from "../roundtrip/structure-edit.js"
 import { mapPuaText } from "../shared/pua.js"
-import { MAX_DECOMPRESS_SIZE, readZipEntry } from "./parser-shared.js"
+import { MAX_DECOMPRESS_SIZE, readZipEntry, ZipBombError } from "./parser-shared.js"
+import { checkPackManifest } from "./pack-manifest.js"
 import { parseHwpxDocument } from "./parser.js"
 import { KordocError, precheckZipSize, VERSION } from "../utils.js"
+import { buildWritingProfile, writingGuide, type WritingProfile } from "./writing-profile.js"
 
 /** 역할 하나의 서식 — 비교용 요약 */
 export interface RoleStyle { font: string; pt: number; bold: boolean; align: string; lineSpacing: string }
@@ -117,8 +119,11 @@ export async function templateRoleStyles(hwpx: Uint8Array | ArrayBuffer): Promis
   for (const k of COMPARED_ROLES) {
     const xml = scan.protos.get(k)
     if (!xml) continue
-    // 표 안 글(제목표·요약 상자)은 첫 칸 첫 문단을 본다
-    const inner = /<hp:tbl\b/.test(xml) ? /<hp:p\b[\s\S]*?<\/hp:p>/.exec(xml.slice(xml.indexOf("<hp:subList")))?.[0] ?? xml : xml
+    // 표 안 글(제목표·요약 상자)은 첫 칸 첫 문단을 본다: 기안문 두문표는 첫 칸이 표어라 제목이 들어갈 "제목" 값 칸(견본 모드와 같은 칸)
+    const host = k === "title" ? hostTable(xml) : null
+    const titleCell = host ? docHeadCells(tableInfo(xml, host, scan.heights))?.title : null
+    const inner = titleCell?.paras[0] ? xml.slice(titleCell.paras[0].start, titleCell.paras[0].end)
+      : /<hp:tbl\b/.test(xml) ? /<hp:p\b[\s\S]*?<\/hp:p>/.exec(xml.slice(xml.indexOf("<hp:subList")))?.[0] ?? xml : xml
     const st = protoStyle(inner, ix)
     if (st) roles.set(k, st)
   }
@@ -261,6 +266,10 @@ export const PACK_FORMAT = 1
 const KIND_RE = /^[a-z0-9\-가-힣]{1,20}$/u
 /** 팩 한 개 상한 — 견본 HWPX 몇 개와 작성 요령이면 수 MB 이내 */
 const MAX_PACK_BYTES = 64 * 1024 * 1024
+/** 견본 크기 합 상한(CLI pack build·MCP build_agency_pack): 견본은 모두 메모리에 두고 다수결·교차 재현을 한다 */
+export const MAX_PACK_SAMPLE_BYTES = 256 * 1024 * 1024
+/** pack.json·guide.md 한 개 상한: 종류 16개의 목록·작성 요령이면 수백 KB */
+const MAX_PACK_TEXT_BYTES = 4 * 1024 * 1024
 const MAX_KINDS = 16
 
 export interface PackKindInfo {
@@ -290,6 +299,8 @@ export interface PackKindInfo {
   bareSyms: string[]
   /** 제목표가 공고문 머리 상자 — 원고 머리 줄(도입 문장·날짜·발신 명의)이 그 칸에 들어간다 */
   headBox?: boolean
+  /** 견본들의 글쓰기 프로필(구성 순서·분량·끝맺음·머리 꼴·표기·자주 쓰는 말). 수치와 짧은 구만, 원문 문장은 없다 (writing-profile.ts) */
+  writing?: WritingProfile
 }
 
 export interface PackManifest {
@@ -431,6 +442,13 @@ const PHONE_RE = /(☎[\s　]*)?\(?\d{2,4}\)?(?:[\s　]?[-)][\s　]?\d{3,4}){1,2
 
 const scrubText = (t: string) => t.replace(ROLE_LABEL_RE, (_m, label: string) => `${label}○○○`).replace(PHONE_RE, (m, tel: string | undefined) => `${tel ?? (m.startsWith("☎") ? "☎" : "")}○○○○`)
 
+/** 날짜만 든 글 조각("2026. 10. 12.(월)", 머리 표 날짜 칸): 견본 문서를 쓴 날짜라 비운다. 본문 속 날짜("총 1,234명 · 2026. 3. 1.")는 둔다 */
+const LONE_DATE_RE = /(<hp:t\b(?:[^>/]|\/(?!>)){0,256}>)[\s　]*\d{4}\.[\s　]?\d{1,2}\.[\s　]?\d{1,2}\.([\s　]?\([월화수목금토일]\))?[\s　]*(<\/hp:t>)/gu
+
+export function scrubLoneDates(xml: string): string {
+  return xml.replace(LONE_DATE_RE, (_m, open: string, wd: string | undefined, close: string) => `${open}0000. 0. 0.${wd ? "(○)" : ""}${close}`)
+}
+
 export function scrubPeople(xml: string): string {
   return xml.replace(/(<hp:t\b(?:[^>/]|\/(?!>)){0,256}>)([\s\S]{0,65536}?)(<\/hp:t>)/g, (all, open: string, body: string, close: string) => {
     if (!body.includes("<")) return open + scrubText(body) + close
@@ -441,29 +459,26 @@ export function scrubPeople(xml: string): string {
   })
 }
 
-/** content.hpf 의 작성자·날짜·설명 메타를 비운다 (opf:title 은 골격 제목으로 이미 바뀌어 있다) */
-function scrubMeta(hpf: string): string {
-  return hpf.replace(/(<opf:meta\b[^>]{0,1024}?\bname="(?:creator|lastsaveby|CreatedDate|ModifiedDate|date|keyword|description|subject)"[^>]{0,1024}>)[^<]{0,65536}(<\/opf:meta>)/g, "$1$2")
-}
-
 /** 비운 견본 — 골격 원고로 생성하고 작성자 메타를 지운다. 남은 글·그림 수를 함께 */
 async function scrubbedTemplate(sample: Uint8Array, t: TemplateRoles): Promise<{ data: Uint8Array; leftover: string[]; images: number }> {
   const skeleton = skeletonMarkdown(t)
   const gen = await markdownToHwpxFromTemplate(skeleton, sample, [])
   const zip = await JSZip.loadAsync(gen)
   const hpfName = Object.keys(zip.files).find((n) => /content\.hpf$/i.test(n))
-  if (hpfName) zip.file(hpfName, scrubMeta(await zip.file(hpfName)!.async("string")))
+  // 글은 바이트로 넘긴다: JSZip 은 문자열을 16KB 조각마다 따로 UTF-8 로 바꿔 경계의 대리 쌍이 U+FFFD 로 깨졌다
+  if (hpfName) zip.file(hpfName, Buffer.from(scrubMeta(await zip.file(hpfName)!.async("string")), "utf8"))
   for (const n of Object.keys(zip.files)) {
-    if (/^Contents\/(section\d+|masterpage\d*)\.xml$/i.test(n)) zip.file(n, scrubPeople(await zip.file(n)!.async("string")))
+    if (/^Contents\/(section\d+|masterpage\d*)\.xml$/i.test(n)) zip.file(n, Buffer.from(scrubLoneDates(scrubPeople(await zip.file(n)!.async("string"))), "utf8"))
   }
   const known = new Set(skeleton.split(/\n+/).flatMap((l) => l.replace(/^[#>\s□ㅇ○\-·※|]+/u, "").split("|")).map((x) => x.trim()).filter(Boolean))
   const leftover = new Set<string>()
   for (const n of Object.keys(zip.files)) {
     if (!/^Contents\/(section\d+|masterpage\d*)\.xml$/i.test(n)) continue
     for (const t of xmlTexts(await zip.file(n)!.async("string"))) {
-      const bare = t.replace(/^[□ㅇ○◦❍\-·ㆍ▸※*\s]+/u, "").trim()
-      // 장 번호(Ⅰ·1)·○ 자리 글은 틀 글이라 알리지 않는다
-      if (bare && ![...known].some((k) => bare.includes(k) || k.includes(bare)) && !/^[○\s☎\-:.,0-9ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]*$/.test(bare)) leftover.add(t.slice(0, 80))
+      // 기호 글꼴 글자(사용자 정의 영역, □ 장 기호 U+F03DA 등)는 부호라 알리지 않는다
+      const bare = t.replace(/^[□ㅇ○◦❍\-·ㆍ▸※*\s\uE000-\uF8FF\u{F0000}-\u{FFFFF}]+/u, "").trim()
+      // 장 번호(Ⅰ·1)·○ 자리 글·비운 날짜("0000. 0. 0.(○)")는 틀 글이라 알리지 않는다
+      if (bare && ![...known].some((k) => bare.includes(k) || k.includes(bare)) && !/^[○\s☎\-:.,()0-9ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]*$/.test(bare)) leftover.add(t.slice(0, 80))
     }
   }
   const images = Object.keys(zip.files).filter((n) => /^BinData\//i.test(n) && !zip.files[n].dir).length
@@ -495,8 +510,8 @@ async function maskedTemplate(sample: Uint8Array): Promise<{ data: Uint8Array; l
   const packed = await packTemplateZip(tz, { newSection: body, headerXml: tz.headerXml, title: "○○", prvText: "" })
   const zip = await JSZip.loadAsync(packed)
   const hpfName = Object.keys(zip.files).find((n) => /content\.hpf$/i.test(n))
-  if (hpfName) zip.file(hpfName, scrubMeta(await zip.file(hpfName)!.async("string")))
-  for (const n of Object.keys(zip.files)) if (/^Contents\/masterpage\d*\.xml$/i.test(n)) zip.file(n, maskXml(await zip.file(n)!.async("string")))
+  if (hpfName) zip.file(hpfName, Buffer.from(scrubMeta(await zip.file(hpfName)!.async("string")), "utf8"))
+  for (const n of Object.keys(zip.files)) if (/^Contents\/masterpage\d*\.xml$/i.test(n)) zip.file(n, Buffer.from(maskXml(await zip.file(n)!.async("string")), "utf8"))
   const images = Object.keys(zip.files).filter((n) => /^BinData\//i.test(n) && !zip.files[n].dir).length
   return { data: await zip.generateAsync({ type: "uint8array", compression: "DEFLATE" }), leftover: [], images }
 }
@@ -592,8 +607,21 @@ async function applyConsensus(data: Uint8Array, consensus: Map<RoleKey, Consensu
     sec = sec.replace(pm[0], para)
   }
   if (!changed.length) return { data, changed }
-  zip.file(secName, sec); zip.file(hdrName, header)
+  zip.file(secName, Buffer.from(sec, "utf8")); zip.file(hdrName, Buffer.from(header, "utf8"))
   return { data: await zip.generateAsync({ type: "uint8array", compression: "DEFLATE" }), changed }
+}
+
+/** 견본들 → 글쓰기 프로필. 못 읽는 견본은 뺀다(서식 학습은 이미 그 견본을 읽었다) */
+async function samplesWriting(list: Uint8Array[]): Promise<WritingProfile | undefined> {
+  const docs: { markdown: string; pages?: number }[] = []
+  for (const data of list) {
+    try {
+      const r = await parseHwpxDocument(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer)
+      // 쪽 수는 줄 배치 정보가 있을 때만 실제 쪽이다(없으면 구역 수). 원페이퍼 가르기에 쓴다
+      if (r.markdown.trim()) docs.push({ markdown: r.markdown, pages: r.metadata?.pageMode === "layout" ? r.metadata.pageCount : undefined })
+    } catch { /* 건너뜀 */ }
+  }
+  return docs.length ? buildWritingProfile(docs) : undefined
 }
 
 /** 작성 요령 — 에이전트가 이 팩으로 원고를 쓸 때 읽는다 */
@@ -625,6 +653,7 @@ function guideFor(name: string, manifest: PackManifest): string {
     if (syms.length) lines.push(`- \`${syms.join("`·`")}\` 로 시작하는 줄 — 견본의 같은 기호 문단`)
     if (k.missing.length) lines.push("", `견본에 없는 역할(가까운 서식으로 대신): ${k.missing.map(roleName).join(", ")}`)
     lines.push("", "원고 예 (이 꼴 그대로 내용만 바꿔 쓴다):", "", "```markdown", guideExample(k).trimEnd(), "```", "")
+    if (k.writing) lines.push(writingGuide(k.writing), "")
   }
   return lines.join("\n")
 }
@@ -697,14 +726,15 @@ export async function buildAgencyPack(name: string, samples: PackSample[], into?
       agreement: pick.scores.map((s) => Math.round((s / denom) * 100) / 100),
       leftover: scrub!.leftover, images: scrub!.images, bandItem: actual.bandItem, contactInTitle: actual.contactInTitle, bareSyms: actual.bareSyms, headBox: actual.headBox,
     }
+    manifest.kinds[kind].writing = await samplesWriting(list)
     templates.set(kind, scrub!.data)
     for (const data of list) manifest.sources.push({ kind, sha256: createHash("sha256").update(data).digest("hex") })
   }
   if (Object.keys(manifest.kinds).length > MAX_KINDS) throw new KordocError(`pack: 문서 종류는 ${MAX_KINDS}개까지`)
   const guide = guideFor(trimmed, manifest)
   const zip = new JSZip()
-  zip.file("pack.json", JSON.stringify(manifest, null, 2))
-  zip.file("guide.md", guide)
+  zip.file("pack.json", Buffer.from(JSON.stringify(manifest, null, 2), "utf8"))
+  zip.file("guide.md", Buffer.from(guide, "utf8"))
   for (const [kind, data] of templates) zip.file(`kinds/${kind}.hwpx`, data, { compression: "STORE" })
   return { pack: await zip.generateAsync({ type: "uint8array", compression: "DEFLATE" }), manifest, guide }
 }
@@ -722,11 +752,23 @@ export async function loadAgencyPack(data: Uint8Array | ArrayBuffer): Promise<Ag
   if (bad) throw new KordocError(`pack: 팩에 허용하지 않는 파일이 있습니다: ${bad.slice(0, 80)} (pack.json·guide.md·kinds/*.hwpx 만)`)
   if (!zip.file("pack.json")) throw new KordocError("pack: pack.json 이 없습니다")
   let used = 0
-  const text = async (n: string) => { const s = await readZipEntry(zip.file(n)!, "text", used); used += s.length; return s }
+  // pack.json·guide.md 는 풀기 전에 작은 상한: 245KB 팩이 풀면 240MB 인 pack.json 을 JSON.parse 해 RSS 2.8GB 를 썼다
+  const text = async (n: string) => {
+    let s: string
+    try { s = await readZipEntry(zip.file(n)!, "text", used, MAX_PACK_TEXT_BYTES) } catch (e) {
+      if (e instanceof ZipBombError) throw new KordocError(`pack: ${n} 이 너무 큽니다 (${MAX_PACK_TEXT_BYTES / 1048576}MB 까지)`)
+      throw e
+    }
+    used += s.length
+    return s
+  }
+  const json = await text("pack.json")
   let manifest: PackManifest
-  try { manifest = JSON.parse(await text("pack.json")) } catch { throw new KordocError("pack: pack.json 이 올바른 JSON 이 아닙니다") }
-  if (manifest?.kordocPack !== PACK_FORMAT) throw new KordocError(`pack: 지원하지 않는 팩 형식 판 ${String(manifest?.kordocPack)} — 이 kordoc 은 ${PACK_FORMAT}판을 읽습니다`)
+  try { manifest = JSON.parse(json) } catch { throw new KordocError("pack: pack.json 이 올바른 JSON 이 아닙니다") }
+  if (manifest?.kordocPack !== PACK_FORMAT) throw new KordocError(`pack: 지원하지 않는 팩 형식 판 ${String(manifest?.kordocPack)}. 이 kordoc 은 ${PACK_FORMAT}판을 읽습니다`)
   if (typeof manifest.name !== "string" || !manifest.kinds || typeof manifest.kinds !== "object") throw new KordocError("pack: pack.json 에 name·kinds 가 없습니다")
+  // 값 종류·배열 길이: 글쓰기 프로필 낱말 목록 길이가 검수 시간(낱말 수 × 원고 줄 수)을 정했다
+  checkPackManifest(manifest)
   const templates = new Map<string, Uint8Array>()
   for (const [kind, info] of Object.entries(manifest.kinds)) {
     if (!KIND_RE.test(kind) || info?.template !== `kinds/${kind}.hwpx` || !zip.file(info.template)) throw new KordocError(`pack: 종류 ${kind.slice(0, 20)} 의 견본이 없습니다`)
@@ -744,6 +786,14 @@ export function resolvePackKind(pack: AgencyPack, kind?: string): string {
   const k = kind ?? (kinds.length === 1 ? kinds[0] : "report")
   if (!pack.templates.has(k)) throw new KordocError(`pack: ${pack.manifest.name} 팩에 '${k}' 종류가 없습니다 — ${kinds.join("·")} 중에서 고르세요`)
   return k
+}
+
+/** 팩 종류의 글쓰기 프로필. 4.25.42 전에 만든 팩에는 없다 */
+export function packWriting(pack: AgencyPack, kind?: string): WritingProfile {
+  const k = resolvePackKind(pack, kind)
+  const w = pack.manifest.kinds[k]?.writing
+  if (!w) throw new KordocError(`pack: ${pack.manifest.name} 팩 '${k}' 종류에 글쓰기 프로필이 없습니다. kordoc 4.25.42 이후 판으로 pack build 를 다시 하세요`)
+  return w
 }
 
 /** 팩에서 종류별 견본 */
@@ -764,6 +814,11 @@ export function packSummary(m: PackManifest): string {
     if (low.length && k.samples > 2) out.push(`  ⚠ 다른 서식으로 보이는 견본(일치도 50% 미만): ${low.join("·")}번째 — 같은 종류 문서인지 확인`)
     if (k.drift.length) out.push(`  ⚠ 비운 견본이 원 견본과 다르게 읽힘(${k.drift.join(", ")}) — 이 역할은 견본과 다르게 나올 수 있다. 같은 종류 견본을 더 넣어 다시 만들 것`)
     if (k.leftover.length) out.push(`  ⚠ 비운 견본에 남은 글 ${k.leftover.length}개(머리말·꼬리말·고정 칸 글) — 남에게 주기 전에 확인: ${k.leftover.slice(0, 5).join(" / ")}`)
+    if (k.writing) {
+      const w = k.writing
+      out.push(`  글쓰기 프로필: 견본 ${w.samples}건 · □ 순서 ${w.structure.order.join(" → ") || "(견본 □ 없음)"}`)
+      if (w.excluded.length) out.push(`  ⚠ AI 초안 신호가 많아 글쓰기 학습에서 뺀 견본: ${w.excluded.map((x) => `${x.index + 1}번째(${x.signals.join(", ")})`).join(" · ")}`)
+    }
     if (k.images) out.push(`  그림 ${k.images}개(로고·쪽 배경·띠 그림 등, 새 문서에 안 보이는 것도 포함) — 남에게 줄 때 사용 허락 확인`)
   }
   return out.join("\n")

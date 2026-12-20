@@ -1,12 +1,14 @@
 /** kordoc CLI 명령 — 문서 처리 — watch·fill·seal·patch·validate */
 
-import { readFileSync, writeFileSync, mkdirSync, statSync } from "fs"
+import { writeFileSync, mkdirSync, statSync } from "fs"
 import { basename, dirname, resolve, extname } from "path"
 import { Command } from "commander"
-import { parse, detectFormat, detectZipFormat, fillFormFields, extractFormFields, blocksToMarkdown, markdownToHwpx, hwpxToHwp, fillHwpx, fillWithUniqueGuard, PRESET_ALIAS, extractClickHereFields, BUILTIN_TEMPLATES, resolveBuiltinTemplate, readBuiltinTemplate, hwpToHwpx } from "../index.js"
 import type { FillInput } from "../index.js"
-import { fillPlan } from "../form/match.js"
-import { toArrayBuffer, sanitizeError } from "../utils.js"
+import { toArrayBuffer, sanitizeError, KordocError } from "../utils.js"
+import { readInputFile } from "../shared/input-file.js"
+import { stringifyWithBase64 } from "../shared/bytes-json.js"
+import { createOutputGuard } from "./output-path.js"
+import { assertNotLockedHwpx } from "../hwpx/crypto.js"
 
 
 export function registerDocCommands(program: Command): void {
@@ -51,9 +53,18 @@ export function registerDocCommands(program: Command): void {
     .option("--require-unique", "한 키가 서식의 2곳 이상에 매칭되면 채우지 않고 거부 (반복 라벨 양식 오염 방지)")
     .option("--mask", "채운 값 미노출 — 출력 파일 없이 markdown을 stdout으로 낼 때 본문 대신 안내만 표시")
     .option("--dry-run", "채우지 않고 서식 필드 목록만 출력 — -j/-f 를 함께 주면 키·배열 번호별로 값을 쓸 칸(표·행·열)을 JSON 으로")
+    .option("--rows <path>", "명단 파일(.xlsx·.xls·.csv): 첫 행은 열 이름(서식 칸 이름), 한 줄마다 서식을 채워 --out-dir 에 사람마다 HWPX 하나씩")
+    .option("--out-dir <dir>", "--rows 결과를 저장할 폴더")
+    .option("--name <template>", "--rows 결과 파일 이름 틀: {열 이름} 을 그 줄 값으로 (기본: 성명·이름 열, 없으면 첫 열)")
     .option("--silent", "진행 메시지 숨기기")
     .action(async (file: string | undefined, opts, command: Command) => {
       try {
+        const {
+          parse, detectFormat, detectZipFormat, fillFormFields, extractFormFields, blocksToMarkdown, markdownToHwpx,
+          hwpxToHwp, fillHwpx, fillWithUniqueGuard, extractClickHereFields, BUILTIN_TEMPLATES, resolveBuiltinTemplate,
+          readBuiltinTemplate,
+        } = await import("../index.js")
+        const { fillPlan } = await import("../form/match.js")
         // 루트 커맨드의 동명 옵션(-o/--output·--format·--silent)이 서브커맨드 뒤에서도 루트로 흡수되는 commander 동작 보완
         const rootOpts = program.opts()
         opts.output ??= rootOpts.output
@@ -97,7 +108,7 @@ export function registerDocCommands(program: Command): void {
             process.stderr.write(`[kordoc] 파일이 너무 큽니다 (${(fileSize / 1024 / 1024).toFixed(1)}MB)\n`)
             process.exit(1)
           }
-          arrayBuffer = toArrayBuffer(readFileSync(absPath))
+          arrayBuffer = toArrayBuffer(await readInputFile(absPath))
           inputName = basename(absPath)
         } else {
           process.stderr.write(`[kordoc] 서식 파일 경로 또는 --template 을 지정해주세요 (목록: kordoc fill --list-templates)\n`)
@@ -105,13 +116,57 @@ export function registerDocCommands(program: Command): void {
           return
         }
 
+        // --rows: 명단 한 줄마다 채워 --out-dir 에 사람마다 HWPX 하나씩 (편지 병합)
+        if (opts.rows) {
+          opts.outDir ??= rootOpts.outDir
+          if (!opts.outDir) throw new KordocError("--rows 를 쓰면 --out-dir(결과를 저장할 폴더)을 지정해주세요")
+          if (opts.fields || opts.json || opts.output || opts.format !== "hwpx-preserve") throw new KordocError("--rows 는 -f·-j·-o 와 같이 쓸 수 없고 hwpx-preserve 만 지원합니다")
+          const { readRoster, fillRoster } = await import("../form/batch.js")
+          const rowsPath = resolve(String(opts.rows))
+          const roster = await readRoster(toArrayBuffer(await readInputFile(rowsPath)), extname(rowsPath))
+          let form = arrayBuffer
+          if (detectFormat(form) === "hwp") {
+            const { hwpToHwpxWithWarnings } = await import("../hwp5/to-hwpx/index.js")
+            const conv = (await hwpToHwpxWithWarnings(new Uint8Array(form))).data
+            form = conv.buffer.slice(conv.byteOffset, conv.byteOffset + conv.byteLength) as ArrayBuffer
+          } else await assertNotLockedHwpx(form)
+          const dir = resolve(String(opts.outDir))
+          mkdirSync(dir, { recursive: true })
+          const guard = createOutputGuard([...(templateName ? [] : [file!]), rowsPath])
+          const formats = opts.formats ? JSON.parse(opts.formats) : undefined
+          let empty = 0
+          await fillRoster(form, roster, { formats, fileName: opts.name }, async ({ name, result }) => {
+            const out = resolve(dir, `${name}.hwpx`)
+            guard([out])
+            writeFileSync(out, Buffer.from(result.buffer))
+            if (result.filled.length === 0) empty++
+          })
+          if (!opts.silent) process.stderr.write(`[kordoc] 명단 ${roster.rows.length}줄 → ${dir} 에 HWPX ${roster.rows.length}개${empty ? ` (한 칸도 못 채운 줄 ${empty}개)` : ""}\n`)
+          return
+        }
+
+        // -o 가 입력 서식(또는 값 JSON)과 같은 파일이면 쓰지 않는다: 종전엔 원본 서식을 덮었다 (patch·memo 와 같은 규칙)
+        if (opts.output && !opts.dryRun) {
+          try {
+            createOutputGuard([...(templateName ? [] : [file!]), ...(opts.json ? [String(opts.json)] : [])])([String(opts.output)])
+          } catch (err) {
+            process.stderr.write(`[kordoc] ${err instanceof Error ? err.message : String(err)}. 원본을 덮지 않습니다. -o 로 다른 경로를 지정하세요\n`)
+            process.exit(1)
+          }
+        }
+
         if (!opts.silent) process.stderr.write(`[kordoc] ${inputName} 파싱 중...\n`)
 
-        // HWP 5.x 서식은 서식 그대로 HWPX 로 바꿔 누름틀 목록·원본 서식 채우기에 쓴다 (못 바꾸면 null)
+        // HWP 5.x 서식은 서식 그대로 HWPX 로 바꿔 누름틀 목록·원본 서식 채우기에 쓴다 (못 바꾸면 null).
+        // 변환에서 빠진 내용(읽지 못한 구역 등)은 convertWarnings 에 모아 원본 서식 채우기 경고와 함께 보인다
+        const convertWarnings: string[] = []
         const hwpAsHwpx = async (): Promise<ArrayBuffer | null> => {
           if (detectFormat(arrayBuffer) !== "hwp") return null
           try {
-            const hwpx = await hwpToHwpx(new Uint8Array(arrayBuffer))
+            const { hwpToHwpxWithWarnings } = await import("../hwp5/to-hwpx/index.js")
+            const conv = await hwpToHwpxWithWarnings(new Uint8Array(arrayBuffer))
+            convertWarnings.push(...conv.warnings.map(w => w.message))
+            const hwpx = conv.data
             return hwpx.buffer.slice(hwpx.byteOffset, hwpx.byteOffset + hwpx.byteLength) as ArrayBuffer
           } catch {
             return null
@@ -145,7 +200,7 @@ export function registerDocCommands(program: Command): void {
         if (opts.json) {
           const jsonPath = resolve(opts.json)
           // Windows 메모장·PowerShell 이 붙이는 UTF-8 BOM 은 JSON.parse 가 거부한다
-          const jsonContent = readFileSync(jsonPath, "utf-8").replace(/^﻿/, "")
+          const jsonContent = (await readInputFile(jsonPath)).toString("utf-8").replace(/^﻿/, "")
           values = JSON.parse(jsonContent)
         } else if (opts.fields) {
           const fieldsStr: string = opts.fields
@@ -202,7 +257,7 @@ export function registerDocCommands(program: Command): void {
         const hwpxOut = async (buf: ArrayBuffer | Uint8Array): Promise<Buffer> => {
           if (!/\.hwp$/i.test(opts.output ?? "")) return Buffer.from(buf as ArrayBuffer)
           const warnings: string[] = []
-          const bytes = await hwpxToHwp(buf, { warnings })
+          const bytes = await hwpxToHwp(buf, { warnings, worker: true })
           if (!opts.silent) for (const w of warnings) process.stderr.write(`[kordoc] ⚠ ${w}\n`)
           return Buffer.from(bytes)
         }
@@ -225,6 +280,7 @@ export function registerDocCommands(program: Command): void {
             if (!opts.silent) process.stderr.write(`[kordoc] HWPX가 아니므로 hwpx 모드로 전환합니다\n`)
             outputFormat = "hwpx"
           } else {
+            await assertNotLockedHwpx(arrayBuffer)
             const hwpxResult = opts.requireUnique
               ? await fillWithUniqueGuard(inputs, (vals, blocked) => fillHwpx(arrayBuffer, vals, blocked))
               : { ...(await fillHwpx(arrayBuffer, inputs)), rejected: [] as string[] }
@@ -240,6 +296,7 @@ export function registerDocCommands(program: Command): void {
               if (hwpxResult.unmatched.length > 0) {
                 process.stderr.write(`[kordoc] ⚠️ 매칭 실패: ${hwpxResult.unmatched.join(", ")}\n`)
               }
+              for (const w of [...convertWarnings, ...hwpxResult.warnings ?? []]) process.stderr.write(`[kordoc] ⚠️ ${w}\n`)
             }
             if (opts.output) {
               mkdirSync(dirname(resolve(opts.output)), { recursive: true })
@@ -279,6 +336,7 @@ export function registerDocCommands(program: Command): void {
           if (fillResult.unmatched.length > 0) {
             process.stderr.write(`[kordoc] ⚠️ 매칭 실패: ${fillResult.unmatched.join(", ")}\n`)
           }
+          for (const w of fillResult.warnings ?? []) process.stderr.write(`[kordoc] ⚠️ ${w}\n`)
         }
 
         const markdown = blocksToMarkdown(fillResult.blocks)
@@ -324,7 +382,8 @@ export function registerDocCommands(program: Command): void {
     .option("--silent", "진행 메시지 숨기기")
     .action(async (file: string, opts) => {
       try {
-        const { placeSealHwpx, detectFormat, hwpToHwpx } = await import("../index.js")
+        const { placeSealHwpx, detectFormat } = await import("../index.js")
+        const { hwpToHwpxWithWarnings } = await import("../hwp5/to-hwpx/index.js")
         const rootOpts = program.opts()
         const output: string | undefined = opts.output ?? rootOpts.output
         const silent: boolean = opts.silent ?? rootOpts.silent
@@ -333,11 +392,15 @@ export function registerDocCommands(program: Command): void {
           process.stderr.write(`[kordoc] --mode 는 overlap/right/auto 중 하나여야 합니다\n`)
           process.exit(1)
         }
-        let buf: Uint8Array = new Uint8Array(readFileSync(resolve(file)))
+        let buf: Uint8Array = new Uint8Array(await readInputFile(resolve(file)))
         let format = detectFormat(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer)
+        // 변환에서 빠진 내용(읽지 못한 구역 등)은 도장 배치 경고와 함께 보인다
+        let convertWarnings: string[] = []
         if (format === "hwp") {
           // HWP 5.x 는 서식 그대로 HWPX 로 바꿔 찍는다
-          buf = await hwpToHwpx(buf)
+          const conv = await hwpToHwpxWithWarnings(buf)
+          buf = conv.data
+          convertWarnings = conv.warnings.map(w => w.message)
           format = "hwpx"
           if (!silent) process.stderr.write(`[kordoc] HWP 를 서식 그대로 HWPX 로 바꿔 찍습니다\n`)
         }
@@ -345,13 +408,14 @@ export function registerDocCommands(program: Command): void {
           process.stderr.write(`[kordoc] seal 은 HWPX·HWP 5.x 전용입니다 (감지된 포맷: ${format})\n`)
           process.exit(1)
         }
+        await assertNotLockedHwpx(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer)
         const imgPath = resolve(opts.image)
         const imgSize = statSync(imgPath).size
         if (imgSize > 500 * 1024 * 1024) {
           process.stderr.write(`[kordoc] 도장 이미지가 너무 큽니다 (${(imgSize / 1024 / 1024).toFixed(0)}MB)\n`)
           process.exit(1)
         }
-        const image = new Uint8Array(readFileSync(imgPath))
+        const image = new Uint8Array(await readInputFile(imgPath))
         const ext = extname(opts.image).slice(1).toLowerCase() || "png"
         // 숫자 플래그 엄격 검증 — 비숫자가 NaN→0 무증상 강제, 음수 occurrence가 truthy로
         // 통과하던 것 차단 (MCP zod와 동등, v4.0.6: --size-mm만 검증하던 것을 전 숫자 플래그로)
@@ -386,9 +450,12 @@ export function registerDocCommands(program: Command): void {
           }],
         )
         const outPath = resolve(output ?? file.replace(/\.hwpx?$/i, "") + ".sealed.hwpx")
+        // 출력이 입력 서식·도장 그림(또는 그 별칭)이면 쓰지 않는다: 종전엔 -o 입력이면 원본을 덮었다 (memo·patch 와 같은 규칙)
+        createOutputGuard([file, opts.image])([outPath])
         mkdirSync(dirname(outPath), { recursive: true })
         writeFileSync(outPath, Buffer.from(result.buffer))
         if (!silent) {
+          for (const w of convertWarnings) process.stderr.write(`[kordoc] ⚠️ ${w}\n`)
           for (const p of result.placed) {
             process.stderr.write(`[kordoc] 도장 배치: "${p.anchor}" #${p.occurrence} → ${p.mode} (${p.posXMm}mm, ${p.posYMm}mm, ${p.sizeMm}mm) [${p.entry}]\n`)
             for (const w of p.warnings ?? []) process.stderr.write(`[kordoc] ⚠️ ${w}\n`)
@@ -412,15 +479,20 @@ export function registerDocCommands(program: Command): void {
     .option("--silent", "진행 메시지 숨기기")
     .action(async (file: string, opts) => {
       try {
-        const { addMemoHwpx, detectFormat, hwpToHwpx } = await import("../index.js")
+        const { addMemoHwpx, detectFormat } = await import("../index.js")
+        const { hwpToHwpxWithWarnings } = await import("../hwp5/to-hwpx/index.js")
         const rootOpts = program.opts()
         const output: string | undefined = opts.output ?? rootOpts.output
         const silent: boolean = opts.silent ?? rootOpts.silent
-        let buf: Uint8Array = new Uint8Array(readFileSync(resolve(file)))
+        let buf: Uint8Array = new Uint8Array(await readInputFile(resolve(file)))
         let format = detectFormat(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer)
+        // 변환에서 빠진 내용(읽지 못한 구역 등)은 메모 결과와 함께 보인다 (seal 과 같은 규칙. 종전엔 구역이 빠진 HWPX 를 경고 없이 냈다)
+        let convertWarnings: string[] = []
         if (format === "hwp") {
           // HWP 5.x 는 서식 그대로 HWPX 로 바꿔 메모를 단다
-          buf = await hwpToHwpx(buf)
+          const conv = await hwpToHwpxWithWarnings(buf)
+          buf = conv.data
+          convertWarnings = conv.warnings.map(w => w.message)
           format = "hwpx"
           if (!silent) process.stderr.write(`[kordoc] HWP 를 서식 그대로 HWPX 로 바꿔 메모를 답니다\n`)
         }
@@ -428,6 +500,7 @@ export function registerDocCommands(program: Command): void {
           process.stderr.write(`[kordoc] memo 는 HWPX·HWP 5.x 전용입니다 (감지된 포맷: ${format})\n`)
           process.exit(1)
         }
+        await assertNotLockedHwpx(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer)
         const occurrence = Number(opts.occurrence)
         if (!Number.isInteger(occurrence) || occurrence < 0) {
           process.stderr.write(`[kordoc] --occurrence 값이 잘못됐습니다: ${opts.occurrence} (0 이상 정수)\n`)
@@ -436,9 +509,12 @@ export function registerDocCommands(program: Command): void {
         const result = await addMemoHwpx(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer,
           [{ anchor: opts.anchor, text: String(opts.text).replace(/\\n/g, "\n"), author: opts.author, occurrence }])
         const outPath = resolve(output ?? file.replace(/\.hwpx?$/i, "") + ".memo.hwpx")
+        // 출력이 입력과 같으면 쓰지 않는다 (원본을 덮었다)
+        createOutputGuard([file])([outPath])
         mkdirSync(dirname(outPath), { recursive: true })
         writeFileSync(outPath, Buffer.from(result.buffer))
         if (!silent) {
+          for (const w of convertWarnings) process.stderr.write(`[kordoc] ⚠️ ${w}\n`)
           for (const p of result.placed) process.stderr.write(`[kordoc] 메모 ${p.number}: "${p.anchor}" #${p.occurrence}\n`)
           process.stderr.write(`[kordoc] → ${outPath}\n`)
         }
@@ -454,6 +530,7 @@ export function registerDocCommands(program: Command): void {
     .option("-o, --output <path>", "출력 경로 (기본: <원본>.patched.hwpx|.hwp)")
     .option("--no-verify", "패치 후 재파싱 자동 검증 생략")
     .option("--no-structure", "문단 추가·삭제를 반영하지 않고 건너뜀 (HWPX — 글 수정만, 문서 골격 고정)")
+    .option("--image-dir <dir>", "그림 교체용 새 그림 폴더 (기본: 편집 마크다운 파일 폴더). 편집본에서 그림 경로만 새 파일로 바꾸면 개체 틀은 두고 그림만 바뀐다")
     .option("--keep-lineseg", "글이 바뀐 문단의 줄 나눔 정보를 지우지 않고 원본 줄 위치를 남김 (HWP 5.x — 기본은 지워서 한컴이 다시 짬)")
     .option("--json", "결과(적용 수·건너뛴 편집·검증 잔차)를 JSON 으로 stdout 출력 — --silent 와 함께 써도 나온다")
     .option("--silent", "진행 메시지 숨기기")
@@ -464,20 +541,31 @@ export function registerDocCommands(program: Command): void {
         const rootOpts = program.opts()
         const output: string | undefined = opts.output ?? rootOpts.output
         const silent: boolean = opts.silent ?? rootOpts.silent
-        const originalBuf = new Uint8Array(readFileSync(resolve(original)))
-        const editedMarkdown = readFileSync(resolve(edited), "utf-8")
+        const originalBuf = new Uint8Array(await readInputFile(resolve(original)))
+        const editedMarkdown = (await readInputFile(resolve(edited))).toString("utf-8")
 
         const format = detectFormat(originalBuf.buffer as ArrayBuffer)
+        // 결과는 원본 형식 그대로라 -o 확장자도 같아야 한다(MCP patch_document 와 같은 검사). 종전엔 HWPX 결과를 .hwp 로 써
+        // 한글이 못 여는 파일을 만들고 exit 0 이었다
+        const wantExt = format === "hwp" ? ".hwp" : ".hwpx"
+        if (output && extname(output).toLowerCase() !== wantExt) {
+          throw new KordocError(`-o 확장자(${extname(output) || "없음"})가 원본 형식(${format === "hwp" ? "HWP" : "HWPX"})과 다릅니다. 결과는 원본 형식으로 나오니 ${wantExt} 로 저장하세요`)
+        }
+        const { patchImageLoader } = await import("../shared/generate-images.js")
+        const images = patchImageLoader(resolve(opts.imageDir ? String(opts.imageDir) : dirname(resolve(edited))))
         const result = format === "hwp"
-          ? await patchHwp(originalBuf, editedMarkdown, { verify: opts.verify !== false, keepLineseg: opts.keepLineseg === true })
-          : await patchHwpx(originalBuf, editedMarkdown, { verify: opts.verify !== false, structure: opts.structure !== false })
+          ? await patchHwp(originalBuf, editedMarkdown, { verify: opts.verify !== false, keepLineseg: opts.keepLineseg === true, images })
+          : await patchHwpx(originalBuf, editedMarkdown, { verify: opts.verify !== false, structure: opts.structure !== false, images })
         const ext = format === "hwp" ? ".hwp" : ".hwpx"
         const outPath = resolve(output ?? original.replace(/\.hwpx?$/i, "") + ".patched" + ext)
+        // 출력·대체본이 원본(또는 편집 마크다운)과 같으면 쓰지 않는다 (원본을 덮었다)
+        createOutputGuard([original, edited])([outPath])
         // 제자리 반영 못 한 편집이 있으면 편집 내용을 다 담은 대체본(원본 서식 새로쓰기)도 쓴다
         const { needsRewrite, rewriteEdited, rewritePath } = await import("../roundtrip/rewrite-fallback.js")
         const rewrite = needsRewrite(result) ? await rewriteEdited(originalBuf, format !== "hwp", editedMarkdown, result.success) : null
         const rewriteOut = rewrite ? rewritePath(outPath) : undefined
         if (rewrite && rewriteOut) {
+          createOutputGuard([original, edited])([rewriteOut])
           mkdirSync(dirname(rewriteOut), { recursive: true })
           writeFileSync(rewriteOut, rewrite.data)
           if (!silent && !opts.json) process.stderr.write(`[kordoc] 대체본(편집 내용 전부 반영, ${{ patch: "원본 서식 그대로 HWPX 로 바꿔 반영", template: "원본 서식 견본", plain: "kordoc 기본 서식" }[rewrite.how]}) → ${rewriteOut}\n`)
@@ -528,10 +616,12 @@ export function registerDocCommands(program: Command): void {
     .action(async (a: string, b: string, opts) => {
       try {
         const { compare } = await import("../index.js")
-        const read = (p: string): ArrayBuffer => { const buf = readFileSync(resolve(p)); return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer }
-        const result = await compare(read(a), read(b))
+        const read = async (p: string): Promise<ArrayBuffer> => { const buf = await readInputFile(resolve(p)); return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer }
+        const result = await compare(await read(a), await read(b))
         const { stats, diffs } = result
-        if (opts.json) process.stdout.write(JSON.stringify(result, null, 2) + "\n")
+        // 블록 그림 바이트는 싣지 않는다(imageData 의 mimeType·filename 은 남는다). 그대로 JSON.stringify 하면 Uint8Array 가
+        // 바이트마다 "0": 137 키로 펼쳐져 6KB HWPX 가 257MB 였고, 그림 하나를 블록 수천 개가 가리키는 10MB 편람은 실패했다
+        if (opts.json) process.stdout.write(stringifyWithBase64(result, { space: 2, omitBlockBytes: true }) + "\n")
         else {
           process.stdout.write(`추가 ${stats.added} · 삭제 ${stats.removed} · 변경 ${stats.modified} · 동일 ${stats.unchanged}\n`)
           for (const d of diffs) {
@@ -556,7 +646,7 @@ export function registerDocCommands(program: Command): void {
     .action(async (file: string, opts) => {
       try {
         const { validateHwpx } = await import("../index.js")
-        const buf = new Uint8Array(readFileSync(resolve(file)))
+        const buf = new Uint8Array(await readInputFile(resolve(file)))
         const result = await validateHwpx(buf)
         if (opts.json) {
           process.stdout.write(JSON.stringify(result, null, 2) + "\n")

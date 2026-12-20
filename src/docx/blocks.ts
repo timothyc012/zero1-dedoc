@@ -1,0 +1,272 @@
+/** DOCX 블록: 단락(제목·목록·번호), 글상자 문단, 표와 칸 글 (parser.ts 에서 나눔) */
+
+import { ListCounter } from "./numbering.js"
+import type { CellContext, IRBlock } from "../types.js"
+import { buildTable, refusedTableParagraphs, type TableCellBudget } from "../table/builder.js"
+import type { NumberingInfo, StyleInfo } from "./parts.js"
+import { collectInline } from "./inline.js"
+import { effectiveChildElements, getAttr, getChildElements, matchesLocal } from "./xml.js"
+
+// ─── 단락 파싱 ─────────────────────────────────────────
+
+/** 문서마다 번호 카운터 하나 — 번호 정의 표(numbering)에 붙여 둔다(parseParagraph 호출 경로가 여럿이라 인자로 안 넘긴다) */
+const COUNTERS = new WeakMap<Map<string, Map<number, NumberingInfo>>, ListCounter>()
+function counterOf(numbering: Map<string, Map<number, NumberingInfo>>): ListCounter {
+  let c = COUNTERS.get(numbering)
+  if (!c) COUNTERS.set(numbering, (c = new ListCounter()))
+  return c
+}
+
+/** 본문 문단 w:pPr/w:sectPr 로 절이 끝났다 — 다음 절에서 다시 세는 목록(w15:restartNumberingAfterBreak)의 번호를 비운다 */
+export function endSection(numbering: Map<string, Map<number, NumberingInfo>>): void {
+  counterOf(numbering).endSection()
+}
+
+export function parseParagraph(
+  p: Element,
+  styles: Map<string, StyleInfo>,
+  numbering: Map<string, Map<number, NumberingInfo>>,
+  footnotes: Map<string, string>,
+  rels: Map<string, string>,
+): IRBlock | null {
+  // 스타일 확인
+  const pPrEls = getChildElements(p, "pPr")
+  let styleId = ""
+  let numId = ""
+  let ilvl = 0
+  // 문단에 직접 건 개요 수준 — 스타일보다 앞선다(Word 탐색 창과 같다). 9 는 본문 수준
+  let directOutline: number | undefined
+
+  if (pPrEls.length > 0) {
+    const pStyleEls = getChildElements(pPrEls[0], "pStyle")
+    if (pStyleEls.length > 0) styleId = getAttr(pStyleEls[0], "val") ?? ""
+    const outlineEls = getChildElements(pPrEls[0], "outlineLvl")
+    if (outlineEls.length > 0) {
+      const val = parseInt(getAttr(outlineEls[0], "val") ?? "", 10)
+      if (!isNaN(val)) directOutline = val
+    }
+
+    const numPrEls = getChildElements(pPrEls[0], "numPr")
+    if (numPrEls.length > 0) {
+      const numIdEls = getChildElements(numPrEls[0], "numId")
+      const ilvlEls = getChildElements(numPrEls[0], "ilvl")
+      numId = numIdEls.length > 0 ? (getAttr(numIdEls[0], "val") ?? "") : ""
+      ilvl = ilvlEls.length > 0 ? parseInt(getAttr(ilvlEls[0], "val") ?? "0", 10) : 0
+    }
+  }
+
+  const { text, bold: hasBold, italic: hasItalic, footnoteText } = collectInline(p, footnotes, rels)
+  const style = styles.get(styleId)
+  // 번호 — 문단에 직접 건 numPr, 없으면 스타일의 numPr. 글 없는 문단도 번호는 센다(Word 와 같다)
+  // 스타일 numPr 에 ilvl 이 없으면 abstractNum 에서 이 스타일에 묶인 수준(w:lvl/w:pStyle)을 쓴다 — kats 부속서 "A.1"
+  if (!numId && style?.numId) {
+    numId = style.numId
+    ilvl = style.ilvl ?? [...(numbering.get(numId)?.values() ?? [])].find(l => l.pStyle === styleId)?.level ?? ilvl
+  }
+  const numDef = numId && numId !== "0" ? numbering.get(numId) : undefined
+  const label = numDef ? counterOf(numbering).next(numId, ilvl, numDef) : undefined
+  if (!text) return null
+
+  // Heading 판별 — 번호 매긴 제목은 번호째("5.1 개요"). 문단에 직접 건 개요 수준은 스타일이 제목 수준을 주지 않는 문단을 제목으로 올리거나
+  // 본문 수준(9)으로 내릴 때만 쓴다. 스타일이 수준을 주는 문단에 직접 수준 0 을 일괄로 건 서식(KS 표준안 부속서 A.1·A.5.1·조항 6.4.3.1)에서
+  // 직접 수준을 따르면 스타일 위계가 모두 1수준으로 무너진다
+  const styleOutline = style?.outlineLevel !== undefined && style.outlineLevel >= 0 && style.outlineLevel <= 5 ? style.outlineLevel : undefined
+  const outlineLevel = directOutline === 9 ? 9 : styleOutline ?? directOutline ?? style?.outlineLevel
+  if (outlineLevel !== undefined && outlineLevel >= 0 && outlineLevel <= 5) {
+    // 제목에 단 각주도 싣는다 (렌더러가 제목 각주를 낸다): 제목 각주 글이 경고 없이 빠졌다
+    return {
+      type: "heading",
+      text: label ? `${label} ${text}` : text,
+      level: outlineLevel + 1,
+      ...(footnoteText ? { footnoteText } : {}),
+    }
+  }
+
+  // 리스트 판별 — 글머리표는 종전대로, 번호는 실제 라벨로("[3] ISO 233"). "N." 꼴이면 순서 목록, 다른 꼴은 라벨을 글에 붙인 목록,
+  // 번호 모양이 빈 수준은 번호 없는 문단
+  if (numId && numId !== "0" && label !== "") {
+    const block: IRBlock = label == null ? { type: "list", text, listType: "unordered" }
+      : { type: "list", text: `${label} ${text}`, listType: /^\d+\.$/.test(label) ? "ordered" : "unordered" }
+    if (label == null) bulletItems.add(block)
+    if (footnoteText) block.footnoteText = footnoteText
+    return block
+  }
+
+  // 일반 단락
+  const block: IRBlock = { type: "paragraph", text }
+  if (hasBold || hasItalic) {
+    block.style = { bold: hasBold || undefined, italic: hasItalic || undefined }
+  }
+  if (footnoteText) block.footnoteText = footnoteText
+  return block
+}
+
+// ─── 테이블 파싱 ────────────────────────────────────────
+
+/**
+ * 문단 하위 텍스트박스(w:txbxContent) 문단 수집.
+ * mc:AlternateContent는 Choice(drawing)와 Fallback(pict)이 같은 텍스트박스를
+ * 이중으로 담으므로 Fallback 서브트리는 스킵한다. 한 번의 워크로 중첩
+ * 텍스트박스·텍스트박스 안 표 셀 문단까지 문서 순서대로 수집한다.
+ */
+export function collectTextboxParagraphs(node: Element): Element[] {
+  const out: Element[] = []
+  // 깊이 상한(40) 대신 스택으로 걷는다(차례는 같다): 그룹 도형 30겹 안 글상자처럼 깊은 글이 경고 없이 빠졌다
+  const stack: Array<{ list: Element[]; i: number; inTxbx: boolean }> = [{ list: effectiveChildElements(node), i: 0, inTxbx: false }]
+  while (stack.length) {
+    const top = stack[stack.length - 1]
+    if (top.i >= top.list.length) { stack.pop(); continue }
+    const el = top.list[top.i++]
+    if (matchesLocal(el, "Fallback")) continue
+    const nowIn = top.inTxbx || matchesLocal(el, "txbxContent")
+    if (nowIn && matchesLocal(el, "p")) out.push(el)
+    stack.push({ list: effectiveChildElements(el), i: 0, inTxbx: nowIn })
+  }
+  return out
+}
+
+interface RawDocxCell {
+  /** 그리드 열 주소 — gridSpan 누적 합 (배열 인덱스는 span 앞에서 어긋난다) */
+  col: number
+  colSpan: number
+  vMerge: "restart" | "continue" | null
+  text: string
+}
+
+export function parseTable(
+  tbl: Element,
+  styles: Map<string, StyleInfo>,
+  numbering: Map<string, Map<number, NumberingInfo>>,
+  footnotes: Map<string, string>,
+  rels: Map<string, string>,
+  keepEmptyCols?: boolean,
+  budget?: TableCellBudget,
+): IRBlock[] {
+  const trElements = getChildElements(tbl, "tr")
+  if (trElements.length === 0) return []
+
+  const rawRows: RawDocxCell[][] = []
+  for (const tr of trElements) {
+    const row: RawDocxCell[] = []
+    // w:trPr/w:gridBefore — 행 앞에서 건너뛴 그리드 열 수. 안 읽으면 그리드가 왼쪽으로
+    // 밀려 셀이 다른 열에 무음 오배치된다(병합·들여쓴 행에서 흔함).
+    let col = 0
+    const trPrEls = getChildElements(tr, "trPr")
+    if (trPrEls.length > 0) {
+      const gridBeforeEls = getChildElements(trPrEls[0], "gridBefore")
+      if (gridBeforeEls.length > 0) {
+        // 음수 gridBefore(기형 docx) 클램프 — colAddr=-1 로 첫 셀이 무음 탈락하던 것 방지
+        col = Math.max(0, parseInt(getAttr(gridBeforeEls[0], "val") ?? "0", 10) || 0)
+      }
+    }
+    for (const tc of getChildElements(tr, "tc")) {
+      let colSpan = 1
+      let vMerge: RawDocxCell["vMerge"] = null
+      const tcPrEls = getChildElements(tc, "tcPr")
+      // 변경 추적으로 지운 칸(w:tcPr/w:cellDel)은 지운 행(w:trPr/w:del)처럼 뺀다. 뒤 칸은 그 자리로 당겨진다(모든 변경을 받아들인 표와 같다)
+      if (tcPrEls.length > 0 && getChildElements(tcPrEls[0], "cellDel").length > 0) continue
+      if (tcPrEls.length > 0) {
+        const gridSpanEls = getChildElements(tcPrEls[0], "gridSpan")
+        if (gridSpanEls.length > 0) {
+          // 음수·0 은 1 로 (음수 gridSpan 이 뒤 칸 글을 지웠다. gridBefore 는 이미 막는다)
+          colSpan = Math.max(1, parseInt(getAttr(gridSpanEls[0], "val") ?? "1", 10) || 1)
+        }
+        const vMergeEls = getChildElements(tcPrEls[0], "vMerge")
+        if (vMergeEls.length > 0) {
+          // val 없는 <w:vMerge/>는 계속 셀 (OOXML 기본값)
+          vMerge = getAttr(vMergeEls[0], "val") === "restart" ? "restart" : "continue"
+        }
+      }
+      // continue 셀도 텍스트를 수집한다 — 정상 Word는 빈 문단이지만 손상·타 생성기
+      // docx는 내용이 있을 수 있고, 버리면 무음 소실 (리뷰 #18)
+      const text = collectCellText(tc, styles, numbering, footnotes, rels, 0).join("\n")
+      row.push({ col, colSpan, vMerge, text })
+      col += colSpan
+    }
+    rawRows.push(row)
+  }
+
+  // 내용 있는 continue 셀 보존: 위쪽 시작 셀이 있으면 텍스트 합류, 없으면(restart
+  // 없는 고아 continue) 일반 셀로 승격해 병합 흡수에서 제외
+  // 열마다 위에서 가장 가까운 시작 칸을 기억하며 내려간다: 칸마다 위 행을 거슬러 찾으면 글 든 continue 칸이 많은 표가 제곱 시간이었다(4000행 20초)
+  const lastStart = new Map<number, RawDocxCell>()
+  for (let r = 0; r < rawRows.length; r++) {
+    for (const cell of rawRows[r]) {
+      if (cell.vMerge !== "continue") { lastStart.set(cell.col, cell); continue }
+      if (!cell.text) continue
+      const start = lastStart.get(cell.col)
+      if (start) {
+        start.text = start.text ? `${start.text}\n${cell.text}` : cell.text
+        cell.text = ""
+      } else {
+        cell.vMerge = null
+        lastStart.set(cell.col, cell)
+      }
+    }
+  }
+
+  // vMerge 계속 셀은 같은 그리드 열의 시작 셀 rowSpan으로 흡수
+  const cellRows: CellContext[][] = rawRows.map((row, r) =>
+    row
+      .filter(cell => cell.vMerge !== "continue")
+      .map(cell => {
+        let rowSpan = 1
+        if (cell.vMerge === "restart") {
+          for (let nr = r + 1; nr < rawRows.length; nr++) {
+            if (!rawRows[nr].some(nc => nc.col === cell.col && nc.vMerge === "continue")) break
+            rowSpan++
+          }
+        }
+        return { text: cell.text, colSpan: cell.colSpan, rowSpan, colAddr: cell.col, rowAddr: r }
+      })
+  )
+
+  // 문서 표 칸 예산(HWP·HWPX 와 같은 claimTableCells): 격자가 칸 수의 64배를 넘거나 문서 누계가 200만 칸을 넘는 표는 칸 글을 문단으로.
+  // 종전엔 첫 행만 칸 200개이고 나머지 9,999행이 칸 하나인 표가 칸 10,200개로 200만 칸 격자를 깔았고 표마다 되풀이됐다(59KB 표 32개 RSS 2.85GB)
+  const refused = budget?.refused ?? 0
+  const table = buildTable(cellRows, { keepAnchoredEmptyCols: keepEmptyCols, budget })
+  if (budget && budget.refused > refused) return refusedTableParagraphs(cellRows)
+  if (table.rows === 0 || table.cols === 0) return []
+  return [{ type: "table", table }]
+}
+
+/** 글머리표(numFmt bullet) 항목: 번호 라벨이 없어 글에 표지가 붙지 않은 목록 블록 */
+const bulletItems = new WeakSet<IRBlock>()
+
+/** 칸 글 한 줄: 글머리표 항목은 본문 목록과 같은 "- " 를 앞에 둔다(번호 항목은 라벨이 이미 글 앞에 있다).
+ *  칸은 평문이라 목록 블록의 표지가 빠져 글머리표 항목이 보통 문단과 구별되지 않았다 */
+function cellItemText(block: IRBlock): string {
+  return bulletItems.has(block) ? `- ${block.text}` : block.text ?? ""
+}
+
+/** 셀 내용 수집 — 문단 + 셀 안 중첩 표 텍스트 평탄화 (hml과 동일 규약, 문서 순서 유지) */
+function collectCellText(
+  tc: Element,
+  styles: Map<string, StyleInfo>,
+  numbering: Map<string, Map<number, NumberingInfo>>,
+  footnotes: Map<string, string>,
+  rels: Map<string, string>,
+  depth: number,
+): string[] {
+  const parts: string[] = []
+  // 더 깊은 표는 읽지 않는다: 그 자리에 생략 표시를 남긴다 (글이 경고 없이 빠졌다)
+  if (depth > 20) return ["…(표 중첩이 깊어 생략)"]
+  for (const el of effectiveChildElements(tc)) {
+    if (matchesLocal(el, "p")) {
+      const block = parseParagraph(el, styles, numbering, footnotes, rels)
+      // 칸 안 문단의 각주는 HWPX 와 같은 꼴 "(주: …)" 로 칸 글에 (글만 담아 각주가 경고 없이 빠졌다)
+      if (block?.text) parts.push(cellItemText(block) + (block.footnoteText ? ` (주: ${block.footnoteText})` : ""))
+      for (const tp of collectTextboxParagraphs(el)) {
+        const tb = parseParagraph(tp, styles, numbering, footnotes, rels)
+        if (tb?.text) parts.push(cellItemText(tb))
+      }
+    } else if (matchesLocal(el, "tbl")) {
+      for (const tr of getChildElements(el, "tr")) {
+        for (const nestedTc of getChildElements(tr, "tc")) {
+          for (const t of collectCellText(nestedTc, styles, numbering, footnotes, rels, depth + 1)) parts.push(t)
+        }
+      }
+    }
+  }
+  return parts
+}

@@ -36,11 +36,16 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
           import { readFileSync } from 'node:fs';
           import { createRequire } from 'node:module';
-          import * as esm from 'kordoc';
-          const cjs = createRequire(import.meta.url)('kordoc');
+          import * as esm from 'zero1-dedoc';
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          const cjs = createRequire(import.meta.url)('zero1-dedoc');
           assert.deepEqual(Object.keys(cjs).sort(), Object.keys(esm).sort());
+          assert.equal(esm.VERSION, pkg.version);
+          assert.equal(cjs.VERSION, pkg.version);
+          assert.equal(execFileSync(process.execPath, ['dist/cli.js', '--version'], { encoding: 'utf8' }).trim(), pkg.version);
           const pdf = readFileSync('tests/fixtures/embedded-cid-font-ucs2.pdf');
           const first = await esm.parse(pdf), second = await cjs.parse(pdf);
           assert.ok(first.success && second.success && first.markdown.trim());
@@ -74,7 +79,7 @@ jobs:
           docker run --rm --runtime=runsc --network=none -v "$PWD":/w:ro -w /w node:24 sh tests/gvisor/assert-gvisor.sh
           if docker run --rm --runtime=runc --network=none -v "$PWD":/w:ro -w /w node:24 sh tests/gvisor/assert-gvisor.sh; then exit 1; fi
       - name: npm test (gVisor·네트워크 없음)
-        run: docker run --rm --runtime=runsc --network=none -v "$PWD":/w -w /w node:24 sh -c 'sh tests/gvisor/assert-gvisor.sh && npm test'
+        run: docker run --rm --runtime=runsc --network=none -e CI=true -v "$PWD":/w -w /w node:24 sh -c 'sh tests/gvisor/assert-gvisor.sh && npm test'
       - name: KORDOC_SANDBOX=gvisor 경로 (격리 신호·네트워크 차단·호스트 파일 보호·실패 시 멈춤)
         run: sudo env "PATH=$PATH" bash tests/gvisor/opt-in.sh
 
@@ -175,7 +180,8 @@ jobs:
           scan-args: |-
             --lockfile=pom.xml:sdk/java/kordoc-pom.xml
       - name: 테스트·JAR·sources JAR (실제 엔진·Node parse() 결과 동등성·장애 주입)
-        run: mvn -B -f sdk/java/kordoc-pom.xml install
+        # -U: 캐시에 남은 받기 실패 기록("present, but unavailable")을 무시하고 저장소에서 다시 받는다(12-10 두 번 실패)
+        run: mvn -B -U -f sdk/java/kordoc-pom.xml install
       - name: 별도 Maven 예제가 설치한 JAR 로 실제 파싱
         run: |
           mvn -B -q -f sdk/java/examples/consumer/consumer-pom.xml compile exec:java -Dexec.args="'$KORDOC_SDK_FIXTURES/중첩 표.hwpx' --gfm" > "$RUNNER_TEMP/java-example.md"

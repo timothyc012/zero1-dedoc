@@ -12,8 +12,13 @@ import { VERSION, sanitizeError } from "../utils.js"
 import { parseWorkerFile } from "./worker-parse.js"
 import { validateOcrOptions } from "../ocr/options.js"
 import { lintBlocks } from "../hwpx/lint-blocks.js"
+import { strictLintBlockListSchema } from "../hwpx/lint-blocks-schema.js"
 import { PRESET_ALIAS } from "../hwpx/gongmun.js"
 import { insideSandbox } from "../shared/sandbox.js"
+import { stringifyWithBase64 } from "../shared/bytes-json.js"
+import { readLines } from "../shared/read-lines.js"
+
+export { readLines }
 
 export const PARSE_WORKER_PROTOCOL_V2 = 2
 export const CAPABILITIES = ["parse", "options", "transport.images.inline", "transport.images.files", "lint.blocks"] as const
@@ -21,6 +26,8 @@ export const CAPABILITIES = ["parse", "options", "transport.images.inline", "tra
 export const DEFAULT_MAX_REQUEST_BYTES = 8 * 1024 * 1024
 /** 응답 한 줄 기본 상한 — V8 문자열 한계(약 512MB) 아래. 넘으면 transport.images "files" 로 */
 export const DEFAULT_MAX_RESPONSE_BYTES = 256 * 1024 * 1024
+/** DUPLICATE_ID 를 가리는 최근 id 수: 요청마다 id 를 모두 쌓아 상주 워커 메모리가 요청 수만큼 늘었다. 넘으면 가장 오래된 id 부터 잊는다 */
+export const SEEN_IDS_MAX = 10_000
 
 export type WorkerErrorCode =
   | "INVALID_JSON" | "INVALID_REQUEST" | "INVALID_OPTIONS" | "UNSUPPORTED_COMMAND" | "DUPLICATE_ID"
@@ -44,6 +51,7 @@ const optionsSchema = z.object({
   htmlCellLinks: z.boolean(),
   layoutTables: z.enum(["visual", "keep"]),
   classifyTables: z.boolean(),
+  rowPages: z.boolean(),
   tables: z.boolean(),
   plain: z.boolean(),
   scriptTags: z.boolean(),
@@ -54,13 +62,21 @@ const optionsSchema = z.object({
   includeFieldPlaceholders: z.boolean(),
   memos: z.boolean(),
   pages: z.union([z.string(), z.array(z.number().int().positive())]),
+  reflowPages: z.boolean(),
   images: z.boolean(),
   inlineImages: z.boolean(),
   qrCodes: z.boolean(),
+  imageAlt: z.boolean(),
+  xlsxPercent: z.boolean(),
+  xlsxImages: z.boolean(),
+  pptxOrder: z.enum(["xml", "position"]),
   charts: z.boolean(),
+  chartImages: z.boolean(),
   imageFormat: z.enum(["png", "webp"]),
   imagePlacement: z.enum(["page-end", "flow"]),
   dropBlankImages: z.boolean(),
+  maxImages: z.number().int().positive(),
+  maxImageBytes: z.number().int().positive(),
   ocr: z.union([z.boolean(), z.literal("force")]),
   ocrLines: z.union([z.boolean(), z.literal("all")]),
   ocrLineCandidates: z.number().int(),
@@ -73,6 +89,9 @@ const optionsSchema = z.object({
   formulaOcr: z.boolean(),
   password: z.string(),
 }).partial().strict()
+
+/** 워커가 받는 옵션 이름. sdk/fixtures/protocol-v2.json 의 options 와 같아야 한다(엔진·Python·Java SDK 계약 시험) */
+export const WIRE_OPTION_KEYS: readonly string[] = Object.keys(optionsSchema.shape)
 
 const transportSchema = z.object({
   images: z.enum(["inline", "files"]).optional(),
@@ -92,11 +111,8 @@ const parseRequestSchema = z.object({
 const lintBlocksRequestSchema = z.object({
   id: z.number(),
   cmd: z.literal("lint_blocks"),
-  blocks: z.array(z.object({
-    id: z.string().min(1).max(200),
-    text: z.string().max(100_000),
-    table: z.object({ id: z.string().min(1).max(200), row: z.number().int().min(0).max(10_000), col: z.number().int().min(0).max(1_000) }).strict().optional(),
-  }).strict()).max(20_000),
+  // 블록 범위는 MCP·CLI·라이브러리와 한 곳(lint-blocks-schema.ts), 워커는 모르는 키를 거절
+  blocks: strictLintBlockListSchema,
   options: z.object({
     munche: z.boolean(), slop: z.boolean(), logic: z.boolean(), numbers: z.boolean(), budget: z.boolean(), gate: z.boolean(), preset: z.string(),
   }).partial().strict().optional(),
@@ -121,7 +137,7 @@ export function toParseOptions(wire: unknown, absPath: string): ParseOptions {
 
 interface ImageHolder { data?: unknown; filename?: string; dataRef?: { path: string; byteLength: number } }
 
-/** 결과 안의 이미지 바이트(result.images[]·result.pageImages[]·블록 imageData — children·셀 blocks·captionBlocks 까지)를 모은다 */
+/** 결과 안의 이미지 바이트(result.images[]·result.pageImages[]·블록 imageData: children·footnoteBlocks·셀 blocks·captionBlocks 까지)를 모은다 */
 function collectImageHolders(result: ParseResult): ImageHolder[] {
   if (!result.success) return []
   const holders: ImageHolder[] = [...(result.images ?? []), ...(result.pageImages ?? [])]
@@ -130,6 +146,7 @@ function collectImageHolders(result: ParseResult): ImageHolder[] {
     for (const b of blocks) {
       if (b.imageData) holders.push(b.imageData)
       walk(b.children, depth + 1)
+      walk(b.footnoteBlocks, depth + 1) // 각주 속 블록: 지금은 표만 담기지만 그림이 들면 바이트가 응답에 base64 로 남는다
       if (b.table) {
         for (const row of b.table.cells) for (const cell of row) walk(cell.blocks, depth + 1)
         walk(b.table.captionBlocks, depth + 1)
@@ -140,13 +157,17 @@ function collectImageHolders(result: ParseResult): ImageHolder[] {
   return holders
 }
 
-/** 파일 이름으로 쓸 수 있는 글자만 — 경로 구분자·상위 경로·제어 문자를 막는다 */
+/** 파일 이름으로 쓸 수 있는 글자만: 경로 구분자·상위 경로·제어 문자를 막는다. Windows 예약 이름(CON·NUL·COM1 등)은 앞에 "_" */
 function safeFileName(name: string | undefined, fallback: string): string {
   const base = basename((name ?? "").replace(/\\/g, "/")).replace(/[\u0000-\u001f<>:"|?*]/g, "_").replace(/^\.+/, "")
   const safe = base && base !== "." && base !== ".." ? base.slice(0, 120) : fallback
   // 확장자는 그림 형식만 — 문서가 정한 이름(payload.html·x.svg)을 그대로 쓰면 자산 폴더를 열거나 서빙할 때 스크립트가 돈다
-  return /\.(?:png|jpe?g|gif|bmp|tiff?|wmf|emf|webp|bin)$/i.test(safe) ? safe : safe.replace(/(\.[^.]*)?$/, ".bin")
+  const named = /\.(?:png|jpe?g|gif|bmp|tiff?|wmf|emf|webp|bin)$/i.test(safe) ? safe : safe.replace(/(\.[^.]*)?$/, ".bin")
+  return /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(named) ? "_" + named : named
 }
+
+/** 같은 파일로 보는 이름: 대소문자를 가리지 않고 NFC·NFD 를 같게 보는 파일 시스템(macOS·Windows 기본) */
+const nameKey = (name: string): string => name.normalize("NFC").toLowerCase()
 
 /**
  * transport.images "files" — 이미지 바이트를 assetsDir 아래 요청별 새 디렉터리에 쓰고 data 를 dataRef {path, byteLength} 로 바꾼다.
@@ -161,20 +182,27 @@ export async function externalizeImages(result: ParseResult, assetsRoot: string,
   const dir = mkdtempSync(join(root, `kordoc-${id}-`))
   try {
     const byHash = new Map<string, string>()
+    // 같은 버퍼를 가리키는 holder(그림 하나를 블록 1만 6천 개가 가리키는 HWP)는 해시를 한 번만: 종전엔 holder 마다 다시 해시해 21초였다
+    const byBuffer = new Map<Uint8Array, string>()
     const used = new Set<string>()
     let n = 0
     for (const h of holders) {
       if (!(h.data instanceof Uint8Array)) throw new WorkerProtocolError("ASSET_WRITE_FAILED", "이미지 바이트가 Uint8Array 가 아닙니다")
       const bytes = h.data
-      const hash = createHash("sha256").update(bytes).digest("hex")
-      let path = byHash.get(hash)
+      let path = byBuffer.get(bytes)
       if (!path) {
-        const name = safeFileName(h.filename, `image_${String(++n).padStart(3, "0")}.bin`)
-        path = name
-        for (let k = 2; used.has(path); k++) path = name.replace(/(\.[^.]*)?$/, ext => `-${k}${ext}`)
-        writeFileSync(join(dir, path), bytes, { flag: "wx" })
-        used.add(path)
-        byHash.set(hash, path)
+        const hash = createHash("sha256").update(bytes).digest("hex")
+        path = byHash.get(hash)
+        if (!path) {
+          const name = safeFileName(h.filename, `image_${String(++n).padStart(3, "0")}.bin`)
+          path = name
+          // 대소문자·NFC/NFD 만 다른 이름도 같은 파일이라 배타 생성(wx)이 ASSET_WRITE_FAILED 로 끝났다. 번호를 붙여 피한다
+          for (let k = 2; used.has(nameKey(path)); k++) path = name.replace(/(\.[^.]*)?$/, ext => `-${k}${ext}`)
+          writeFileSync(join(dir, path), bytes, { flag: "wx" })
+          used.add(nameKey(path))
+          byHash.set(hash, path)
+        }
+        byBuffer.set(bytes, path)
       }
       delete h.data
       h.dataRef = { path, byteLength: bytes.byteLength }
@@ -186,33 +214,6 @@ export async function externalizeImages(result: ParseResult, assetsRoot: string,
     throw new WorkerProtocolError("ASSET_WRITE_FAILED", sanitizeError(err))
   }
 }
-
-/** stdin 을 바이트 단위로 줄로 자른다 — 멀티바이트 글자가 read 경계에 걸려도 줄 단위로 해독. 상한을 넘은 줄은 tooLarge */
-async function* readLines(input: NodeJS.ReadableStream, maxBytes: number): AsyncGenerator<{ line?: string; tooLarge?: true }> {
-  let pending: Buffer[] = []
-  let pendingBytes = 0
-  let discarding = false
-  for await (const chunk of input as AsyncIterable<Buffer>) {
-    let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-    for (let nl = buf.indexOf(0x0a); nl !== -1; nl = buf.indexOf(0x0a)) {
-      const head = buf.subarray(0, nl)
-      buf = buf.subarray(nl + 1)
-      if (discarding) { discarding = false; continue }
-      if (pendingBytes + head.length > maxBytes) { pending = []; pendingBytes = 0; yield { tooLarge: true }; continue }
-      const line = Buffer.concat([...pending, head]).toString("utf8").replace(/\r$/, "")
-      pending = []
-      pendingBytes = 0
-      yield { line }
-    }
-    if (discarding) continue
-    if (pendingBytes + buf.length > maxBytes) { pending = []; pendingBytes = 0; discarding = true; yield { tooLarge: true }; continue }
-    if (buf.length) { pending.push(buf); pendingBytes += buf.length }
-  }
-  if (!discarding && pendingBytes) yield { line: Buffer.concat(pending).toString("utf8").replace(/\r$/, "") }
-}
-
-const bytesToBase64 = (_key: string, value: unknown): unknown =>
-  value instanceof Uint8Array ? Buffer.from(value).toString("base64") : value
 
 const validId = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0
 
@@ -239,7 +240,8 @@ export async function runParseWorkerV2(opts: ParseWorkerV2Options = {}): Promise
     let text: string
     let sent = true
     try {
-      text = JSON.stringify(o, bytesToBase64)
+      // 그림 base64 합만으로 상한을 넘으면 이어 붙이기 전에 끊는다
+      text = stringifyWithBase64(o, { limit: maxResponseBytes })
       if (Buffer.byteLength(text) > maxResponseBytes) throw new RangeError("limit")
     } catch {
       sent = false
@@ -288,6 +290,8 @@ export async function runParseWorkerV2(opts: ParseWorkerV2Options = {}): Promise
     if (msg.cmd !== undefined && msg.cmd !== "parse" && msg.cmd !== "lint_blocks") { await fail(id, "UNSUPPORTED_COMMAND", `지원하지 않는 cmd: ${String(msg.cmd).slice(0, 40)}`); continue }
     if (seen.has(id)) { await fail(id, "DUPLICATE_ID", `이미 쓴 id: ${id}`); continue }
     seen.add(id)
+    // Set 은 넣은 차례를 지킨다: 맨 앞이 가장 오래된 id
+    if (seen.size > SEEN_IDS_MAX) seen.delete(seen.values().next().value!)
     if (msg.cmd === "lint_blocks") {
       const lr = lintBlocksRequestSchema.safeParse(msg)
       if (!lr.success) { await fail(id, "INVALID_REQUEST", issueText(lr.error, "")); continue }

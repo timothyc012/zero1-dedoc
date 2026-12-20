@@ -27,14 +27,21 @@ const MARKUP = /<\/?u>|~~/g
 const LINK_MARKUP = /(?<!!)\[([^\]\n]*)\]\([^)\s]+\)/g
 /** 조문 인용 이음 자리 — "제3조(의2)·제1항·제2호"(1군 단위) 뒤에 "제N항·호·목" 이 붙거나(빈 2군) 띄어(2군 " ") 온다 */
 const CITE_LINK = /제\d+(조|항|호)(?:의\d+)?( ?)(?=제\d+(?:항|호|목))/g
-const bump = <K>(m: Map<K, number>, k: K): void => { m.set(k, (m.get(k) ?? 0) + 1) }
 /** 두 글자(UTF-16 단위) → 수 키 — 문자열 키를 만들지 않아 쪽마다 모든 글을 훑는 비용을 줄인다 */
 const pairKey = (a: number, b: number): number => a * 0x10000 + b
-const bump2 = (m: Map<number, Map<number, number>>, k1: number, k2: number): void => {
-  let inner = m.get(k1)
-  if (!inner) m.set(k1, (inner = new Map()))
-  bump(inner, k2)
+/** 글자 쌍 증거 표시. 1: 한 어절 안에서 붙어 나왔다, 2: 어절 경계를 사이에 두고 나왔다. 판정은 나왔나 안 나왔나만 본다 */
+const markBit1 = (m: Map<number, number>, k: number, bit: number): void => {
+  const prev = m.get(k) ?? 0
+  if ((prev & bit) === 0) m.set(k, prev | bit)
 }
+const markBit2 = (m: Map<number, Map<number, number>>, k1: number, k2: number, bit: number): void => {
+  let inner = m.get(k1)
+  if (!inner) { inner = new Map(); m.set(k1, inner) }
+  const prev = inner.get(k2) ?? 0
+  if ((prev & bit) === 0) inner.set(k2, prev | bit)
+}
+/** 한글 음절([가-힣]) */
+const isHangulSyllable = (code: number): boolean => code >= 0xac00 && code <= 0xd7a3
 
 /**
  * 문서 어휘 증거 — 줄 안 어절에서 모은 이웃 글자 쌍(한 어절 안 = 붙음)과 어절 경계를 사이에 둔 글자 쌍(띄움).
@@ -43,12 +50,12 @@ const bump2 = (m: Map<number, Map<number, number>>, k1: number, k2: number): voi
  * 줄 끝 어절도 넣는다: 꺾인 조각이어도 그 안의 이웃 글자는 참이고, 꺾인 자리 자체는 한 줄 안에 없다.
  */
 export class WrapLexicon {
-  private readonly joined1 = new Map<number, number>()
-  private readonly joined2 = new Map<number, Map<number, number>>()
-  private readonly spaced1 = new Map<number, number>()
-  private readonly spaced2 = new Map<number, Map<number, number>>()
-  /** 줄 안(줄 첫·끝 어절 제외 — 꺾인 조각일 수 있다) 홀로 선 어절 수 — 한 음절 조각이 낱말("등"·"및"·"그")인지 가른다 */
-  private readonly words = new Map<string, number>()
+  /** 한 글자+한 글자 쌍 → 붙음·띄움 표시(markBit1) */
+  private readonly pair1 = new Map<number, number>()
+  /** 두 글자+두 글자 쌍 → 붙음·띄움 표시 */
+  private readonly pair2 = new Map<number, Map<number, number>>()
+  /** 줄 안(줄 첫·끝 어절 제외: 꺾인 조각일 수 있다) 홀로 선 어절. 한 음절 조각이 낱말("등"·"및"·"그")인지 가른다 */
+  private readonly words = new Set<string>()
   /** 줄 안에서 이웃한 두 어절("개인정보 처리") — 이어 붙인 꼴 증거(joinedWord)의 거부권 */
   private readonly pairs = new Set<string>()
   /** 줄 안 어절 줄기(stemOf) — 괄호·조사를 붙여 쓴 꼴("국제에너지기구(IEA)는")도 이어 붙인 꼴 증거가 되게(joinedStem) */
@@ -63,56 +70,95 @@ export class WrapLexicon {
    *  ("제17조제2항 제8호" — 조·항은 붙이고 항·호는 띄움, 퇴직공직자 취업심사 보도자료) */
   private readonly cites = new Map<string, { joined: number; spaced: number }>()
   /** 쪽 줄 흐름에서 넓은 줄 사이 기준선 간격(글자 크기별) — 줄 둘뿐인 묶음은 묶음 안에 견줄 간격이 없어 넓은 줄 간격 본문을 문단 경계로 봤다 */
-  private readonly pitches: Array<{ fs: number; pitch: number }> = []
+  private readonly pitchesByFs = new Map<number, number[]>()
+  /** 글자 크기별 bodyPitch 값. 간격을 더하면 비운다 */
+  private pitchCache: Map<number, number | undefined> | null = null
   /** 줄 안 한글 바로 뒤 여는 괄호 — 붙여 쓴 "주택(아파트)" 수와 띄운 "주택 (아파트)" 수 */
   private readonly parens = { joined: 0, spaced: 0 }
 
   /** 줄 흐름의 이웃한 넓은 두 줄(같은 글자 크기) 사이 간격 하나를 더한다 */
   addPitch(fontSize: number, pitch: number): void {
-    if (fontSize > 0 && pitch > 0 && pitch < 4 * fontSize) this.pitches.push({ fs: fontSize, pitch })
+    if (fontSize > 0 && pitch > 0 && pitch < 4 * fontSize) {
+      let bucket = this.pitchesByFs.get(fontSize)
+      if (!bucket) { bucket = []; this.pitchesByFs.set(fontSize, bucket) }
+      bucket.push(pitch)
+      this.pitchCache = null
+    }
   }
 
   /** 이 글자 크기(±15%) 본문의 줄 간격 — 표본 넷 이상의 중앙값, 없으면 undefined */
   bodyPitch(fontSize: number): number | undefined {
-    const ps = this.pitches.filter(p => Math.abs(p.fs - fontSize) <= 0.15 * fontSize).map(p => p.pitch).sort((a, b) => a - b)
-    return ps.length >= 4 ? ps[ps.length >> 1] : undefined
+    if (this.pitchCache && this.pitchCache.has(fontSize)) return this.pitchCache.get(fontSize)
+    const tol = 0.15 * fontSize
+    const ps: number[] = []
+    for (const [fs, bucket] of this.pitchesByFs) {
+      if (Math.abs(fs - fontSize) <= tol) {
+        for (let i = 0; i < bucket.length; i++) ps.push(bucket[i])
+      }
+    }
+    const val = ps.length >= 4 ? (ps.sort((a, b) => a - b), ps[ps.length >> 1]) : undefined
+    ;(this.pitchCache ??= new Map()).set(fontSize, val)
+    return val
   }
 
   /** 줄 글 한 줄을 증거로 더한다 — 탭(큰 갭)으로 나뉜 조각은 다른 칸·단이라 조각 사이는 어절 경계 증거로 쓰지 않는다 */
   addLine(text: string): void {
-    for (const seg of text.replace(MARKUP, "").split("\t")) {
-      this.parens.joined += seg.match(/[가-힣]\(/g)?.length ?? 0
-      this.parens.spaced += seg.match(/[가-힣] \(/g)?.length ?? 0
-      for (const m of seg.matchAll(CITE_LINK)) {
-        const c = this.cites.get(m[1]) ?? { joined: 0, spaced: 0 }
-        if (m[2]) c.spaced++; else c.joined++
-        this.cites.set(m[1], c)
+    const cleaned = text.includes("<") || text.includes("~") ? text.replace(MARKUP, "") : text
+    for (const seg of cleaned.split("\t")) {
+      // 한글 바로 뒤 "(" 와 한글 공백 뒤 "(" 수 (정규식 /[가-힣]\(/g·/[가-힣] \(/g 와 같은 셈)
+      if (seg.includes("(")) {
+        for (let i = 1; i < seg.length; i++) {
+          if (seg.charCodeAt(i) !== 40) continue
+          const prev = seg.charCodeAt(i - 1)
+          if (isHangulSyllable(prev)) this.parens.joined++
+          else if (prev === 32 && i >= 2 && isHangulSyllable(seg.charCodeAt(i - 2))) this.parens.spaced++
+        }
       }
-      const toks = seg.split(" ").filter(t => t && !t.includes("]("))
+      if (seg.includes("제")) {
+        for (const m of seg.matchAll(CITE_LINK)) {
+          const c = this.cites.get(m[1]) ?? { joined: 0, spaced: 0 }
+          if (m[2]) c.spaced++; else c.joined++
+          this.cites.set(m[1], c)
+        }
+      }
+      const rawToks = seg.split(" ")
+      const toks: string[] = []
+      for (let i = 0; i < rawToks.length; i++) {
+        const tok = rawToks[i]
+        if (tok && !tok.includes("](")) toks.push(tok)
+      }
+      // 어절 줄기는 어절마다 한 번만 센다 (이웃 짝에서 앞·뒤로 두 번 쓴다)
+      let nextStem = toks.length > 0 ? stemOf(toks[0]) : ""
       for (let i = 0; i < toks.length; i++) {
         const t = toks[i], n = t.length
-        if (i > 0 && i < toks.length - 1) {
-          bump(this.words, t)
-          const st = stemOf(t)
+        const st = nextStem
+        const hasNext = i + 1 < toks.length
+        nextStem = hasNext ? stemOf(toks[i + 1]) : ""
+        if (i > 0 && hasNext) {
+          this.words.add(t)
           if (st) this.stems.add(st)
-          const run = t.match(/^[가-힣]+/)?.[0] ?? ""
-          for (let j = 2; j <= Math.min(run.length, 6); j++) this.heads.add(run.slice(0, j))
+          let leadEnd = 0
+          while (leadEnd < n && leadEnd < 6 && isHangulSyllable(t.charCodeAt(leadEnd))) leadEnd++
+          for (let j = 2; j <= leadEnd; j++) this.heads.add(t.slice(0, j))
         }
-        if (i + 1 < toks.length) {
-          this.pairs.add(t + " " + toks[i + 1])
-          this.spacedStems.add(stemOf(t) + " " + stemOf(toks[i + 1]))
-          const tail = t.match(/[가-힣]+$/)?.[0]
-          if (tail) this.spacedHeads.add(tail + " " + toks[i + 1].charAt(0))
+        if (hasNext) {
+          const u = toks[i + 1]
+          this.pairs.add(t + " " + u)
+          this.spacedStems.add(st + " " + nextStem)
+          if (isHangulSyllable(t.charCodeAt(n - 1))) {
+            let tailStart = n - 1
+            while (tailStart > 0 && isHangulSyllable(t.charCodeAt(tailStart - 1))) tailStart--
+            this.spacedHeads.add(t.slice(tailStart) + " " + u.charAt(0))
+          }
+          markBit1(this.pair1, pairKey(t.charCodeAt(n - 1), u.charCodeAt(0)), 2)
+          if (n >= 2 && u.length >= 2) {
+            markBit2(this.pair2, pairKey(t.charCodeAt(n - 2), t.charCodeAt(n - 1)), pairKey(u.charCodeAt(0), u.charCodeAt(1)), 2)
+          }
         }
         for (let a = 0; a + 1 < n; a++) {
           const c1 = t.charCodeAt(a), c2 = t.charCodeAt(a + 1)
-          bump(this.joined1, pairKey(c1, c2))
-          if (a >= 1 && a + 2 < n) bump2(this.joined2, pairKey(t.charCodeAt(a - 1), c1), pairKey(c2, t.charCodeAt(a + 2)))
-        }
-        if (i + 1 < toks.length) {
-          const u = toks[i + 1]
-          bump(this.spaced1, pairKey(t.charCodeAt(n - 1), u.charCodeAt(0)))
-          if (n >= 2 && u.length >= 2) bump2(this.spaced2, pairKey(t.charCodeAt(n - 2), t.charCodeAt(n - 1)), pairKey(u.charCodeAt(0), u.charCodeAt(1)))
+          markBit1(this.pair1, pairKey(c1, c2), 1)
+          if (a >= 1 && a + 2 < n) markBit2(this.pair2, pairKey(t.charCodeAt(a - 1), c1), pairKey(c2, t.charCodeAt(a + 2)), 1)
         }
       }
     }
@@ -134,12 +180,12 @@ export class WrapLexicon {
 
   /** 문서 줄 안에서 홀로 선 어절로 나온 적 있나 */
   isWord(word: string): boolean {
-    return (this.words.get(word) ?? 0) > 0
+    return this.words.has(word)
   }
 
   /** 꺾인 두 조각을 이어 붙인 꼴이 줄 안 한 어절로 나왔고, 두 조각이 줄 안에서 띄어 쓴 이웃 어절로는 나온 적 없나 */
   joinedWord(left: string, right: string): boolean {
-    return this.isWord(left + right) && !this.pairs.has(left + " " + right)
+    return this.words.has(left + right) && !this.pairs.has(left + " " + right)
   }
 
   /** 꺾인 두 조각을 이은 줄기가 줄 안 어절 줄기로 나왔고, 두 조각 줄기를 띄어 쓴 이웃으로는 쓴 적 없나 — 뒤 조각은 한글 뒤 괄호·문장 부호만 붙어야 한다 */
@@ -181,7 +227,7 @@ export class WrapLexicon {
     const n = left.length
     if (n < 2 || right.length < 2) return null
     const k1 = pairKey(left.charCodeAt(n - 2), left.charCodeAt(n - 1)), k2 = pairKey(right.charCodeAt(0), right.charCodeAt(1))
-    return decideCounts(this.joined2.get(k1)?.get(k2) ?? 0, this.spaced2.get(k1)?.get(k2) ?? 0)
+    return decideMask(this.pair2.get(k1)?.get(k2) ?? 0)
   }
 
   /** 꺾인 자리 증거: "" 붙음 · " " 띄움 · null 모름 (두 글자 증거가 갈리거나 없으면 한 글자) */
@@ -189,17 +235,18 @@ export class WrapLexicon {
     const n = left.length
     if (n >= 2 && right.length >= 2) {
       const k1 = pairKey(left.charCodeAt(n - 2), left.charCodeAt(n - 1)), k2 = pairKey(right.charCodeAt(0), right.charCodeAt(1))
-      const v = decideCounts(this.joined2.get(k1)?.get(k2) ?? 0, this.spaced2.get(k1)?.get(k2) ?? 0)
+      const v = decideMask(this.pair2.get(k1)?.get(k2) ?? 0)
       if (v !== null) return v
     }
     if (n && right.length) {
       const k = pairKey(left.charCodeAt(n - 1), right.charCodeAt(0))
-      return decideCounts(this.joined1.get(k) ?? 0, this.spaced1.get(k) ?? 0)
+      return decideMask(this.pair1.get(k) ?? 0)
     }
     return null
   }
 }
-const decideCounts = (joined: number, spaced: number): "" | " " | null => (joined && !spaced ? "" : spaced && !joined ? " " : null)
+/** 붙음만 나왔으면 "", 띄움만 나왔으면 " ", 둘 다거나 없으면 null */
+const decideMask = (mask: number): "" | " " | null => (mask === 1 ? "" : mask === 2 ? " " : null)
 
 const hasBatchim = (c: string): boolean => { const k = c.charCodeAt(0) - 0xac00; return k >= 0 && k < 11172 && k % 28 !== 0 }
 /** 한자·가나·CJK 문장부호·전각 꼴 */
@@ -297,8 +344,11 @@ function particleContinues(left: string, rightWord: string): boolean {
 /** 연결 어미·부사격 조사로 끝난 어절. "-하는"·"-되어" 는 뺐다("대응하는⏎데", "접지되어⏎야" 는 한 어절) */
 const CLAUSE_END = /[가-힣](?:하고|하며|하여|되고|되며|으로|에서|에게|에는|에도|한다|된다|했다|이며)$/
 /** 줄 머리가 새 항목(글머리표·번호·조항)인가 — 번호 뒤 숫자(9.8%)·"-" 뒤 글자(생산-가공)는 이어진 글.
- *  앞 줄이 한글로 끝나면 "다." 는 줄을 넘어온 문장 끝이다(…하였⏎다. 본문 꺾임 136곳 전부) */
-const ITEM_HEAD = /^(?:[□■◆◇○●◎◦▪▫•※▶▷►❍❏❑✓✔➢➤☞]|[①-⑳]|[-–·∙ㆍ*#](?=\s)|\(?\d{1,2}[.)](?!\d)|\(?[가-하][.)]|\([가-하\d]{1,2}\)|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]|제\d+[조항호장절])/
+ *  앞 줄이 한글로 끝나면 "다." 는 줄을 넘어온 문장 끝이다(…하였⏎다. 본문 꺾임 136곳 전부).
+ *  한 음절 한글 번호는 항목 차례 글자(가~하 다음 거~허·고~호·구~후, 법령 별표 "커."·"터.")만 번호다. "(년)"·"(과)"·"(명)" 같은
+ *  단위 괄호는 앞 낱말에 붙는 글이다(규제영향분석서 칸 "분석대상기간⏎(년)", 담당부서 칸 "담당부서⏎(과)") */
+const KO_ITEM = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허고노도로모보소오조초코토포호구누두루무부수우주추쿠투푸후"
+const ITEM_HEAD = new RegExp(`^(?:[□■◆◇○●◎◦▪▫•※▶▷►❍❏❑✓✔➢➤☞]|[①-⑳]|[-–·∙ㆍ*#](?=\\s)|\\(?\\d{1,2}[.)](?!\\d)|\\(?[${KO_ITEM}][.)]|\\((?:[${KO_ITEM}\\d]|[가-하\\d]{2})\\)|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]|제\\d+[조항호장절])`)
 export function startsNewItem(prevText: string, nextText: string): boolean {
   const t = nextText.replace(MARKUP, "").trimStart()
   const prev = prevText.replace(MARKUP, "").trimEnd()
@@ -325,8 +375,9 @@ export function softWrapPair(prevText: string, nextText: string): boolean {
 /**
  * 꺾인 자리의 이음 — "" (어절 중간, 붙임) | " " (어절 경계). prevText 는 꺾인 줄, nextText 는 이어지는 줄.
  * 판정 순서와 근거는 머리 주석. 어휘 사전이 없으면(단독 호출) 형태 규칙만 쓴다.
+ * unspaced: 줄 끝 공백 글리프를 찍는 쪽에서 이 줄은 공백 없이 끝났다(markTrailingSpaceGlyphs). 다른 근거가 하나도 없을 때만 한글끼리 붙인다
  */
-export function wrapJoiner(prevText: string, nextText: string, lex?: WrapLexicon, heads = true): "" | " " {
+export function wrapJoiner(prevText: string, nextText: string, lex?: WrapLexicon, heads = true, unspaced = false): "" | " " {
   const prev = prevText.replace(MARKUP, "").trimEnd(), next = nextText.replace(MARKUP, "").trimStart()
   const a = prev[prev.length - 1], b = next[0]
   if (!a || !b || /[,;:!?]/.test(a) || (DATE_DAY_END.test(prev) && b !== "(")) return " "
@@ -342,6 +393,9 @@ export function wrapJoiner(prevText: string, nextText: string, lex?: WrapLexicon
   const group = left.match(/\d,(\d{1,2})$/)
   if (group && new RegExp(`^\\d{${3 - group[1].length}}(?!\\d)`).test(right)) return ""
   if (/\(\d+\.\d*$/.test(left) && /^\d/.test(right) && !/^\d+\.$/.test(right)) return ""
+  // 온전한 금액 뒤 부호 붙은 금액 줄은 따로 선 수다: 문서 안 번호 "120-7000" 의 "0-7" 증거로 "15,000" / "-1,196" 이 "15,000-1,196" 이 됐다(문화재청
+  // 예산서 4쪽). 번호 조각("02-120" / "-7000")은 앞 어절이 금액 꼴이 아니라 걸리지 않는다
+  if (/^[-−△▲▽+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(left) && /^[-−△▲▽+]\d[\d,]*(?:\.\d+)?%?$/.test(next.trimEnd())) return " "
   // 네 자리 연도가 갈린 줄 — "20⏎25년까지"(공공재정 부정수급 보도자료)
   const yearHead = left.match(/(?:^|[^\d])((?:19|20)\d{0,1})$/), yearTail = right.match(/^(\d{1,2})년/)
   if (yearHead && yearTail && yearHead[1].length + yearTail[1].length === 4) return ""
@@ -420,8 +474,14 @@ export function wrapJoiner(prevText: string, nextText: string, lex?: WrapLexicon
   // → 0.99211(시행령·부령 3,518개 더함, 54문서 오름·8문서 내림) → 0.99240(행정규칙 22,744개 더함, 68문서 오름·8문서 내림). 내린 곳은 "인명구조"·"선박안전"처럼 붙여도 띄어도 맞는 복합 명사를 원문이 띄운 곳.
   // 칸 글(heads=false)은 세로 이름표가 있어 뺀다
   if (heads && dictJoins(left, right)) return ""
+  // 근거가 없는 자리: 줄 끝 공백을 찍는 쪽에서 공백 없이 꺾인 한글 줄은 어절 가운데다("시장상⏎인회"). 받침 뒤 "이"·연결 어미처럼 형태 근거가
+  // 있는 자리는 위에서 이미 띄웠다. 한글 줄나눔이 "글자"인 문단은 빈칸에서 꺾여도 공백 글리프가 빠지기도 해 근거를 이기지 못한다
+  // 홀로 서는 음절("및⏎국가통계포털")과 어절을 끝내는 연결 어미·조사("…하도록⏎최선을", "…하면서도⏎본국의")는 공백이 없어도 띄운다
+  if (unspaced && /[가-힣]$/.test(left) && /^[가-힣]/.test(right) && !STANDALONE_SYLLABLE.test(left) && !WORD_FINAL_TAIL.test(left)) return ""
   return " "
 }
+/** 어절을 끝내는 연결 어미·조사 (줄 끝 공백 없음보다 앞선다) */
+const WORD_FINAL_TAIL = /[가-힣](?:도록|면서도?|지만|거나|부터|까지|처럼|보다)$/
 /** 어절 줄기 — 머리 따옴표·괄호 뒤 한글 덩이에서 끝 조사를 뗀 꼴(두 음절 넘게 남을 때만). "국제에너지기구(IEA)는" → 국제에너지기구, "휴머노이드를" → 휴머노이드 */
 function stemOf(token: string): string {
   const run = token.match(/^[「『‘“"'(]*([가-힣]+)/)?.[1] ?? ""
@@ -547,7 +607,7 @@ export function joinPageBreakWraps(blocks: IRBlock[], lex?: WrapLexicon): void {
     // 번호 뒤 탭(".2.3\t손상을 입은 후 … 고 ⏎ 가정한다;")은 칸 구분이 아니다
     if (/\t/.test(a.text.slice(a.text.lastIndexOf("\n") + 1).replace(/^\S{1,8}\t/, "")) && titleLike(bt.trim().split("\n")[0])) continue
     // 앞 쪽 끝줄 끝 아이템 뒤에 공백 글리프가 찍혔으면 어절 경계다 — 같은 쪽 줄 잇기(pushLineParagraphs)와 같은 거부 (markTrailingSpaceGlyphs)
-    const joined = wrapJoiner(at, bt, lex)
+    const joined = wrapJoiner(at, bt, lex, true, last.spaceAfter === false)
     const head = a.text, joiner = joined === "" && last.spaceAfter ? " " : joined
     a.text += joiner + b.text
     // b 가 이미 다음 쪽과 이어졌으면 그 경계는 a 글 안에서 head + 이음자만큼 뒤로 밀린다
@@ -642,6 +702,28 @@ const BODY_PITCH_REL = 1.05
 /** 내어 쓴 목록 항목 글 자리 허용치(pt) */
 const HANG_TOL = 1
 const BODY_MAX_PITCH_ABS_EM = 3.5
+/** 한 줄만 닿은 오른끝과 여러 줄이 닿은 오른끝 사이 거리 상한(글자 크기 배) */
+const LONE_RIGHT_EM = 3
+
+/**
+ * 묶음 오른끝: 가장 오른쪽 끝에 닿은 줄이 하나뿐이고 그 줄이 묶음 첫 줄이나 끝 줄이며, 이웃 줄과 글자 크기 3.5배 넘게 떨어졌거나 글자 크기가
+ * 15% 넘게 달라 이웃과 이어질 수 없는 줄이고, 그보다 글자 크기
+ * 3배 안 왼쪽 한 끝(글자 크기 0.25배 안)에 두 줄 이상이 닿았으면 그 끝. 쪽 머리 줄("수업용 소설 해설\t○○○선생")처럼 본문 흐름 밖에
+ * 홀로 선 넓은 줄 하나가 묶음에 끼면 그 줄 끝이 오른끝이 되어 본문 찬 줄이 모두 덜 찬 줄로 보였고, 왼쪽 정렬로 잘못 읽어 어절 가운데
+ * 꺾임("일이 무⏎엇인가를")을 띄웠다. 홀로 서지 않은 줄은 본문 줄이라 그 끝을 그대로 둔다(한 줄만 오른끝까지 찬 문단이 흔하다)
+ */
+function sharedRight(lines: WrapLine[], right: number): number {
+  const rest = lines.filter(l => right - l.right >= BODY_FULL_TOL * l.fontSize)
+  if (lines.length - rest.length !== 1 || rest.length < 2) return right
+  const k = lines.findIndex(l => right - l.right < BODY_FULL_TOL * l.fontSize), lone = lines[k]
+  const far = (o?: WrapLine) => !o || Math.abs(o.y - lone.y) > BODY_MAX_PITCH_ABS_EM * lone.fontSize || Math.abs(o.fontSize - lone.fontSize) > 0.15 * lone.fontSize
+  // 묶음 첫 줄·끝 줄 자리일 때만(쪽 머리·꼬리 줄 꼴). 가운데 낀 작은 글자 줄("* 직업훈련, …" 덧붙임 줄)은 본문 줄 사이 원문 줄바꿈을 가리지 못한다
+  if ((k !== 0 && k !== lines.length - 1) || !far(lines[k - 1]) || !far(lines[k + 1])) return right
+  let edge = -Infinity
+  for (const l of rest) if (l.right > edge) edge = l.right
+  const at = rest.filter(l => edge - l.right < BODY_FULL_TOL * l.fontSize)
+  return at.length >= 2 && right - edge <= LONE_RIGHT_EM * at[0].fontSize ? edge : right
+}
 
 /**
  * 본문 줄 묶음(한 XY-Cut 그룹, 위→아래)에서 이웃한 두 줄 사이 이음자 — 반환 [i] 는 lines[i] 와 lines[i+1] 사이:
@@ -657,6 +739,7 @@ export function bodyLineJoins(lines: WrapLine[], lex?: WrapLexicon): string[] {
   })
   let right = -Infinity
   for (const l of lines) if (l.right > right) right = l.right
+  right = sharedRight(lines, right)
   // 여백 밖에 매단 줄 끝 구두점(LibreOffice 동아시아 조판 "，" "。")은 오른끝을 한 글자 남짓 끌어올린다 — 매단 줄을 뺀 오른끝도
   // 찬 줄 기준으로 인정한다(글자 크기 1.2배 안에서만). kpipa 계약서 중문 각주: 찬 줄 522, "，" 줄만 533
   let inner = -Infinity

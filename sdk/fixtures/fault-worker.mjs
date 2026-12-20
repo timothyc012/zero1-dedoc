@@ -20,6 +20,19 @@
  *   exit-hold-stderr
  *                  parse 요청을 받으면 stderr 를 물려받은 손자 프로세스를 KORDOC_FAULT_DELAY_MS(기본 3000) 동안 남기고
  *                  종료 코드 3 으로 끝난다 (워커가 끝나도 stderr 파이프가 닫히지 않는다)
+ *   big-string     parse 마다 markdown 이 KORDOC_FAULT_SIZE(기본 21000000) 글자인 결과로 답한다 (Jackson 기본 문자열 상한 2천만 자 넘김)
+ *   hang-child     parse 요청을 받으면 60초 사는 자식 프로세스를 띄워 그 pid 를 KORDOC_FAULT_STATE 파일에 쓰고 응답하지 않는다
+ *                  (node 를 감싼 샌드박스 래퍼처럼 실제 일을 자식이 하는 워커)
+ *   child-ok       parse 요청을 받으면 60초 사는 자식을 띄워 그 pid 를 KORDOC_FAULT_STATE 파일에 쓰고 ok 처럼 답한다
+ *                  (quit 로 워커는 끝나도 자식이 남는 워커)
+ *   assets-outside 요청과 관계없이 응답 assetsDir 를 /etc 로, 이미지 dataRef.path 를 "hosts" 로 답한다 (믿으면 호스트 파일을 읽는다)
+ *   assets-refs    요청 assetsDir 아래 kordoc-<id>-t 폴더에 ok.png 와 폴더 밖(/etc/hosts)을 가리키는 링크 link.png 를 만들고,
+ *                  이미지 dataRef.path 를 "ok.png"·"/etc/shells"·"../x"·"link.png" 로 답한다
+ *   string-error   parse 요청에 error 를 객체가 아닌 문자열로 답한다
+ *   crash-child    parse 요청을 받으면 60초 사는 자식을 띄워 그 pid 를 KORDOC_FAULT_STATE 파일에 쓰고 종료 코드 3 으로 끝난다
+ *                  (스스로 죽으며 자식을 남기는 워커)
+ *   busy           parse 요청을 받으면 KORDOC_FAULT_DELAY_MS(기본 10000) 동안 동기로 돈 뒤 답한다
+ *                  (실제 엔진처럼 파싱하는 동안 stdin 을 보지 않는다)
  *
  * 모든 모드 공통:
  *   KORDOC_FAULT_READY_DELAY_MS  ready 를 이만큼 늦게 쓴다. KORDOC_FAULT_READY_STATE 를 함께 주면 그 파일이 없을 때는
@@ -27,7 +40,8 @@
  */
 
 import { spawn } from "node:child_process"
-import { existsSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { createInterface } from "node:readline"
 
 const mode = process.env.KORDOC_FAULT ?? "ok"
@@ -69,6 +83,42 @@ else {
         return ok(req.id, req.file)
       }
       case "slow": return setTimeout(() => ok(req.id, req.file), Number(process.env.KORDOC_FAULT_DELAY_MS ?? 300))
+      case "big-string": {
+        const markdown = "x".repeat(Number(process.env.KORDOC_FAULT_SIZE ?? 21_000_000))
+        return out({ id: req.id, rss: process.memoryUsage.rss(), result: { success: true, fileType: "docx", markdown, blocks: [], pid: process.pid } })
+      }
+      case "hang-child": {
+        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" })
+        writeFileSync(process.env.KORDOC_FAULT_STATE, String(child.pid))
+        return
+      }
+      case "assets-outside": return out({ id: req.id, rss: 1, assetsDir: "/etc",
+        result: { success: true, fileType: "docx", markdown: "x", blocks: [], images: [{ filename: "a.png", mimeType: "image/png", dataRef: { path: "hosts", byteLength: 1 } }] } })
+      case "assets-refs": {
+        const dir = join(realpathSync(req.transport.assetsDir), `kordoc-${req.id}-t`)
+        mkdirSync(dir)
+        writeFileSync(join(dir, "ok.png"), "PNG")
+        symlinkSync("/etc/hosts", join(dir, "link.png"))
+        const ref = (path) => ({ filename: path, mimeType: "image/png", dataRef: { path, byteLength: 3 } })
+        return out({ id: req.id, rss: 1, assetsDir: dir,
+          result: { success: true, fileType: "docx", markdown: "x", blocks: [], images: ["ok.png", "/etc/shells", "../x", "link.png"].map(ref) } })
+      }
+      case "string-error": return out({ id: req.id, error: "잘못된 요청" })
+      case "child-ok": {
+        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" })
+        writeFileSync(process.env.KORDOC_FAULT_STATE, String(child.pid))
+        return ok(req.id, req.file)
+      }
+      case "crash-child": {
+        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" })
+        writeFileSync(process.env.KORDOC_FAULT_STATE, String(child.pid))
+        return process.exit(3)
+      }
+      case "busy": {
+        const until = Date.now() + Number(process.env.KORDOC_FAULT_DELAY_MS ?? 10000)
+        while (Date.now() < until) { /* 동기 파싱 흉내 */ }
+        return ok(req.id, req.file)
+      }
       case "by-file": {
         const name = String(req.file).split(/[\\/]/).pop()
         if (name.includes("hang")) return

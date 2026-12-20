@@ -12,19 +12,23 @@
  *   - <center>/<right> 문단은 정렬만 붙여 para.
  */
 
-import type { MdBlock } from "./md-runs.js"
-import { stripChapterNumber } from "./gaejosik.js"
+import { LINK_DEST, type MdBlock } from "./md-runs.js"
+import { stripChapterNumber, stripTitleBullet } from "./gaejosik.js"
+import { legalHangulMarkers, numberClass } from "./hangul-marker.js"
+import { leadsWithDate } from "../shared/numbering.js"
 
 export type OutlineNode =
   | { kind: "title"; text: string }
   | { kind: "chapter"; text: string; index: number; /** 작성자가 쓴 장 번호("Ⅰ"·"1"·"가") — 서울 방침서 장 상자 번호칸 */ label?: string }
-  | { kind: "item"; depth: number; text: string; /** 명시 법정 부호(개조식 문서 안 소제목) */ legalMarker?: string; /** 헤딩(h3+)에서 온 항목 — 사이 문단이 번호를 끊지 않는다 */ fromHeading?: boolean; /** 보존할 선두 부호(❶➊⇒↳ — 업무보고 9대 과제·결론 줄) */ marker?: string }
+  | { kind: "item"; depth: number; text: string; /** 명시 법정 부호(개조식 문서 안 소제목) */ legalMarker?: string; /** 헤딩(h3+)에서 온 항목 — 사이 문단이 번호를 끊지 않는다 */ fromHeading?: boolean; /** 보존할 선두 부호(❶➊⇒↳ — 업무보고 9대 과제·결론 줄) */ marker?: string; /** 원고에 적힌 번호 부호("2."·"(다)"): 법정 번호를 원고대로 잇는다 */ written?: string }
   /** h3~h6 헤딩을 항목이 아니라 서식 틀(절 띠·소제목 박스·항목 띠)로 남긴 것 — headingFrames 옵션 */
   | { kind: "heading"; level: number; text: string }
-  | { kind: "ref"; depth: number; text: string }
+  | { kind: "ref"; depth: number; text: string; /** 원고 부호가 * (주석 줄) */ star?: boolean }
   | { kind: "para"; depth: number; text: string; align?: "CENTER" | "RIGHT" }
   | { kind: "attach"; text: string }
   | { kind: "summary"; text: string }
+  /** 결론 상자("⇒ …")·참고 상자(본문 인용문 "> ※ 참고 …"): callouts 옵션(광진구 보고서) */
+  | { kind: "callout"; box: "conclusion" | "ref"; text: string }
   | { kind: "block"; depth: number; block: MdBlock }
 
 // 부호 → 단계. ❑❏ㅁ(0)·◎(1)·ㅡ‣▪▫(2)는 실무 문서(교육청·학교 결재문)에 섞여 쓰이는 변형 —
@@ -48,30 +52,47 @@ const BOX_RE = /^([□■❑❏ㅁ○ㅇ◦●❍◎\-–―—ㅡ‣▪▫ㆍ·
 const BOX_TIGHT_RE = /^([□■ㅇ○])(?=[「『‘“(（[【])/u
 /** ※·＊ 선두, 또는 '* ' (별표 뒤 공백). `**굵게**:` 로 시작하는 항목의 `**` 는 참고 부호가 아니다 */
 const REF_RE = /^(※|＊|\*(?=\s))\s*/u
-const BUNIM_RE = /^붙\s*임(?:\s|:|$)/
+const BUNIM_RE = /^붙\s*임(?:\s|[:：]|$)/
 /** 출처·자료·근거 표기 항목 — 본문 항목이 아니라 ※ 참고(작은 글씨)로 */
 const SOURCE_RE = /^(출처|자료|근거|참고)\s*[:：]/
-/** 법령 인용 뒤 붙는 법제처 MST·ID 코드 "(282791)" — 공문에 쓰지 않는 내부 식별자라 벗긴다 */
 /** 장 제목 선두 번호 "Ⅰ. " "1. " "가. " — 서울 방침서 장 상자 번호는 작성자마다 다르다(상자 있는 15건: 로마 숫자 8·아라비아 숫자 6·가나다 1) */
-export const CHAPTER_LABEL_RE = /^([ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+|\d{1,2}|[가-하])[.)]\s+/u
-const LAW_CODE_RE = /((?:법률|기본법|특별법|법|령|규칙|조례|규정|고시|훈령|예규|지침)[」』]?)\s*\((\d{5,8})\)/gu
+export const CHAPTER_LABEL_RE = /^([ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+|\d{1,2}|[가나다라마바사아자차카타파하])[.)]\s+/u
+/** 법령 인용 뒤 붙는 법제처 MST·ID 코드 "(282791)": 공문에 쓰지 않는 내부 식별자라 벗긴다 */
+const LAW_CODE_RE = /(?<!\s)\s*\((\d{5,8})\)/g
+/**
+ * 코드 바로 앞 글이 법령 이름인가: 낫표로 묶은 이름, 세 글자 이상 한글 낱말이 법률·법·령·규칙·조례·규정·고시·훈령·예규·지침으로 끝남,
+ * "… 관한 법률", 두 글자 법률(민법·형법·상법·헌법). "방법(12345)"·"불법(…)"·"규정(…)" 같은 두 글자 낱말은 본문이라 둔다
+ */
+const LAW_NAME_END = /(?:[」』]|(?<![가-힣])(?:민법|형법|상법|헌법|법률)|[가-힣]{2}(?:법률|법|령|규칙|조례|규정|고시|훈령|예규|지침)[」』]?)$/
+
+/** 인라인 코드·링크(그림): stripLawCodes 가 손대지 않는 구간 */
+const CODE_OR_LINK_RE = new RegExp("`[^`]+`|!?\\[[^[\\]]*\\]\\(" + LINK_DEST + "\\)", "g")
 
 /**
  * 공문에 남으면 안 되는 내부 식별자·도구 흔적: 법령 코드 "(282791)", KOSIS 표 ID "DT_1YL21161",
  * "(법정동코드 11215-10700)", "…, 통계 MCP 조회"류 도구 언급. 출처는 기관·자료명만 남긴다.
  */
 export function stripLawCodes(text: string): string {
-  return text
-    .replace(LAW_CODE_RE, "$1")
-    .replace(/[,，]?\s*\(?\bDT_[A-Z0-9_]+\)?/g, "")
-    .replace(/\s*\((?:법정동|행정동|시군구|지역)?\s*코드\s*[\d-]+\)/g, "")
+  // 인라인 코드·링크 안 글은 그대로 둔다: 쉼표·마침표 앞 공백 지우기가 `cp a .` 를 `cp a.` 로 바꿨다
+  const kept: string[] = []
+  const masked = text.replace(/\x01/g, "").replace(CODE_OR_LINK_RE, (m) => `\x01${kept.push(m) - 1}\x01`)
+  return masked
+    .replace(LAW_CODE_RE, (m: string, _code: string, at: number, s: string) => (LAW_NAME_END.test(s.slice(Math.max(0, at - 40), at)) ? "" : m))
+    // 공백으로 시작하는 꼴은 공백 묶음 첫 자리에서만 잰다(?<!\s): 묶음 가운데 자리마다 끝까지 다시 훑어 공백 2만 칸에 0.8초였다
+    .replace(/(?<!\s)[,，]?\s*\(?\bDT_[A-Z0-9_]+\)?/g, "")
+    // 행정 구역 코드만: "업종(코드 56211)" 같은 본문 코드는 둔다
+    .replace(/(?<!\s)\s*\((?:법정동|행정동|시군구|지역)\s*코드\s*[\d-]+\)/g, "")
     // 도구 흔적은 쉼표 뒤 "○○ MCP 조회"로 끝나는 꼴과 괄호 "(○○ MCP 조회)"만 — 본문의 "공개 MCP 서버" 같은 낱말은 남긴다
-    .replace(/[,，]\s*[가-힣A-Za-z·]*\s*MCP\s*(?:조회|호출|응답)(?=\s*(?:[),，.;]|$))/gm, "")
-    .replace(/\s*\(\s*[가-힣A-Za-z·]*\s*MCP\s*(?:조회|호출|응답)\s*\)/g, "")
-    .replace(/\s+([,，.])/g, "$1")
+    // 낱말 앞뒤 공백은 낱말이 있을 때만(\s*[…]*\s* 는 긴 공백을 두 몫으로 나누는 길이 제곱이었다)
+    .replace(/[,，]\s*(?:[가-힣A-Za-z·]+\s*)?MCP\s*(?:조회|호출|응답)(?=\s*(?:[),，.;]|$))/gm, "")
+    .replace(/(?<!\s)\s*\(\s*(?:[가-힣A-Za-z·]+\s*)?MCP\s*(?:조회|호출|응답)\s*\)/g, "")
+    // 쉼표·문장 끝 마침표 앞 공백만 지운다. 소수 ".5"·확장자 ".hwpx"·도메인 ".go.kr" 앞 띄어쓰기는 본문이다
+    .replace(/(?<!\s)\s+(?=[,，]|\.(?=\s|$|[)\]」』’”'"]))/g, "")
     .replace(/[,，]\s*$/g, "")
-    .replace(/ {2,}/g, " ")
+    // 연속 공백은 한 칸으로. 끝 표시 앞 2타("…합니다.  끝.")는 둔다
+    .replace(/ {2,}(?![*_~]*끝\s*\.)/g, " ")
     .trim()
+    .replace(/\x01(\d+)\x01/g, (_, k: string) => kept[+k])
 }
 
 export function legalMarkerDepth(marker: string): number {
@@ -85,8 +106,11 @@ export function legalMarkerDepth(marker: string): number {
   return 7
 }
 
-/** 선두 명시 부호 해석 — {kind, depth, marker, rest}. keep = ❶⇒↳ 등 글리프 보존 부호(keepMarkers 옵션일 때만) */
-export function parseLeadingMarker(text: string, keepMarkers = false): { kind: "box" | "legal" | "ref" | "keep" | null; depth: number; marker: string; rest: string } {
+/**
+ * 선두 명시 부호 해석 — {kind, depth, marker, rest}. keep = ❶⇒↳ 등 글리프 보존 부호(keepMarkers 옵션일 때만).
+ * hangul = 원고에서 부호로 인정한 한글 부호(legalHangulMarkers): 주면 그 밖의 "(주) "·"월) "·"네. " 는 글로 둔다
+ */
+export function parseLeadingMarker(text: string, keepMarkers = false, hangul?: ReadonlySet<string>): { kind: "box" | "legal" | "ref" | "keep" | null; depth: number; marker: string; rest: string } {
   // 굵게가 부호를 감싼 줄("**ㅇ 전문가 자문회의** (4회)") — 부호를 굵게 밖으로 꺼낸다(항목 굵기는 스킴이 정한다)
   // 파서가 마크다운 목록과 겹치지 않게 이스케이프해 낸 부호("\- 소항목"·"1\) 세부", blocksToMarkdown listDepth)는 부호로 읽는다
   const t = text.replace(/^[\s　]+/, "").replace(/^\\(?=-\s)/, "").replace(/^(\d{1,2})\\(?=[.)]\s)/, "$1")
@@ -100,25 +124,21 @@ export function parseLeadingMarker(text: string, keepMarkers = false): { kind: "
   }
   const box = BOX_RE.exec(t) ?? BOX_TIGHT_RE.exec(t)
   if (box) return { kind: "box", depth: BOX_MARKERS[box[1]] ?? 3, marker: box[1], rest: t.slice(box[0].length).trim() }
-  const legal = LEGAL_RE.exec(t)
-  if (legal) return { kind: "legal", depth: legalMarkerDepth(legal[1]), marker: legal[1], rest: t.slice(legal[0].length).trim() }
+  // "10. 28.(수) 14:00" 의 "10." 은 부호가 아니라 월이다
+  const legal = leadsWithDate(t) ? null : LEGAL_RE.exec(t)
+  if (legal && !(hangul && /[가-힣]/.test(legal[1]) && !hangul.has(legal[1]))) return { kind: "legal", depth: legalMarkerDepth(legal[1]), marker: legal[1], rest: t.slice(legal[0].length).trim() }
   return { kind: null, depth: 0, marker: "", rest: t }
-}
-
-/** 숫자 부호 갈래 — "3." → "1.", "2)" → "1)", "②" → "①", "나." → "가.", "(나)" → "(가)" */
-function numberClass(marker: string): string {
-  return marker.replace(/\d{1,2}/, "1").replace(/[가-힣]/, "가").replace(/[①-⑳]/u, "①").replace(/[㉮-㉻]/u, "㉮")
 }
 
 /**
  * 숫자 위계 원고(서울 방침서 16건 중 1: "1." → "1)" → "①" → "-") — □·ㅇ 부호가 없고 숫자 부호 갈래가 둘 이상이면
  * 갈래가 처음 나온 순서를 단계로 삼는다(1.→0 1)→1 ①→2). 한 갈래뿐인 번호 목록은 위계가 아니라 목록이라 null.
  */
-function numberRanks(blocks: MdBlock[]): Map<string, number> | null {
+function numberRanks(blocks: MdBlock[], hangul: ReadonlySet<string>): Map<string, number> | null {
   const order: string[] = []
   for (const b of blocks) {
     if (b.type !== "list_item" && b.type !== "paragraph") continue
-    const lm = parseLeadingMarker((b.text ?? "").trim())
+    const lm = parseLeadingMarker((b.text ?? "").trim(), false, hangul)
     if (lm.kind === "box" && lm.depth <= 1) return null
     const m = b.type === "list_item" && b.ordered ? b.marker : lm.kind === "legal" ? lm.marker : null
     if (m && !order.includes(numberClass(m))) order.push(numberClass(m))
@@ -144,6 +164,11 @@ export interface OutlineOptions {
   listUnderMarker?: boolean
   /** 숫자 위계 원고(numberRanks)면 숫자 부호를 보존한 항목으로 — 서울 방침서 */
   numbered?: boolean
+  /** □·ㅇ 를 글자로 쓴 원고에서 앞에 부호 항목이 없는 "- …" 목록(소제목·서술 문단 바로 아래)은 - 단계(2)로: 서울 방침서.
+   *  이런 원고의 "-" 는 마크다운 목록 문법과 겹친 셋째 단계 부호다 */
+  dashUnderHeading?: boolean
+  /** "⇒ …" 줄은 결론 상자, 요약이 아닌 본문 인용문은 참고 상자로: 광진구 보고서 */
+  callouts?: boolean
 }
 
 export interface Outline {
@@ -155,6 +180,8 @@ export interface Outline {
   numbered: boolean
   /** 장(h2) 수 */
   chapters: number
+  /** 8단계보다 깊어 8단계로 맞춘 목록 항목 수 */
+  overDepth: number
 }
 
 export function buildOutline(blocks: MdBlock[], opts: OutlineOptions): Outline {
@@ -165,6 +192,7 @@ export function buildOutline(blocks: MdBlock[], opts: OutlineOptions): Outline {
   let lastItemDepth = -1  // 마지막 항목 depth (참고·표 들여쓰기 기준)
   let seenBody = false    // 제목·요약 이후 본문(항목·장) 시작 여부
   let hasBoxMarkers = false
+  let overDepth = 0
 
   /**
    * 업무보고(headingFrames): 부호 없는 마크다운 리스트는 직전 명시 부호 항목의 한 단계 아래에서 시작한다
@@ -174,14 +202,23 @@ export function buildOutline(blocks: MdBlock[], opts: OutlineOptions): Outline {
   /** 부호 항목 아래 목록의 첫 항목 들여쓰기 — 원고가 "ㅇ …" 아래 목록을 들여 써도("    - 세부") 단계는 listBase 부터 센다 */
   let listIndent = 0
   let lastExplicitDepth = -1
-  const pushItem = (depth: number, text: string, legalMarker?: string, fromHeading = false, marker?: string, explicit = true) => {
-    nodes.push({ kind: "item", depth, text, ...(legalMarker ? { legalMarker } : {}), ...(fromHeading ? { fromHeading: true } : {}), ...(marker ? { marker } : {}) })
+  /** 마크다운 번호 목록의 갈래(1. · 가. …)·들여쓰기별 첫 항목 깊이. 사이에 "가." 같은 명시 부호 문단이 끼어도 "2." 는 "1." 과 같은
+   *  단계다: 그 문단 아래 한 단계로 시작해 견본 모드에서 1. 2. 3. 이 □ · ㅇ · - 로 계단처럼 내려갔다. 장이 바뀌면 새로 센다 */
+  const orderedDepth = new Map<string, number>()
+  const pushItem = (depth: number, text: string, legalMarker?: string, fromHeading = false, marker?: string, explicit = true, written?: string) => {
+    nodes.push({ kind: "item", depth, text, ...(legalMarker ? { legalMarker } : {}), ...(fromHeading ? { fromHeading: true } : {}), ...(marker ? { marker } : {}), ...(written !== undefined && !opts.gaejosik ? { written } : {}) })
     lastItemDepth = depth
     seenBody = true
     if (explicit) { lastExplicitDepth = depth; listBase = -1 }
   }
   const keep = !!opts.keepMarkers
-  const ranks = opts.numbered ? numberRanks(blocks) : null
+  const hangul = legalHangulMarkers(blocks.map((b) => b.text ?? ""))
+  const ranks = opts.numbered ? numberRanks(blocks, hangul) : null
+  const boxDoc = !!opts.dashUnderHeading && blocks.some((b) => {
+    if (b.type !== "paragraph" && b.type !== "list_item") return false
+    const lm = parseLeadingMarker((b.text ?? "").trim())
+    return lm.kind === "box" && lm.depth <= 1
+  })
 
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i]
@@ -189,69 +226,87 @@ export function buildOutline(blocks: MdBlock[], opts: OutlineOptions): Outline {
       case "heading": {
         const lvl = b.level ?? 1
         const raw = stripLawCodes((b.text ?? "").trim())
-        if (lvl === 1 && title === null && opts.consumeTitle) { title = stripChapterNumber(raw) || raw; break }
+        if (lvl === 1 && title === null && opts.consumeTitle) { title = stripTitleBullet(raw) || raw; break }
         if (lvl <= 2) {
-          const label = CHAPTER_LABEL_RE.exec(raw)?.[1]
+          const label = leadsWithDate(raw) ? undefined : CHAPTER_LABEL_RE.exec(raw)?.[1]
           nodes.push({ kind: "chapter", text: stripChapterNumber(raw) || raw, index: ++chapters, ...(label ? { label } : {}) })
-          lastExplicitDepth = -1; listBase = -1
+          lastExplicitDepth = -1; listBase = -1; orderedDepth.clear()
           // 법정 스킴: h2가 1단계(1.)를 차지하므로 아래 리스트는 가.부터 (개조식은 장이 별도 층)
           headingDepth = opts.gaejosik ? -1 : 0; lastItemDepth = opts.gaejosik ? -1 : 0; seenBody = true
           break
         }
         // 업무보고형: h3~h6 은 서식 틀(절 띠·소제목 박스·항목 띠) — 리스트 깊이는 그대로 □부터
         if (opts.headingFrames) {
-          const lm = parseLeadingMarker(raw, keep)
+          const lm = parseLeadingMarker(raw, keep, hangul)
           nodes.push({ kind: "heading", level: lvl, text: lm.kind === "legal" || lm.kind === "keep" ? lm.rest : raw })
           lastItemDepth = -1; lastExplicitDepth = -1; listBase = -1; seenBody = true
           break
         }
-        // h3+ → 항목. 선두 법정 부호("가. ")는 벗긴다 — 스킴이 부호를 다시 붙인다
-        const depth = Math.min(lvl - 3, 7)
-        const lm = parseLeadingMarker(raw)
+        // h3+ → 항목. 선두 법정 부호("가. ")는 벗긴다(스킴이 부호를 다시 붙인다).
+        // 법정 스킴에서 장(h2)은 첫째 단계(1.) 항목이므로 그 아래 h3 는 둘째 단계(가.)부터: 형제(1. 2.)로 번호가 이어지던 것
+        const depth = Math.min(lvl - 3 + (!opts.gaejosik && chapters > 0 ? 1 : 0), 7)
+        const lm = parseLeadingMarker(raw, false, hangul)
         pushItem(depth, lm.kind ? lm.rest : raw, undefined, true)
         headingDepth = depth
         break
       }
       case "list_item": {
         const text = stripLawCodes((b.text ?? "").trim())
-        const lm = parseLeadingMarker(text, keep)
+        const lm = parseLeadingMarker(text, keep, hangul)
+        if (opts.callouts && /^⇒/.test(text)) { nodes.push({ kind: "callout", box: "conclusion", text }); seenBody = true; break }
         if (SOURCE_RE.test(lm.kind === "box" || lm.kind === "legal" ? lm.rest : text)) { nodes.push({ kind: "ref", depth: lastItemDepth + 1, text: lm.kind ? lm.rest : text }); break }
-        if (b.marker === "*" && !/^\*/.test(text) && opts.gaejosik) { nodes.push({ kind: "ref", depth: lastItemDepth + 1, text }); break }
-        if (lm.kind === "ref") { nodes.push({ kind: "ref", depth: lastItemDepth + 1, text: lm.rest }); break }
+        if (b.marker === "*" && !/^\*/.test(text) && opts.gaejosik) { nodes.push({ kind: "ref", depth: lastItemDepth + 1, text, star: true }); break }
+        if (lm.kind === "ref") { nodes.push({ kind: "ref", depth: lastItemDepth + 1, text: lm.rest, ...(lm.marker !== "※" ? { star: true } : {}) }); break }
         if (ranks && b.ordered && b.marker) { pushItem(Math.min(ranks.get(numberClass(b.marker)) ?? 0, 7), text, undefined, false, b.marker); break }
+        // 법정 스킴: 마크다운 번호 목록 꼴 "1) 세부" 는 셋째 단계 명시 부호다(문단 "가. 목적" 과 같다). 들여쓰기로 단계를 정하면
+        // 첫째 단계 "2." 나 넷째 단계 "가)" 가 되었다. "1." 목록은 마크다운 목록 그대로 들여쓰기·헤딩이 단계를 정한다
+        if (!opts.gaejosik && b.ordered && b.marker && /^\d{1,2}\)$/.test(b.marker) && !lm.kind) { pushItem(legalMarkerDepth(b.marker), text, undefined, false, undefined, true, b.marker); break }
         if (lm.kind === "box") { hasBoxMarkers = true; pushItem(lm.depth, lm.rest); break }
         if (lm.kind === "keep") { pushItem(lm.depth, lm.rest, undefined, false, lm.marker); break }
         if (lm.kind === "legal" && opts.gaejosik) { pushItem(Math.max(lastItemDepth, 0), lm.rest, lm.marker); break }
+        const written = b.ordered ? b.marker : lm.kind === "legal" ? lm.marker : undefined
+        const orderedKey = b.ordered && b.marker && !lm.kind ? `${numberClass(b.marker)}|${b.indent ?? 0}` : null
+        const seenDepth = orderedKey ? orderedDepth.get(orderedKey) : undefined
+        if (seenDepth !== undefined) { pushItem(seenDepth, text, undefined, false, undefined, false, written); break }
         let base = headingDepth >= 0 ? headingDepth + 1 : 0
         let indent = b.indent ?? 0
         if (opts.headingFrames || opts.listUnderMarker) {
-          if (listBase < 0) { listBase = lastExplicitDepth + 1; listIndent = lastExplicitDepth >= 0 ? indent : 0 }
+          if (listBase < 0) {
+            // □·ㅇ 원고의 "-" 목록: 부호 항목이 없거나 더 깊은 부호(▸) 뒤면 - 단계(2)로 돌아온다
+            const dash = boxDoc && !b.ordered && b.marker === "-" && (lastExplicitDepth < 0 || lastExplicitDepth >= 2)
+            listBase = dash ? 2 : lastExplicitDepth + 1
+            listIndent = lastExplicitDepth >= 0 || dash ? indent : 0
+          }
           base = listBase
           indent = Math.max(0, indent - listIndent)
         }
-        pushItem(Math.min(base + indent, 7), lm.kind === "legal" ? lm.rest : text, undefined, false, undefined, false)
+        if (base + indent > 7) overDepth++
+        pushItem(Math.min(base + indent, 7), lm.kind === "legal" ? lm.rest : text, undefined, false, undefined, false, written)
+        if (orderedKey) orderedDepth.set(orderedKey, Math.min(base + indent, 7))
         break
       }
       case "paragraph": {
         // 줄 전체를 굵게로 감싼 붙임("**붙임 운영기준 1부.  끝.**") — 붙임 서식이 굵기를 정한다
         const text = stripLawCodes((b.text ?? "").trim()).replace(/^\*\*(붙\s*임[^*]*)\*\*$/, "$1")
         if (!text) break
-        if (BUNIM_RE.test(text) || (nodes.length && nodes[nodes.length - 1].kind === "attach" && /^\s/.test(b.text ?? ""))) {
+        // 붙임 블록 둘째 줄부터: 들여 쓰지 않은 "2. 예산서 1부." 도 붙임 줄이다(선행 공백만 보면 본문 2. 항목으로 다시 읽혔다)
+        if (BUNIM_RE.test(text) || (nodes.length && nodes[nodes.length - 1].kind === "attach" && (b.bunim || /^\s/.test(b.text ?? "")))) {
           nodes.push({ kind: "attach", text: b.text ?? "" }); break
         }
         const ctr = /^<center>([\s\S]*)<\/center>$/i.exec(text)
         if (ctr) { nodes.push({ kind: "para", depth: 0, text: ctr[1].trim(), align: "CENTER" }); break }
         const rgt = /^<right>([\s\S]*)<\/right>$/i.exec(text)
         if (rgt) { nodes.push({ kind: "para", depth: 0, text: rgt[1].trim(), align: "RIGHT" }); break }
-        const lm = parseLeadingMarker(text, keep)
-        if (lm.kind === "ref") { nodes.push({ kind: "ref", depth: lastItemDepth + 1, text: lm.rest }); break }
+        const lm = parseLeadingMarker(text, keep, hangul)
+        if (opts.callouts && /^⇒/.test(text)) { nodes.push({ kind: "callout", box: "conclusion", text }); seenBody = true; break }
+        if (lm.kind === "ref") { nodes.push({ kind: "ref", depth: lastItemDepth + 1, text: lm.rest, ...(lm.marker !== "※" ? { star: true } : {}) }); break }
         if (SOURCE_RE.test(lm.kind ? lm.rest : text)) { nodes.push({ kind: "ref", depth: lastItemDepth + 1, text: lm.kind ? lm.rest : text }); break }
         if (lm.kind === "box") { hasBoxMarkers = true; pushItem(lm.depth, lm.rest); break }
         if (lm.kind === "keep") { pushItem(lm.depth, lm.rest, undefined, false, lm.marker); break }
         if (lm.kind === "legal") {
           if (ranks) pushItem(Math.min(ranks.get(numberClass(lm.marker)) ?? 0, 7), lm.rest, undefined, false, lm.marker)
           else if (opts.gaejosik) pushItem(Math.max(lastItemDepth, 0), lm.rest, lm.marker)
-          else pushItem(lm.depth, lm.rest)
+          else pushItem(lm.depth, lm.rest, undefined, false, undefined, true, lm.marker)
           break
         }
         nodes.push({ kind: "para", depth: 0, text })
@@ -264,6 +319,7 @@ export function buildOutline(blocks: MdBlock[], opts: OutlineOptions): Outline {
         if (!lines.length) break
         // 요약박스는 줄 경계 보존(3줄 개조식 요약), 참고는 한 문단. quoteBox(업무보고)는 위치 무관 전부 박스
         if (opts.quoteBox || (opts.summaryFromQuote && !seenBody)) nodes.push({ kind: "summary", text: lines.join("\n") })
+        else if (opts.callouts) nodes.push({ kind: "callout", box: /^⇒/.test(lines[0]) ? "conclusion" : "ref", text: lines.join("\n") })
         else nodes.push({ kind: "ref", depth: lastItemDepth + 1, text: lines.join(" ").replace(/^※\s*/, "") })
         break
       }
@@ -272,5 +328,5 @@ export function buildOutline(blocks: MdBlock[], opts: OutlineOptions): Outline {
         seenBody = true
     }
   }
-  return { title, nodes, hasBoxMarkers, numbered: !!ranks, chapters }
+  return { title, nodes, hasBoxMarkers, numbered: !!ranks, chapters, overDepth }
 }
