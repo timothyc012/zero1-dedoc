@@ -10,6 +10,7 @@
 
 import type { IRTable } from "../types.js"
 import { MAX_COLS, MAX_ROWS, cellToMarkdown, escapeBlockStart, escapeGfm, gfmCellMarkdown, escapeHtmlCellText, hasInlineCellBlocks, noteSuffix, noteTableHtml, sanitizeText, visibleText } from "../table/builder.js"
+import { CELL_BR, GFM_UNESCAPE } from "../table/md-escape.js"
 import { escapeHtml, escapeLinkLabel, gfmUrlEnd, gfmUrlHref, sanitizeHref, unescapeHtml } from "../utils.js"
 import { clampSpan } from "../hwpx/parser-shared.js"
 import { normalizedSimilarity, similarityCost } from "../diff/text-diff.js"
@@ -309,9 +310,15 @@ export function normForMatch(text: string): string {
   return sanitizeText(unescapeItemHead(text).replace(/\\\$/g, "$").replace(/\\(?=<\/?(?:u|sup|sub)>)/g, "")).replace(/\s+/g, " ").trim()
 }
 
+/** 비교용 마크다운: 파서는 홑 물결을 \~, 문자 참조 모양 글을 \&copy;, 줄 끝 역슬래시를 \\ 로 내보내지만(escapeGfm) 편집자나 옛 판이 이스케이프
+ *  없이 쓴 것도 같은 글이다 (홑 ~ 는 취소선이 아님). HTML 표 칸의 \ 는 이스케이프가 아니라 글자다 */
+export function looseRaw(raw: string): string {
+  return raw.startsWith("<table") ? raw : raw.replace(/\\([~&])/g, "$1").replace(/\\\\(?=\n|$|<br| \|)/g, "\\")
+}
+
 /** 편집된 마크다운 텍스트 → 평문 (escapeGfm 역변환 — \| \# \< \$ \\ 포함, 없으면 hp:t 에 백슬래시가 샌다) */
 export function unescapeGfm(text: string): string {
-  return unescapeItemHead(text).replace(AUTOLINK, "$1").replace(/\\([~*_`|#<$\\>=-])/g, "$1")
+  return unescapeItemHead(text).replace(AUTOLINK, "$1").replace(GFM_UNESCAPE, "$1")
 }
 
 /** 줄머리 목록 부호 이스케이프 풀기 — builder escapeItemHead 역(공문 "\- 소항목"·"1\) 세부", 목록 항목 글 "\- …") */
@@ -441,7 +448,7 @@ export function parseGfmTable(lines: string[]): string[][] {
 
 /** GFM 셀 텍스트 → 평문 */
 export function unescapeGfmCell(text: string): string {
-  return text.replace(/(?<!\\)<br\s*\/?>/gi, "\n").replace(AUTOLINK, "$1").replace(/\\\|/g, "|").replace(/\\([~*_`#<$\\>=-])/g, "$1")
+  return text.replace(CELL_BR, "\n").replace(AUTOLINK, "$1").replace(GFM_UNESCAPE, "$1")
 }
 
 // ─── HTML 표 — 좌표 추적 렌더 재현 + 파서 ───────────
@@ -613,8 +620,20 @@ export function stripShownHeadMarker(blockText: string, plain: string): string {
   return shown && plain.startsWith(shown + " ") ? plain.slice(shown.length + 1) : plain
 }
 
-/** HTML 셀 inner → 평문 라인 — <br> 분리, <img>/중첩표 토큰 제외, 엔티티 복원(builder escapeHtmlCellText 의 역) */
-export function htmlCellInnerToLines(inner: string): { lines: string[]; hadNonText: boolean; imgSrcs: string[] } {
+/** 원본 HTML 칸(표) 글에 있는 마크다운 표지(\ * ` ~~)를 찾는 정규식. HTML 칸에는 강조 표기를 내지 않으므로 모두 글자다(\$ 는 리터럴 $ 표기라 뺀다) */
+export function literalMarks(html: string): RegExp {
+  const text = html.replace(/<[^<>]*>/g, "")
+  const own = [/\\(?!\$)/, /\*/, /`/, /~(?=~)|(?<=~)~/].filter(re => re.test(text))
+  return new RegExp(own.map(re => re.source).join("|") || "(?!)", "g")
+}
+
+/**
+ * HTML 셀 inner → 평문 라인: <br> 분리, <img>/중첩표 토큰 제외, 엔티티 복원(builder escapeHtmlCellText 의 역).
+ * literal(원본 칸의 literalMarks)을 주면 칸 편집용: 부르는 쪽이 줄을 마크다운으로 읽으므로(styledInline) 글자인 표지와 태그 꼴 글자를 이스케이프해
+ * 넘긴다. 종전엔 병합 칸의 다른 낱말만 고쳐도 가린 이름 "홍**,김**" 의 별표와 "`25년, `26년" 의 따옴표가 사라지고 글이 굵어졌다.
+ * 원본 칸에 없던 표지는 편집자가 쓴 강조라 그대로 두어 서식이 된다
+ */
+export function htmlCellInnerToLines(inner: string, literal?: RegExp): { lines: string[]; hadNonText: boolean; imgSrcs: string[] } {
   let hadNonText = false
   let work = inner
   const imgSrcs: string[] = []
@@ -640,7 +659,8 @@ export function htmlCellInnerToLines(inner: string): { lines: string[]; hadNonTe
     const text = unescapeHtml(t)
     return gfmUrlEnd(text) === text.length && sanitizeHref(gfmUrlHref(text)) === unescapeHtml(h) ? t : `[${escapeLinkLabel(t)}](${h})`
   })
-  const lines = work.split(/<br\s*\/?>/gi).map(s => unescapeHtml(s).trim()).filter(s => s.length > 0)
+  const asMarkdown = (s: string): string => literal ? s.replace(literal, "\\$&").replace(/&lt;(?=(?:\/?(?:u|sup|sub)|br\s*\/?)&gt;)/gi, "\\&lt;") : s
+  const lines = work.split(/<br\s*\/?>/gi).map(s => unescapeHtml(asMarkdown(s)).trim()).filter(s => s.length > 0)
   return { lines, hadNonText, imgSrcs }
 }
 
@@ -748,27 +768,43 @@ function tableSkeleton(raw: string): string | null {
   return null
 }
 
+/** 뼈대마다 표 수 — 빈 입력 상자(1×1)는 두 추출이 뼈대가 아니라 개수로 갈릴 수 있다 */
+function skeletonCounts(md: string): Map<string, number> {
+  const counts = new Map<string, number>()
+  for (const u of splitMarkdownUnits(md)) {
+    const s = tableSkeleton(u.raw)
+    if (s !== null) counts.set(s, (counts.get(s) ?? 0) + 1)
+  }
+  return counts
+}
+
+/** 남은 표가 있으면 하나 쓴다 */
+function takeOne(counts: Map<string, number>, skeleton: string): boolean {
+  const n = counts.get(skeleton) ?? 0
+  if (n > 0) counts.set(skeleton, n - 1)
+  return n > 0
+}
+
 /**
  * 편집본 표가 모두 끝 빈 열을 자른 추출(trimmed)의 표 뼈대와 같은가. 그렇다면 editedFromWideCols 는 늘 false 라 끝 빈 열 보존
  * 추출을 따로 파싱하지 않아도 된다(큰 표 문서에서 패치가 같은 문서를 한 번 더 파싱하던 것)
  */
 export function tableShapesKnown(trimmedMarkdown: string, editedMarkdown: string): boolean {
-  const known = new Set(splitMarkdownUnits(trimmedMarkdown).map(u => tableSkeleton(u.raw)))
-  return splitMarkdownUnits(editedMarkdown).every(u => { const s = tableSkeleton(u.raw); return s === null || known.has(s) })
+  const known = skeletonCounts(trimmedMarkdown)
+  return splitMarkdownUnits(editedMarkdown).every(u => { const s = tableSkeleton(u.raw); return s === null || takeOne(known, s) })
 }
 
 /** 편집본이 끝 빈 열 보존(keepTrailingEmptyCols) 추출에서 나왔나 — 채운 표는 어느 추출 원문과도 같지 않으니 칸 글을 비운
  *  표 뼈대(행·칸 수·병합)로 견준다 (#144) */
 export function editedFromWideCols(trimmedMarkdown: string, wideMarkdown: string, editedMarkdown: string): boolean {
   if (trimmedMarkdown === wideMarkdown) return false
-  const shapes = (md: string) => new Set(splitMarkdownUnits(md).map(u => tableSkeleton(u.raw)).filter((s): s is string => s !== null))
-  const trimmed = shapes(trimmedMarkdown), wide = shapes(wideMarkdown)
+  const trimmed = skeletonCounts(trimmedMarkdown), wide = skeletonCounts(wideMarkdown)
   let t = 0, w = 0
   for (const u of splitMarkdownUnits(editedMarkdown)) {
     const s = tableSkeleton(u.raw)
     if (s === null) continue
-    if (trimmed.has(s)) t++
-    if (wide.has(s)) w++
+    if (takeOne(trimmed, s)) t++
+    if (takeOne(wide, s)) w++
   }
   return w > t
 }

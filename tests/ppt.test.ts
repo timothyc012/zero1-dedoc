@@ -365,7 +365,7 @@ describe("PPT (PowerPoint 97-2003) 읽기", () => {
       const r = await parse(cut.buffer.slice(cut.byteOffset, cut.byteOffset + cut.byteLength))
       assert.equal(typeof r.success, "boolean")
     }
-    assert.ok(Date.now() - t0 < 20_000, `퍼징 ${Date.now() - t0}ms`)
+    assert.ok(Date.now() - t0 < budget(20_000), `퍼징 ${Date.now() - t0}ms`)
   })
 })
 
@@ -624,7 +624,7 @@ describe("PPT 그림 (BStore·Pictures 스트림)", () => {
       const r = await parse(cut.buffer.slice(cut.byteOffset, cut.byteOffset + cut.byteLength))
       assert.equal(typeof r.success, "boolean")
     }
-    assert.ok(Date.now() - t0 < 20_000, `퍼징 ${Date.now() - t0}ms`)
+    assert.ok(Date.now() - t0 < budget(20_000), `퍼징 ${Date.now() - t0}ms`)
   })
 })
 
@@ -854,6 +854,12 @@ describe("PPT 링크·표·메모 검토", () => {
     const text = "준비물\r시약\r장갑"
     const numbered = shape({ anchor: [0, 0, 10, 10], text: [OTHER, text], style: styleOf(text, [[0, false], [0, true], [0, true]]), prop9: prop9([prop9Item([ANM_ALPHA_LC_PAREN_R, 1])]) })
     assert.deepEqual(cellsOf(await md([{ shapes: [tableGroup([numbered, cell([10, 0, 20, 10], "옆")])] }])), [[[["준비물\na) 시약\nb) 장갑", 1, 1], ["옆", 1, 1]]]])
+  })
+
+  it("표 칸의 글머리표 문단은 '- ' 를 글 앞에, 꺼진 문단은 그대로(PPTX 표 칸과 같다)", async () => {
+    const text = "준비물\r시약\r장갑"
+    const bulleted = shape({ anchor: [0, 0, 10, 10], text: [OTHER, text], style: styleOf(text, [[0, false], [0, true], [1, true]]) })
+    assert.deepEqual(cellsOf(await md([{ shapes: [tableGroup([bulleted, cell([10, 0, 20, 10], "옆")])] }])), [[[["준비물\n- 시약\n- 장갑", 1, 1], ["옆", 1, 1]]]])
   })
 
   it("메모가 붙은 제목의 쪽 번호 자리는 제목 블록처럼 슬라이드 번호로", async () => {

@@ -5,6 +5,8 @@ import { maskProtected } from "./gfm-protect.js"
 import { mapPuaText } from "../shared/pua.js"
 
 const WORD_CHAR = /[\p{L}\p{N}]/u
+/** 가림 표지(NUL 번호 NUL) 바로 앞 역슬래시 */
+const BEFORE_SPAN = /\\(?=\u0000(\d+)\u0000)/g
 
 /**
  * 목록 항목 글 첫머리의 블록 표지 — 항목 표지 뒤에 다시 목록 표지("1. "·"- "·"+ ")나 인용(">")이 오면 마크다운이 항목 안에
@@ -26,9 +28,22 @@ export function gfmCellMarkdown(text: string): string {
 }
 
 /**
+ * escapeGfm·escapeBlockStart 가 앞에 \ 를 넣는 글자 전부. 되돌리는 쪽(unescapeGfm·unescapeGfmCell·inline-edit)이 모두 이 목록을 쓴다:
+ * 목록을 자리마다 따로 적어 두면 빠진 글자의 \ 가 패치한 문서에 글자로 들어갔다("\[이름]: 주소"). 줄머리 "\+"·"1\." 는 unescapeItemHead 몫
+ */
+export const GFM_ESCAPED = "\\~*_`|#<>$=&[]-"
+/** GFM_ESCAPED 글자 앞의 \ 를 푼다: replace(GFM_UNESCAPE, "$1") */
+export const GFM_UNESCAPE = new RegExp("\\\\([" + GFM_ESCAPED.replace(/[\\\]-]/g, "\\$&") + "])", "g")
+
+/**
+ * 표 칸 안 줄바꿈 <br>. 앞에 선 역슬래시가 짝수 개면 글자 역슬래시로 끝난 줄 뒤의 줄바꿈("C:\\<br>D:\\"), 홀수 개면 글자 "<br>"(\<br>) 다.
+ * 뒤보기를 "<br" 다음에 두어 역슬래시만 긴 글에서 자리마다 거슬러 읽지 않는다
+ */
+export const CELL_BR = /<br(?<=(?<!\\)(?:\\\\)*<br)\s*\/?>/gi
+
+/**
  * 마크다운 GFM 특수문자 이스케이프 — remark-gfm 오해석 방지. 라운드트립(markdown-units)이 표 재현
- * 드리프트 검사에 같은 함수를 쓰는 SSOT — 규칙을 바꾸면 그쪽 역변환(unescapeGfm·unescapeGfmCell)도
- * 같이 바꾼다.
+ * 드리프트 검사에 같은 함수를 쓰는 SSOT. 새 글자를 이스케이프하면 GFM_ESCAPED 에 넣는다(시험: escape-backslash-entity 의 무작위 왕복).
  */
 export function escapeGfm(text: string, inCell = false): string {
   // ~ → \~ (GFM strikethrough 방지), * → \* (emphasis/HR·마스킹 별표 "******" 방지),
@@ -59,7 +74,14 @@ export function escapeGfm(text: string, inCell = false): string {
     // 원문의 리터럴 역슬래시 + ASCII 구두점은 CommonMark 가 이스케이프로 읽어 역슬래시를 지운다("C:\.Pls"·
     // "cd \!*"·"{} \;") → \\ 로. IR 규약 이스케이프 \$(escapeLiteralDollar)·\|(convertTableToText)·태그 모양 원문 글자 \<sub>
     // (script-tags escapeLiteralTags)는 그대로 (v4.14.3, #122)
-    .replace(/\\(?=[!-#%-\/:-@\[-\x60{}~])(?!<\/?(?:u|sup|sub)>)/g, "\\\\")
+    // 줄 끝·글 끝 역슬래시도 \\ 로 — 줄 끝 "\" 는 CommonMark 강제 줄바꿈이라 글자가 사라지고, 글 끝 "\" 는 뒤에 붙는
+    // 표 칸 줄바꿈 <br>·강조 닫힘 ** 를 이스케이프했다("C:\<br>D:" 가 글자 "<br>" 로 보였다)
+    .replace(/\\(?=[!-#%-\/:-@\[-\x60{}~]|[\r\n]|$)(?!<\/?(?:u|sup|sub)>)/g, "\\\\")
+    // 가린 링크 주소 "](…)"·그림 참조 "![…](…)" 바로 앞도: "[C:\](주소)" 의 \ 가 ] 를 이스케이프해 링크가 글자로 보였다
+    .replace(BEFORE_SPAN, (m, n: string) => /^[\]!]/.test(spans[Number(n)]) ? "\\\\" : m)
+    // 원문의 HTML 문자 참조 모양("&lt;"·"&copy;"·"&#65;")은 CommonMark 가 글자로 풀어 "<"·"©"·"A" 가 됐다 → \&
+    // 링크 라벨의 &#91;·&#93;(utils escapeLinkLabel 이 칸·슬라이드 글에 넣는다)는 kordoc 표기라 그대로
+    .replace(/&(?!#9[13];)(?=#[0-9]{1,7};|#[xX][0-9a-fA-F]{1,6};|[A-Za-z][A-Za-z0-9]{1,31};)/g, "\\&")
     .replace(/([~*`])/g, "\\$1")
     // _ 묶음은 양옆이 글자·숫자(단어 안)거나 양옆이 공백·줄 끝(빈칸 선 "성명: ______")이면 CommonMark 에서 강조를 열지도 닫지도
     // 못해 그대로 둔다("snake_case"·"MY_VAR") — 단어 끝에 붙은 "_강조_"·"__init__" 와 밑줄뿐인 줄(가로줄이 된다)은 이스케이프한다
@@ -132,6 +154,52 @@ export function sanitizePua(text: string): string {
     .replace(/(?<!\p{L})\u00ad|\u00ad(?!\p{L})/gu, "-")
 }
 
+const isHangulSyllable = (t: string): boolean => t.length === 1 && /[\uAC00-\uD7AF\u3131-\u318E]/.test(t)
+
+/**
+ * 빈칸을 한 칸으로 줄인 글이 균등배분("현 장 대 응 단 장")인가: 30자 이하이고, 띄운 줄마다 토큰의 70% 이상이 한글 한 글자이며, 토큰이 모두 셋 이상.
+ * 줄마다 본다: 빈칸만으로 나누면 "줄 끝 강제\n다음 줄" 의 "강제\n다음" 이 토큰 하나라 비율이 3/4 로 부풀어 보통 두 줄 글이 "줄끝강제\n다음줄" 이 되고,
+ * 두 글자 이름표를 줄마다 띄운 칸 "학 생\n인 적\n사 항" 은 거꾸로 접히지 않았다. 글 전체의 비율로 보면 "무엇이 더 부\n족" 처럼 꺾인 문장이 붙는다
+ */
+export function isEvenlySpaced(text: string): boolean {
+  if (text.length > 30 || !text.includes(" ")) return false
+  const lines = text.split("\n").map(line => line.split(" ").filter(Boolean))
+  const tokens = lines.flat()
+  // 한글 1글자 토큰만 카운트 — ASCII 특수문자(< > & 등)는 균등배분이 아님.
+  // 여러 줄 칸의 괄호로 싼 토큰("(지명)"·"(한자)")은 이름표에 덧붙인 풀이라 비율에서 뺀다: "입 찰 공 고\n(지명) 번 호" 의 둘째 줄이 2/3 으로 떨어져 칸 전체를 접지 않았다.
+  // 줄 하나인 글은 종전대로 센다: 빼면 "연구책임자 차 우 규 (인)" 이 3/4 로 올라 "연구책임자차우규(인)" 이 된다
+  const multiLine = lines.length > 1
+  return tokens.length >= 3 && lines.every(line => {
+    const words = multiLine ? line.filter(t => !/^\(.*\)$/.test(t)) : line
+    return words.length < 2 || words.filter(isHangulSyllable).length / words.length >= 0.7
+  })
+    // 법령 별지서식의 기입 빈칸("년   월   일", "시   분")은 균등배분이 아니라 날짜·시각
+    // 단위 사이를 비워 둔 것 — 한 글자 토큰이 전부 단위 글자면 붙이지 않는다 (v4.12.1). 번호 빈칸 "제   호" 도 같다
+    && !tokens.every(t => !isHangulSyllable(t) || /[년월일시분초제호]/.test(t))
+}
+
+/**
+ * 기입 빈칸 줄("제   호", "년   월   일", "시   분"): 한 글자 토큰이 모두 날짜·시각·번호 단위 글자인 줄. 균등배분 칸 안에서도 이 줄은 띄운 채 둔다
+ * (출입검사원증 칸 "제 호\n출입검사원증\n소 속" 의 이름표만 접는다). "일 시" 만인 줄은 기입 빈칸이 아니라 이름표 "일시" 라 접는다
+ */
+export function isBlankUnitLine(line: string): boolean {
+  const singles = line.split(" ").filter(isHangulSyllable)
+  return singles.length > 0 && singles.every(t => /[년월일시분초제호]/.test(t)) && !singles.every(t => /[일시]/.test(t))
+}
+
+/**
+ * 균등배분을 접을 때 남길 공백: 괄호로 싼 토큰("(1)"·"(인)"·"(section)")과 옆 토큰 사이. 괄호 토큰은 균등배분 글자가 아니라 번호·풀이라
+ * 다 지우면 "(1) 주\n단 위" 가 "(1)주\n단위" 가 됐다. text 의 i 자리 공백 기준(이어진 공백은 건너 본다), 줄 앞뒤 공백은 남기지 않는다
+ */
+export function isParenGap(text: string, i: number): boolean {
+  const before = text.slice(0, i).match(/(\S*) *$/)![1]
+  const after = text.slice(i).match(/^ *(\S*)/)![1]
+  return before !== "" && after !== "" && (/^\(.*\)$/.test(before) || /^\(.*\)$/.test(after))
+}
+
+/** 균등배분 접기: 괄호 토큰 옆(isParenGap) 밖의 공백을 지운다 */
+const squeezeSpaces = (line: string): string => line.replace(/ /g, (_: string, i: number) => isParenGap(line, i) ? " " : "")
+
 /** HWP PUA 특수문자 및 도형 대체텍스트 제거 — 모든 포맷 공통 (roundtrip 재현도 이 함수를 쓴다) */
 export function sanitizeText(text: string): string {
   // NUL 은 글이 아니다 — 일부 PDF 글꼴이 글리프를 U+0000 에 매겨 마크다운·JSON 소비자가 끊기고 escapeGfm 의 NUL 필러와 겹친다
@@ -141,18 +209,7 @@ export function sanitizeText(text: string): string {
     .replace(/  +/g, " ")
     .trim()
   // 균등배분 스페이스 정리 ("현 장 대 응 단 장" → "현장대응단장")
-  // 짧은 텍스트(30자 이하)에서 70%+ 토큰이 한글 1글자면 균등배분으로 판단
-  if (result.length <= 30 && result.includes(" ")) {
-    const tokens = result.split(" ")
-    // 한글 1글자 토큰만 카운트 — ASCII 특수문자(< > & 등)는 균등배분이 아님
-    const koreanSingleCharCount = tokens.filter(t => t.length === 1 && /[\uAC00-\uD7AF\u3131-\u318E]/.test(t)).length
-    // 법령 별지서식의 기입 빈칸("년   월   일", "시   분")은 균등배분이 아니라 날짜·시각
-    // 단위 사이를 비워 둔 것 — 한 글자 토큰이 전부 단위 글자면 붙이지 않는다 (v4.12.1)
-    const allDateUnits = tokens.every(t => t.length !== 1 || !/[\uAC00-\uD7AF\u3131-\u318E]/.test(t) || /[년월일시분초]/.test(t))
-    if (tokens.length >= 3 && koreanSingleCharCount / tokens.length >= 0.7 && !allDateUnits) {
-      result = tokens.join("")
-    }
-  }
+  if (isEvenlySpaced(result)) result = result.split("\n").map(line => isBlankUnitLine(line) ? line : squeezeSpaces(line)).join("\n")
   return result
 }
 
@@ -166,7 +223,8 @@ export const JOINED_CELL_TEXTS = new WeakMap<IRBlock, string[]>()
 export function sanitizeBlockText(b: IRBlock, text: string): string {
   const out = sanitizeText(text)
   const parts = JOINED_CELL_TEXTS.get(b)
-  if (!parts || out.includes(" ") || parts.join(" ") !== text) return out
-  const cells = parts.map(p => sanitizeText(p).replace(/ /g, ""))
-  return cells.join("") === out ? cells.filter(Boolean).join(" ") : out
+  // 접은 글에 괄호 토큰 옆 밖의 공백이 남았으면 접지 않은 글이다. 칸 경계 공백이 괄호 토큰 옆이라 남은 글("(가) 상중하")도 칸마다 다시 띄운다
+  if (!parts || squeezeSpaces(out) !== out || parts.join(" ") !== text) return out
+  const cells = parts.map(p => squeezeSpaces(sanitizeText(p)))
+  return cells.join("").replace(/ /g, "") === out.replace(/ /g, "") ? cells.filter(Boolean).join(" ") : out
 }

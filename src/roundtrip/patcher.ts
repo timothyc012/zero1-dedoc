@@ -16,9 +16,9 @@
 
 import JSZip from "jszip"
 import { parseHwpxDocument } from "../hwpx/parser.js"
-import { blocksToMarkdown } from "../table/builder.js"
+import { blocksToMarkdown, isEmptyColumnTable } from "../table/builder.js"
 import { normalizedSimilarity } from "../diff/text-diff.js"
-import type { ExtractedImage, IRBlock, PatchOptions, PatchResult, PatchSkip, DiffResult, BlockDiff } from "../types.js"
+import type { ExtractedImage, IRBlock, IRTable, PatchOptions, PatchResult, PatchSkip, DiffResult, BlockDiff } from "../types.js"
 import {
   scanSectionXml, buildParagraphSplices, markerRunSplices, applySplices, changedLinesegRemovalSplices, findElementEnd, decodeXmlEntities,
   type SectionScan, type ScanParagraph, type ScanCell, type ScanTable, type SpliceEdit,
@@ -27,10 +27,11 @@ import { noteFormatFrom, noteRefMark, type NoteNumberFormat } from "../hwpx/note
 import { patchZipEntries } from "./zip-patch.js"
 import { checkPatchIntegrity } from "./integrity.js"
 import { stripHeadMarker, stripShownHeadMarker, noScriptTags, scriptSpans,
-  splitMarkdownUnits, normForMatch, sanitizeText, unescapeGfm, summarize, parseGfmTable, parseHtmlTable, htmlCellInnerToLines,
+  splitMarkdownUnits, looseRaw, normForMatch, sanitizeText, unescapeGfm, summarize, parseGfmTable, parseHtmlTable, htmlCellInnerToLines, literalMarks,
   alignUnits, alignUnitsEx, alignImageNames, editedFromVisual, editedFromWideCols, tableShapesKnown, LAYOUT_MODE_MISMATCH, removeNoteMarks, NOTE_TEXT_UNSUPPORTED,
   coarsePairDoubtful, COARSE_PAIR_SKIP, type MdUnit,
 } from "./markdown-units.js"
+import { CELL_BR } from "../table/md-escape.js"
 import { patchGfmTable, patchHtmlTable, patchTextChunkTable, EMPHASIS_NOTE } from "./table-patch.js"
 import { appendBorderFills, createBorderVariants, type BorderVariants } from "./border-variants.js"
 import { collectMaxNumericId, injectCellBorderFill, buildTableParagraphXml } from "./table-insert.js"
@@ -197,7 +198,10 @@ export async function patchHwpx(
       applied += restyled ?? modifyUnit(oi, orig, edited, ctx)
     } else if (oi !== null) {
       lastOi = oi
-      if (struct) applied += struct.remove(oi)
+      // 상자를 내지 않던 추출의 편집본에는 상자가 없다. 지우라는 뜻인지 알 수 없어 입력 자리를 남긴다
+      const table = origBlocks[origUnits[oi].blockIdx]?.table
+      if (table && isEmptyColumnTable(table)) skipped.push({ reason: "빈 입력 상자 삭제는 미지원 — 원본 유지", before: summarize(origUnits[oi].raw) })
+      else if (struct) applied += struct.remove(oi)
       else skipped.push({ reason: "블록 삭제는 미지원 (structure: false) — 원본 유지", before: summarize(origUnits[oi].raw) })
     } else if (ei !== null) {
       if (struct) {
@@ -264,9 +268,10 @@ export async function patchHwpx(
     if (issues.length) return { success: false, applied, skipped, error: `패치본 무결성 검사 실패 — 패치 중단: ${issues.join("; ")}` }
     try {
       const got = splitMarkdownUnits((await reparse(data)).markdown)
-      verification = diffUnitLists(got, editedUnits)
+      const want = filledBoxesAsText(editedUnits)
+      verification = diffUnitLists(got, want)
       dropPlacementNotes(skipped, verification)
-      noteMovedParas(skipped, got, editedUnits, added)
+      noteMovedParas(skipped, got, want, added)
     } catch (err) {
       return { success: false, applied, skipped, error: `패치본 재파싱 실패 — 패치 중단: ${err instanceof Error ? err.message : String(err)}` }
     }
@@ -598,20 +603,20 @@ export function fallbackScope<P extends { sectionIndex: number; pageText?: "head
 /** 글로 찾아 고치기용 평문(줄은 "\n") — 강조 표지·첨자 태그·그림 줄을 걷는다 (원문 hp:t 에 없는 표기) */
 export function fallbackPlain(raw: string, block: IRBlock | undefined): string {
   const inline = block ? textUnitInline(raw, block, "\n") : raw.split("\n").map(l => l.trim()).filter(Boolean).join("\n")
-  return parseEmphasis(inline.replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/<br\s*\/?>/gi, "\n")).plain.replace(/<\/?(?:sup|sub)>/g, "")
+  return parseEmphasis(inline.replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(CELL_BR, "\n")).plain.replace(/<\/?(?:sup|sub)>/g, "")
 }
 
-/** 표 유닛 → 행별 칸 평문 (GFM·HTML). 칸 안 그림·중첩표는 null 칸 글로 */
-export function tableUnitCells(u: MdUnit): string[][] | null {
+/** 표 유닛 → 행별 칸 평문 (GFM·HTML). 칸 안 그림·중첩표는 null 칸 글로. literal 은 원본 HTML 표의 literalMarks */
+export function tableUnitCells(u: MdUnit, literal: RegExp): string[][] | null {
   const cell = (t: string) => parseEmphasis(t).plain.replace(/<\/?(?:sup|sub)>/g, "").trim()
   if (u.kind === "gfm-table") {
-    return parseGfmTable(u.raw.split("\n")).map(r => r.map(c => cell(c.replace(/(?<!\\)<br\s*\/?>/gi, "\n").replace(/\\\|/g, "|"))))
+    return parseGfmTable(u.raw.split("\n")).map(r => r.map(c => cell(c.replace(CELL_BR, "\n").replace(/\\\|/g, "|"))))
   }
   if (u.kind === "html-table") {
     const rows = parseHtmlTable(u.raw)
     if (!rows) return null
     return rows.map(r => r.cells.map(c => {
-      const { lines, hadNonText } = htmlCellInnerToLines(c.inner)
+      const { lines, hadNonText } = htmlCellInnerToLines(c.inner, literal)
       return hadNonText ? "\u0000" + lines.join("\n") : cell(lines.join("\n"))
     }))
   }
@@ -661,7 +666,8 @@ function modifyUnit(oi: number, orig: OrigUnit, edited: MdUnit, ctx: PatchCtx): 
     const origPlain = fallbackPlain(orig.raw, block)
     if (fallbackTextEdit(ctx, origPlain, fallbackPlain(edited.raw, block), range.occ, Math.max(range.total, 1), range.scope)) applied = 1
   } else {
-    const o = tableUnitCells(orig), e = tableUnitCells(edited)
+    const literal = literalMarks(orig.raw)
+    const o = tableUnitCells(orig, literal), e = tableUnitCells(edited, literal)
     if (o && e && o.length === e.length && o.every((r, i) => r.length === e[i].length)
       && o.every((r, i) => r.every((c, j) => !c.startsWith("\u0000") || c === e[i][j]))) {
       const ordinal = ctx.obTableOrdinals.size === ctx.scanTables.length ? ctx.obTableOrdinals.get(orig.blockIdx) : undefined
@@ -982,9 +988,17 @@ export function diffUnitLists(a: MdUnit[], b: MdUnit[]): DiffResult {
   return { stats, diffs }
 }
 
-/** 비교용 마크다운 — 파서가 홑 물결을 \~ 로 내보내지만(escapeGfm) 편집자가 맨 ~ 로 써도 같은 글이다 (홑 ~ 는 취소선이 아님) */
-export function looseRaw(raw: string): string {
-  return raw.replace(/\\~/g, "~")
+/** 글을 채운 1열 HTML 표(빈 입력 상자)를 다시 읽을 때 나오는 글 유닛으로 — 상자는 비어 있을 때만 표로 나온다. 유닛 수는 그대로 */
+export function filledBoxesAsText(units: MdUnit[]): MdUnit[] {
+  return units.map(u => {
+    const rows = u.kind === "html-table" ? parseHtmlTable(u.raw) : null
+    if (!rows?.length || rows.some(r => r.cells.length !== 1 || r.cells[0].colSpan > 1 || r.cells[0].rowSpan > 1)) return u
+    const cells = rows.map(r => htmlCellInnerToLines(r.cells[0].inner))
+    if (cells.some(c => c.hadNonText)) return u
+    const table: IRTable = { rows: rows.length, cols: 1, hasHeader: false, cells: cells.map(c => [{ text: c.lines.join("\n"), colSpan: 1, rowSpan: 1 }]) }
+    const text = splitMarkdownUnits(blocksToMarkdown([{ type: "table", table }]))
+    return text.length === 1 ? text[0] : u
+  })
 }
 
 function unitToBlock(u: MdUnit): IRBlock {

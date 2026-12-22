@@ -19,7 +19,7 @@ import { readZipEntry } from "../hwpx/parser-shared.js"
 import { sheetChartBlocks, sheetDrawingItems, sheetPartReads } from "./sheet-charts.js"
 import { XlsxImages } from "./sheet-pictures.js"
 import { sheetComments } from "./sheet-comments.js"
-import { applySheetLinks } from "./sheet-links.js"
+import { applySheetLinks, hyperlinkFormula, type SheetLink } from "./sheet-links.js"
 import { decodeXstring } from "./xstring.js"
 import { elementChildren, localName } from "../shared/xml.js"
 import { locateMemoBlocks } from "../memo-notes.js"
@@ -584,10 +584,11 @@ function parseWorksheet(
   part?: string,
   digitXfs?: Map<number, DigitFormat>,
   percentXfs?: Map<number, PercentDigits>,
-): { rows: Map<number, string[]>; merges: SheetMerge[]; maxCol: number; sourceCells?: Map<string, SourceCellProvenance>; uncachedFormulas: number } {
+): { rows: Map<number, string[]>; merges: SheetMerge[]; maxCol: number; sourceCells?: Map<string, SourceCellProvenance>; uncachedFormulas: number; links: SheetLink[] } {
   const rows = new Map<number, string[]>()
   const sourceCells = captureProvenance ? new Map<string, SourceCellProvenance>() : undefined
   let uncachedFormulas = 0
+  const links: SheetLink[] = [] // HYPERLINK 수식 칸의 주소
   let maxCol = -1
   let prevRow = -1 // 직전 행 번호 — r 부재 행의 순차 유도용 (ECMA-376: r은 optional)
   let doc: Document | undefined // 마지막 묶음 — sheetData 뒤(병합 목록)가 담긴 문서
@@ -668,8 +669,12 @@ function parseWorksheet(
         // t 없는 <v></v> 는 값을 저장하지 않는 프로그램이 쓴 꼴이라 수식, t="str" 이어도 <v> 가 아예 없으면 결과가 없어 수식이다.
         // 공유 수식은 둘째 칸부터 <f/> 에 글이 없다("=" 하나만 나갔다)
         const computedEmpty = type === "str" && vElements.length > 0
-        const formula = !value && !computedEmpty && fElements.length > 0 ? getTextContent(fElements[0]) : ""
-        if (formula.trim()) value = `=${cellText(formula)}`
+        const formula = fElements.length > 0 ? getTextContent(fElements[0]) : ""
+        const link = hyperlinkFormula(formula), uncomputed = !value && !computedEmpty && formula.trim() !== ""
+        // HYPERLINK 의 결과는 둘째 인자 그대로라 상수면 계산한 적이 없어도 화면 글을 안다
+        if (uncomputed) value = link?.label !== undefined ? cellText(link.label) : `=${cellText(formula)}`
+        // 수식 글을 낸 칸은 주소가 글에 보이니 두지 않는다. "#시트!A1" 은 이 문서 안 위치라 바깥 주소가 아니다
+        if (link && !(uncomputed && link.label === undefined) && !link.target.startsWith("#")) links.push({ row: pos.row, col: pos.col, target: link.target })
         if (fElements.length > 0 && rawStored === null) uncachedFormulas++
 
         if (sourceCells) {
@@ -722,7 +727,7 @@ function parseWorksheet(
     if (source) source.mergeRange = `${cellAddress(merge.c1, merge.r1)}:${cellAddress(merge.c2, merge.r2)}`
   }
 
-  return { rows, merges, maxCol, sourceCells, uncachedFormulas }
+  return { rows, merges, maxCol, sourceCells, uncachedFormulas, links }
 }
 
 // ─── 메인 파서 ─────────────────────────────────────────
@@ -841,12 +846,12 @@ export async function parseXlsxDocument(
 
     try {
       const sheetXml = await readZipEntry(sheetFile, "text")
-      const { rows, merges, maxCol, sourceCells, uncachedFormulas } = parseWorksheet(sheetXml, sharedStrings, dateXfs, date1904, options?.includeCellProvenance, warnings, sheetPath, digitXfs, percentXfs)
+      const { rows, merges, maxCol, sourceCells, uncachedFormulas, links } = parseWorksheet(sheetXml, sharedStrings, dateXfs, date1904, options?.includeCellProvenance, warnings, sheetPath, digitXfs, percentXfs)
       if (uncachedFormulas) warnings.push({
         page: i + 1, code: "PARTIAL_PARSE",
         message: `시트 "${sheet.name}": 계산 결과 캐시가 없는 수식 ${uncachedFormulas}개 — 수식 텍스트만 출력함`,
       })
-      await applySheetLinks(zip, sheetPath, sheetXml, rows)  // 칸 하이퍼링크 → "[글](주소)"
+      await applySheetLinks(zip, sheetPath, sheetXml, rows, links)  // 칸 하이퍼링크·HYPERLINK 수식 → "[글](주소)"
       const sheetBlocks = sheetToBlocks(sheet.name, rows, maxCol, merges, i, warnings, options?.keepTrailingEmptyCols, textBudget, sourceCells)
       for (const b of sheetBlocks) blocks.push(b) // 표 칸 예산에 걸린 시트는 칸 글 문단 수십만 개라 펼침 인자로 넘기지 않는다
       // charts 옵션을 켰을 때만. 원본 표 구조 모드(layoutTables "keep")는 내지 않는다 — 표 서수가 시트 표와 어긋난다
