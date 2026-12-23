@@ -4,8 +4,9 @@
 import { describe, it, afterEach } from "node:test"
 import assert from "node:assert/strict"
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, renameSync, existsSync } from "node:fs"
+import { execFileSync } from "node:child_process"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import {
   assertNetworkAllowed,
   assertWithinRoot,
@@ -26,6 +27,13 @@ mkdirSync(join(root, "sub"))
 const sibling = realpathSync(mkdtempSync(join(tmpdir(), "kordoc-other-")))
 const outside = join(sibling, "secret.pdf")
 writeFileSync(outside, "%PDF-1.4\n")
+
+/** 윈도우 8.3 짧은 이름 경로. 다른 플랫폼과 짧은 이름을 만들지 않는 볼륨은 받은 경로 그대로 */
+function shortName(path: string): string {
+  if (process.platform !== "win32") return path
+  const out = execFileSync("cmd", ["/d", "/s", "/c", `"for %I in ("${path}") do @echo %~sI"`], { encoding: "utf-8", windowsVerbatimArguments: true }).trim()
+  return basename(out).toLowerCase() === basename(path).toLowerCase() ? path : join(path, "..", basename(out))
+}
 
 function withEnv(vars: Record<string, string | undefined>, fn: () => void): void {
   const saved: Record<string, string | undefined> = {}
@@ -163,5 +171,39 @@ describe("KORDOC_ROOT — 파일 접근 루트 제한", () => {
     if (!symlinkOrSkip(t, sibling, parent, "dir")) return
     await assert.rejects(writeOutputFile(checked, "overwritten"), /KORDOC_ROOT/)
     assert.equal(existsSync(join(sibling, "output.hwpx")), false)
+  })
+
+  // 종전엔 루트는 받은 표기로, 저장할 폴더는 디스크 표기로 풀어 견줬다. 윈도우 임시 폴더(C:\Users\RUNNER~1)에서 저장이 모두 거부
+  it("루트와 경로의 표기(한글 자모·대소문자·윈도우 짧은 이름)가 달라도 같은 폴더면 읽고 쓴다", async (t) => {
+    const exts = new Set([".hwpx"])
+    const long = join(root, "업무 문서 모음")
+    mkdirSync(long)
+    const pairs = [
+      ["업무 문서".normalize("NFD"), "업무 문서".normalize("NFC")],
+      ["계획 문서".normalize("NFC"), "계획 문서".normalize("NFD")],
+      ["Docs", "docs"],
+      [basename(long), basename(shortName(long))],
+    ]
+    let seen = 0
+    for (const [made, given] of pairs) {
+      mkdirSync(join(root, made), { recursive: true })
+      if (made === given || !existsSync(join(root, given))) continue // 표기가 다르면 다른 폴더인 파일 시스템
+      seen++
+      for (const [top, path] of [[made, given], [given, made]]) {
+        process.env.KORDOC_ROOT = join(root, top)
+        await writeOutputFile(safeOutputPath(join(root, path, "out.hwpx"), exts), top)
+        assert.equal(readFileSync(safePath(join(root, path, "out.hwpx"), exts), "utf-8"), top)
+        assert.throws(() => safeOutputPath(join(root, `${path} 밖`, "out.hwpx"), exts), /KORDOC_ROOT/)
+      }
+    }
+    if (!seen) t.skip("이름 표기를 가리는 파일 시스템")
+  })
+
+  it("윈도우 짧은 이름(CLAUDE~1)으로 적은 숨김 폴더에도 쓰지 않는다", { skip: process.platform !== "win32" }, (t) => {
+    const hidden = join(root, ".claude")
+    mkdirSync(hidden)
+    const short = shortName(hidden)
+    if (short === hidden) return t.skip("짧은 이름을 만들지 않는 볼륨")
+    assert.throws(() => safeOutputPath(join(short, "note.md"), new Set([".md"])), /숨김 경로/)
   })
 })

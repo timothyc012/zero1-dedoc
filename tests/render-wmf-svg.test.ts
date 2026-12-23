@@ -5,7 +5,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { wmfToSvg, isWmf, newWmfBudget } from "../src/render/wmf-svg.js"
-import { imageDataUri } from "../src/render/svg-content.js"
+import { drawableImage } from "../src/render/page-images.js"
 
 /** 레코드 하나: 크기(word) + 함수 번호 + 인자(int16 들, 또는 바이트) */
 function rec(fn: number, args: number[] | Uint8Array): Uint8Array {
@@ -53,8 +53,10 @@ describe("render: 벡터 WMF → SVG", () => {
     assert.match(svg, /<rect x="20" y="10" width="100" height="4" fill="#0000ff"\/>/)
   })
 
-  it("그림 data URI 는 WMF 를 SVG 로 바꿔 싣는다", () => {
-    assert.match(imageDataUri({ bytes: data, mime: "image/wmf" } as Parameters<typeof imageDataUri>[0]), /^data:image\/svg\+xml;base64,/)
+  it("쪽에 싣는 그림 파일은 WMF 를 SVG 로 바꾼 것이다", () => {
+    const { bytes, mime } = drawableImage({ bytes: data, mime: "image/wmf" })
+    assert.equal(mime, "image/svg+xml")
+    assert.match(Buffer.from(bytes).toString("utf8"), /viewBox="0 0 1000 500"/)
   })
 })
 
@@ -129,6 +131,11 @@ describe("render: WMF 안 비트맵", () => {
   it("SRCPAINT 로 찍는 비트맵은 검정 화소가 투명, SRCCOPY 는 그대로", async () => {
     assert.deepEqual(await pngPixels(wmfToSvg(dibWmf(0x00ee0086, [0, 0, 0], [255, 255, 255]))!), [0, 0, 0, 0, 255, 255, 255, 255])
     assert.deepEqual(await pngPixels(wmfToSvg(dibWmf(0x00cc0020))!), [255, 255, 255, 255, 255, 0, 0, 255])
+  })
+
+  it("zlib 4단계로 누른다: 네 색 잡음 비트맵을 채운 WMF 가 기본 단계로는 문서 상한에서 멈출 때까지 13.3초였다(4단계 2.3초)", () => {
+    // zlib 머리 둘째 바이트의 위 두 비트가 단계 표시다: 2~5단계는 1, 6단계는 2
+    assert.equal(Buffer.from(/image\/png;base64,([^"]+)/.exec(wmfToSvg(dibWmf(0x00cc0020))!)![1], "base64")[42] >> 6, 1)
   })
 })
 
@@ -208,6 +215,43 @@ describe("render: WMF 무늬 붓", () => {
     const blue = rec(0x02fc, new Uint8Array([0, 0, 0, 0, 0xff, 0, 0, 0])), rectAt = rec(0x041b, [50, 60, 10, 20])
     const svg = wmfToSvg(wmf([rec(0x020b, [0, 0]), rec(0x020c, [500, 1000]), blue, rec(0x012d, [0]), rectAt, rec(0x0142, new Uint8Array(48)), rec(0x012d, [1]), rectAt, rec(0x012d, [0]), rectAt]))!
     assert.deepEqual([...svg.matchAll(/<rect [^>]*?fill="([^"]+)"/g)].map(m => m[1]), ["#0000ff", "none", "#0000ff"])
+  })
+
+  const solid = (r: number, g: number, b: number): Uint8Array => rec(0x02fc, new Uint8Array([0, 0, r, g, b, 0, 0, 0]))
+  /** 8 × 8 흑백 DIB 무늬 붓. 줄 바이트 여덟 개, 색 표 둘(BGR) */
+  const pattern = (rows: number[], colors = [0, 0, 0, 0, 255, 255, 255, 0]): Uint8Array => {
+    const body = new Uint8Array(4 + 40 + 8 + 32), v = new DataView(body.buffer)
+    v.setUint16(0, 5, true); v.setUint32(4, 40, true); v.setInt32(8, 8, true); v.setInt32(12, 8, true); v.setUint16(16, 1, true); v.setUint16(18, 1, true)
+    body.set(colors, 44); rows.forEach((r, k) => { body[52 + k * 4] = r })
+    return rec(0x0142, body)
+  }
+  /** 비트맵 없는 DIBBITBLT: 붓만으로 하는 래스터 연산 */
+  const blt = (rop: number, x: number, y: number, w: number, h: number): Uint8Array => rec(0x0940, [rop & 0xffff, rop >>> 16, 0, 0, 0, h, w, y, x])
+  const PATINVERT = 0x5a0049, DPA = 0xa000c9
+  const page = (...records: Uint8Array[]): string => wmfToSvg(wmf([rec(0x020b, [0, 0]), rec(0x020c, [500, 1000]), ...records]))!
+  const shapes = (svg: string): string[] => [...svg.matchAll(/<(?:rect|polygon) [^>]*>/g)].map(m => m[0].replace(/ (?:fill-rule|stroke|stroke-width)="[^"]*"/g, ""))
+  const half = [0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55]
+
+  it("뒤집기(PATINVERT)·검정 무늬 AND·다시 뒤집기로 적은 비치는 칠은 무늬의 검정 비율만큼 비치는 색이다(rhwp wmf_fill_shapes 한컴 PDF 2쪽 회색 바탕 217, 점 절반)", () => {
+    const svg = page(solid(217, 217, 217), rec(0x012d, [0]), blt(PATINVERT, 10, 20, 300, 200), pattern(half), rec(0x012d, [1]), blt(DPA, 9, 19, 301, 201), rec(0x012d, [0]), blt(PATINVERT, 10, 20, 300, 200))
+    assert.deepEqual(shapes(svg), [`<rect x="10" y="20" width="300" height="200" fill="#d9d9d9" fill-opacity="0.5"/>`])
+  })
+  it("같은 꼴을 다각형(SETROP2 R2_MASKPEN)으로 적은 것(rhwp 156636617 한컴 PDF 1쪽 도표의 수입 선)", () => {
+    const poly = rec(0x0324, [3, 0, 0, 50, 0, 50, 50])
+    const svg = page(rec(0x02fa, [5, 0, 0, 0, 0]), rec(0x012d, [0]), solid(192, 0, 0), rec(0x012d, [1]), blt(PATINVERT, 0, 0, 100, 100), rec(0x0104, [9]), pattern([0, 0x11, 0, 0x55, 0, 0x51, 0, 0x55]), rec(0x012d, [2]), poly,
+      rec(0x012d, [1]), rec(0x0104, [13]), blt(PATINVERT, 0, 0, 100, 100), poly)
+    // 흰 화소 13/64 라 51/64 이 칠해진다. 다시 뒤집은 뒤의 칠은 붓 색 그대로
+    assert.deepEqual(shapes(svg), [`<polygon points="0,0 50,0 50,50" fill="#c00000" fill-opacity="0.8"/>`, `<polygon points="0,0 50,0 50,50" fill="#c00000"/>`])
+  })
+  it("두 색 무늬 붓은 화소를 섞은 색으로 칠한다(rhwp 1130000-201900011 한컴 PDF 39쪽 도표의 파란 격자 막대: 화소 한 칸 0.144pt)", () => {
+    // 색 표는 BGR: 흰색과 RGB(0,102,204). 격자 88 88 88 FF 는 64 화소 가운데 28 이 파랑
+    const svg = page(pattern([0x88, 0x88, 0x88, 0xff, 0x88, 0x88, 0x88, 0xff], [255, 255, 255, 0, 204, 102, 0, 0]), rec(0x012d, [0]), rec(0x041b, [50, 60, 10, 20]))
+    assert.deepEqual(shapes(svg), [`<rect x="20" y="10" width="40" height="40" fill="#8fbce9"/>`])
+  })
+  it("해칭 붓은 줄 화소 비율만큼 비치는 줄 색이다([MS-WMF] HatchStyle: 8화소마다 한 줄). 온통 줄 색으로 칠했다", () => {
+    const hatch = (h: number): string => shapes(page(rec(0x02fc, new Uint8Array([2, 0, 0, 0, 255, 0, h, 0])), rec(0x012d, [0]), rec(0x041b, [50, 60, 10, 20])))[0]
+    assert.equal(hatch(0), `<rect x="20" y="10" width="40" height="40" fill="#0000ff" fill-opacity="0.13"/>`)
+    assert.equal(hatch(4), `<rect x="20" y="10" width="40" height="40" fill="#0000ff" fill-opacity="0.23"/>`)
   })
 })
 

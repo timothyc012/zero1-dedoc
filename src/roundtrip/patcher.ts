@@ -20,19 +20,21 @@ import { blocksToMarkdown, isEmptyColumnTable } from "../table/builder.js"
 import { normalizedSimilarity } from "../diff/text-diff.js"
 import type { ExtractedImage, IRBlock, IRTable, PatchOptions, PatchResult, PatchSkip, DiffResult, BlockDiff } from "../types.js"
 import {
-  scanSectionXml, buildParagraphSplices, markerRunSplices, applySplices, changedLinesegRemovalSplices, findElementEnd, decodeXmlEntities,
+  scanSectionXml, shownText, buildParagraphSplices, markerRunSplices, applySplices, changedLinesegRemovalSplices, findElementEnd, decodeXmlEntities,
   type SectionScan, type ScanParagraph, type ScanCell, type ScanTable, type SpliceEdit,
 } from "./source-map.js"
 import { noteFormatFrom, noteRefMark, type NoteNumberFormat } from "../hwpx/notes.js"
 import { patchZipEntries } from "./zip-patch.js"
 import { checkPatchIntegrity } from "./integrity.js"
 import { stripHeadMarker, stripShownHeadMarker, noScriptTags, scriptSpans,
-  splitMarkdownUnits, looseRaw, normForMatch, sanitizeText, unescapeGfm, summarize, parseGfmTable, parseHtmlTable, htmlCellInnerToLines, literalMarks,
+  splitMarkdownUnits, joinBoxLines, boxLines, looseRaw, normForMatch, sanitizeText, unescapeGfm, summarize, parseGfmTable, parseHtmlTable, htmlCellInnerToLines, literalMarks,
   alignUnits, alignUnitsEx, alignImageNames, editedFromVisual, editedFromWideCols, tableShapesKnown, LAYOUT_MODE_MISMATCH, removeNoteMarks, NOTE_TEXT_UNSUPPORTED,
-  coarsePairDoubtful, COARSE_PAIR_SKIP, type MdUnit,
+  coarsePairDoubtful, COARSE_PAIR_SKIP, MATH_EDIT_SKIP, type MdUnit,
 } from "./markdown-units.js"
+import { markBreaks, breaksToLines, sameLines } from "../table/break-marks.js"
 import { CELL_BR } from "../table/md-escape.js"
-import { patchGfmTable, patchHtmlTable, patchTextChunkTable, EMPHASIS_NOTE } from "./table-patch.js"
+import { maskMath, sameMaths } from "../math-span.js"
+import { patchGfmTable, patchHtmlTable, patchTextChunkTable, EMPHASIS_NOTE, STYLE_ONLY_SKIP } from "./table-patch.js"
 import { appendBorderFills, createBorderVariants, type BorderVariants } from "./border-variants.js"
 import { collectMaxNumericId, injectCellBorderFill, buildTableParagraphXml } from "./table-insert.js"
 import { resolveSectionEntryNames } from "./hwpx-entries.js"
@@ -43,11 +45,12 @@ import { parseEmphasis, styledInline, minimalTextSplices, flagsPerChar, restyled
 import { charPrBook, type CharPrBook } from "./char-pr.js"
 import { clickHereEditSplices } from "../form/click-here.js"
 import { noteEditSplices } from "./note-edit.js"
-import { lineBreakTextSplices } from "./line-break-edit.js"
-import { fallbackTextEdit, fallbackTableEdits, sectionParagraphs } from "./text-fallback.js"
+import { lineBreakTextSplices, putBreaks } from "./line-break-edit.js"
+import { fallbackTextEdit, fallbackTableEdits, fallbackStyle, sectionParagraphs, styledText, type CellEdit, type StyledText } from "./text-fallback.js"
 import { readZipEntry } from "../hwpx/parser-shared.js"
 import { refreshHwpxPreview } from "./preview-text.js"
 import { createStructureEditor, dropPlacementNotes, noteMovedParas, pairTablesInGaps, charStyles } from "./structure-edit.js"
+import { linkFieldSplices, newLinks, noteTextLinks } from "./link-fields.js"
 import { takeImageSwaps } from "./image-swap.js"
 import { applyHwpxImageSwaps } from "./image-swap-hwpx.js"
 
@@ -154,8 +157,8 @@ export async function patchHwpx(
   }
 
   // 3) 유닛 구성 + 정렬 (마크다운 도메인 diff)
-  const origUnits = buildOrigUnits(origBlocks)
-  const editedUnits = splitMarkdownUnits(editedMarkdown)
+  const origUnits = buildOrigUnits(origBlocks), boxed = boxPictures(origUnits, origBlocks)
+  const editedUnits = joinBoxLines(splitMarkdownUnits(editedMarkdown), boxed)
   const { pairs, coarse } = alignUnitsEx(origUnits.map(u => looseRaw(u.raw)), editedUnits.map(u => looseRaw(u.raw)))
   // 3b) 그림 경로만 바뀐 곳(#271): 편집 유닛은 원본 경로로 되돌리고 그림 데이터는 6) 앞에서 바꾼다
   const swaps = takeImageSwaps(pairs, origUnits, editedUnits)
@@ -171,7 +174,7 @@ export async function patchHwpx(
   const structural = options?.structure !== false && !coarse
   const charBook = tableInsert && charPrBook(tableInsert.headerXml)
   const ctx: PatchCtx = { origBlocks, paraMap, scans, scanTables, obTableOrdinals, sectionSplices, skipped, tableInsert, structure: structural, borders, charBook,
-    unitKeys: origUnits.map(u => (u.kind === "text" ? fallbackPlain(u.raw, origBlocks[u.blockIdx]).replace(/\s+/g, "") : "")), origUnits }
+    unitKeys: origUnits.map(u => (u.kind === "text" ? fallbackText(u.raw, origBlocks[u.blockIdx]).plain.replace(/\s+/g, "") : "")), origUnits }
   const ordered = structural ? pairTablesInGaps(pairs, origUnits, editedUnits) : pairs
   const struct = structural ? createStructureEditor({
     keptUnits: new Set(ordered.flatMap(([oi, ei]) => (oi !== null && ei !== null ? [oi] : []))),
@@ -188,7 +191,7 @@ export async function patchHwpx(
       lastOi = oi
       const orig = origUnits[oi]
       const edited = editedUnits[ei]
-      if (looseRaw(orig.raw) === looseRaw(edited.raw)) continue
+      if (looseRaw(orig.raw) === looseRaw(edited.raw) || orig.kind === "text" && edited.kind === "text" && sameLines(orig.raw, edited.raw)) continue
       // 거친 정렬은 가운데를 자리대로 짝짓는다. 문단 하나를 빼고 하나를 넣은 편집이면 사이 짝이 한 칸씩 밀려 있다
       if (coarse && coarsePairDoubtful(orig, edited)) {
         skipped.push({ reason: COARSE_PAIR_SKIP, before: summarize(orig.raw), after: summarize(edited.raw) })
@@ -221,9 +224,11 @@ export async function patchHwpx(
   const replacements = new Map<string, Uint8Array>(swapped.files)
   const edited: Array<{ name: string; xml: string; splices: SpliceEdit[] }> = []
   const encoder = new TextEncoder()
+  const links = newLinks(origParsed.markdown, editedMarkdown)
   try {
     for (let i = 0; i < scans.length; i++) {
       if (sectionSplices[i].length === 0) continue
+      if (links.size) sectionSplices[i] = linkFieldSplices(scans[i].xml, sectionSplices[i], links, i)
       edited.push({ name: sectionPaths[i], xml: scans[i].xml, splices: [...sectionSplices[i]] })
       // 글이 바뀐 문단의 줄 레이아웃 캐시(linesegarray)만 비운다: 어긋난 캐시는 한컴 변조 경고를 띄우고,
       // 손대지 않은 문단의 캐시까지 지우면 자체 조판이 없는 뷰어가 쪽 전체를 다시 짜 깨진다 (changedLinesegRemovalSplices).
@@ -267,11 +272,12 @@ export async function patchHwpx(
     const issues = replacements.size > 0 ? checkPatchIntegrity(original, data, replacements, edited, swapped.renames) : []
     if (issues.length) return { success: false, applied, skipped, error: `패치본 무결성 검사 실패 — 패치 중단: ${issues.join("; ")}` }
     try {
-      const got = splitMarkdownUnits((await reparse(data)).markdown)
-      const want = filledBoxesAsText(editedUnits)
+      const got = joinBoxLines(splitMarkdownUnits((await reparse(data)).markdown), boxed).map(breaksShown)
+      const want = filledBoxesAsText(editedUnits).map(breaksShown)
       verification = diffUnitLists(got, want)
       dropPlacementNotes(skipped, verification)
       noteMovedParas(skipped, got, want, added)
+      if (links.size) noteTextLinks(skipped, links, origParsed.markdown, (await reparse(data)).markdown)
     } catch (err) {
       return { success: false, applied, skipped, error: `패치본 재파싱 실패 — 패치 중단: ${err instanceof Error ? err.message : String(err)}` }
     }
@@ -311,7 +317,7 @@ export function buildOrigUnits(blocks: IRBlock[]): OrigUnit[] {
       chunk = blocksToMarkdown([block])
     }
     if (chunk) {
-      const subUnits = splitMarkdownUnits(chunk)
+      const subUnits = block.type === "table" ? joinBoxLines(splitMarkdownUnits(chunk)) : splitMarkdownUnits(chunk)
       // 문단/헤딩 블록이 여러 유닛으로 갈라지거나 [별표] 2블록 병합이면 부분 수정 불가
       const isFragment = consume === 2
         || ((block.type === "paragraph" || block.type === "heading") && subUnits.length > 1)
@@ -329,6 +335,15 @@ export function buildOrigUnits(blocks: IRBlock[]): OrigUnit[] {
   }
   return units
 }
+
+/** 1×1·1열 표 유닛에 든 그림 줄. 편집본에서 이 그림이 든 줄 묶음도 한 유닛으로 본다 (joinBoxLines) */
+export function boxPictures(units: OrigUnit[], blocks: IRBlock[]): Set<string> {
+  return new Set(units.flatMap(u => (blocks[u.blockIdx].type === "table" && (u.kind === "text" || u.kind === "image") ? u.lines.filter(l => /^!\[[^\]]*\]\([^)]*\)$/.test(l)) : [])))
+}
+
+/** 1×1·1열 표의 줄 수가 달라진 편집인가(<br> 도 줄). 문단을 더하고 빼는 일이라 글 찾기로 쓰면 새 줄이 앞줄 끝에 이어진다 */
+export const boxLinesChanged = (orig: OrigUnit, edited: MdUnit, block: IRBlock | undefined): boolean =>
+  orig.kind === "text" && block?.type === "table" && orig.lines.flatMap(boxLines).length !== edited.lines.flatMap(boxLines).length
 
 /** OB 표 블록 인덱스 → 최상위 표 서수 */
 export function buildTableOrdinals(blocks: IRBlock[]): Map<number, number> {
@@ -370,7 +385,7 @@ export function resolveParagraphMappings(blocks: IRBlock[], scans: SectionScan[]
     for (const para of paras) {
       // 변경 추적으로 지운 문단은 파서가 내지 않는다. 같은 글의 보이는 문단 대신 짝지어지면 지운 글이 바뀐다
       if (para.deleted) continue
-      const key = normForMatch(para.text)
+      const key = normForMatch(shownText(para))
       if (!key) continue
       let list = buckets.get(key)
       if (!list) buckets.set(key, (list = []))
@@ -385,7 +400,7 @@ export function resolveParagraphMappings(blocks: IRBlock[], scans: SectionScan[]
     if (!/<(?:\w+:)?(?:footNote|endNote)\b/.test(scan.xml)) return []
     const fmts = sectionNoteFormats(scan.xml)
     return scan.bodyParagraphs
-      .map(p => ({ key: normForMatch(p.text), marks: paraNoteMarks(scan.xml, p, fmts) }))
+      .map(p => ({ key: normForMatch(shownText(p)), marks: paraNoteMarks(scan.xml, p, fmts) }))
       .filter(x => x.key && x.marks.length > 0)
   })
 
@@ -398,7 +413,7 @@ export function resolveParagraphMappings(blocks: IRBlock[], scans: SectionScan[]
     if (page) { result.set(i, { pageText: page }); continue }
 
     // 첨자 태그는 파서 표기(원문 hp:t 엔 없다)라 떼고 맞댄다 — 종전엔 위첨자가 든 문단은 늘 매핑에 실패해 원문 글 찾기로 갔다
-    const text = noScriptTags(b.text)
+    const text = maskMath(noScriptTags(b.text)).text
     let key = normForMatch(text)
     let prefixStripped = false
     let noteMarks: string[] | undefined
@@ -435,7 +450,7 @@ export function pageTextBlocks(blocks: IRBlock[], headerTexts: string[], footerT
   const list = (texts: string[]) => [...new Set(texts.map(normForMatch).filter(Boolean))]
   const keyOf = (i: number): string | null => {
     const b = blocks[i]
-    return b && (b.type === "paragraph" || b.type === "heading") && b.text ? normForMatch(b.text) : null
+    return b && (b.type === "paragraph" || b.type === "heading") && b.text ? normForMatch(noScriptTags(b.text)) : null
   }
   const heads = list(headerTexts)
   for (let i = 0, k = 0; k < heads.length && keyOf(i) !== null; k++) if (keyOf(i) === heads[k]) out.set(i++, "header")
@@ -600,24 +615,23 @@ export function fallbackScope<P extends { sectionIndex: number; pageText?: "head
   return { scope, occ, total }
 }
 
-/** 글로 찾아 고치기용 평문(줄은 "\n") — 강조 표지·첨자 태그·그림 줄을 걷는다 (원문 hp:t 에 없는 표기) */
-export function fallbackPlain(raw: string, block: IRBlock | undefined): string {
+/** 글로 찾아 고치기용 글(줄은 "\n"): 그림 줄은 빼고 강조 표지·첨자 태그는 서식 비트로 (원문 hp:t 에 없는 표기) */
+export function fallbackText(raw: string, block: IRBlock | undefined): StyledText {
   const inline = block ? textUnitInline(raw, block, "\n") : raw.split("\n").map(l => l.trim()).filter(Boolean).join("\n")
-  return parseEmphasis(inline.replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(CELL_BR, "\n")).plain.replace(/<\/?(?:sup|sub)>/g, "")
+  return styledText(inline.replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(CELL_BR, "\n"))
 }
 
-/** 표 유닛 → 행별 칸 평문 (GFM·HTML). 칸 안 그림·중첩표는 null 칸 글로. literal 은 원본 HTML 표의 literalMarks */
-export function tableUnitCells(u: MdUnit, literal: RegExp): string[][] | null {
-  const cell = (t: string) => parseEmphasis(t).plain.replace(/<\/?(?:sup|sub)>/g, "").trim()
+/** 표 유닛 → 행별 칸 글 (GFM·HTML). 칸 안 그림·중첩표는 null 칸 글로. literal 은 원본 HTML 표의 literalMarks */
+export function tableUnitCells(u: MdUnit, literal: RegExp): StyledText[][] | null {
   if (u.kind === "gfm-table") {
-    return parseGfmTable(u.raw.split("\n")).map(r => r.map(c => cell(c.replace(CELL_BR, "\n").replace(/\\\|/g, "|"))))
+    return parseGfmTable(u.raw.split("\n")).map(r => r.map(c => styledText(c.replace(CELL_BR, "\n").replace(/\\\|/g, "|"))))
   }
   if (u.kind === "html-table") {
     const rows = parseHtmlTable(u.raw)
     if (!rows) return null
     return rows.map(r => r.cells.map(c => {
       const { lines, hadNonText } = htmlCellInnerToLines(c.inner, literal)
-      return hadNonText ? "\u0000" + lines.join("\n") : cell(lines.join("\n"))
+      return hadNonText ? { plain: "\u0000" + lines.join("\n"), flags: [] } : styledText(lines.join("\n"))
     }))
   }
   return null
@@ -638,11 +652,13 @@ export function hiddenCellEdits(orig: MdUnit, edited: MdUnit): Array<{ before: s
   }))
   return out
 }
+/** 수식이 든 문단·칸의 글을 원문과 맞대지 못했다 */
+export const MATH_ALIGN_SKIP = "수식이 든 글을 원문과 맞대지 못함: 미지원"
 export const HIDDEN_CELL_SKIP = "중첩표·그림이 든 칸은 이 경로로 고치지 못함. 이 칸만 미적용"
 
 /**
  * 변경 유닛 처리 — 좌표 경로(handleModifiedUnit)가 한 건도 못 고쳤으면 그 경로의 splice·건너뜀을 되돌리고
- * 원문 글을 문단에서 찾아 고친다(text-fallback). 서식은 원문 문단·칸 그대로다
+ * 원문 글을 문단에서 찾아 고친다(text-fallback). 서식은 원문 문단·칸 그대로고 새 글만 마크다운대로 넣는다
  */
 function modifyUnit(oi: number, orig: OrigUnit, edited: MdUnit, ctx: PatchCtx): number {
   const snap = ctx.sectionSplices.map(s => s.length)
@@ -651,29 +667,31 @@ function modifyUnit(oi: number, orig: OrigUnit, edited: MdUnit, ctx: PatchCtx): 
   const fresh = ctx.skipped.slice(skipSnap)
   if (n > 0 || fresh.length === 0 || fresh.every(s => s.partial)) return n
   if (orig.kind === "separator" || orig.kind === "image" || orig.kind !== edited.kind) return n
+  if (boxLinesChanged(orig, edited, ctx.origBlocks[orig.blockIdx])) return n
   // 첨자를 바꾼 편집은 글 찾기가 태그를 걷고 평문으로 써 "10<sup>4</sup>" 가 "104" 가 된다: 좌표 경로의 건너뜀을 그대로 둔다
   if (scriptSpans(orig.raw) !== scriptSpans(edited.raw)) return n
   const removed = ctx.sectionSplices.map((s, i) => s.splice(snap[i]))
   const block = ctx.origBlocks[orig.blockIdx]
   let applied = 0
-  let failed: Array<{ before: string; after: string }> = []
-  let hidden: Array<{ before: string; after: string }> = []
+  let failed: CellEdit[] = [], unstyled: CellEdit[] = [], styleOnly: CellEdit[] = []
+  let hidden: CellEdit[] = []
   // 글로 찾을 범위: 앞뒤로 자리를 아는 원문 블록 사이 (문서 전체에서 찾으면 같은 글의 다른 칸·머리말을 고친다)
   ctx.allParas ??= ctx.scans.flatMap(s => sectionParagraphs(s))
   const range = fallbackScope(oi, ctx.origUnits, ctx.unitKeys, ctx.allParas, p => p.start,
     u => unitPos(u, ctx), u => ctx.paraMap.get(u.blockIdx)?.pageText)
   if (orig.kind === "text") {
-    const origPlain = fallbackPlain(orig.raw, block)
-    if (fallbackTextEdit(ctx, origPlain, fallbackPlain(edited.raw, block), range.occ, Math.max(range.total, 1), range.scope)) applied = 1
+    const o = fallbackText(orig.raw, block), e = fallbackText(edited.raw, block)
+    const style = fallbackStyle(o, e, ctx.charBook)
+    if (sameMaths(o.maths ?? [], e.maths ?? []) && fallbackTextEdit(ctx, o.plain, e.plain, range.occ, Math.max(range.total, 1), range.scope, style)) applied = 1
+    if (style.missed) unstyled = [{ before: orig.raw, after: edited.raw }]
   } else {
     const literal = literalMarks(orig.raw)
     const o = tableUnitCells(orig, literal), e = tableUnitCells(edited, literal)
     if (o && e && o.length === e.length && o.every((r, i) => r.length === e[i].length)
-      && o.every((r, i) => r.every((c, j) => !c.startsWith("\u0000") || c === e[i][j]))) {
+      && o.every((r, i) => r.every((c, j) => !c.plain.startsWith("\u0000") || c.plain === e[i][j].plain))) {
       const ordinal = ctx.obTableOrdinals.size === ctx.scanTables.length ? ctx.obTableOrdinals.get(orig.blockIdx) : undefined
       const r = fallbackTableEdits(ctx, ordinal !== undefined ? ctx.scanTables[ordinal] : undefined, o, e, range.scope)
-      applied = r.applied
-      failed = r.failed
+      ;({ applied, failed, unstyled, styleOnly } = r)
       hidden = hiddenCellEdits(orig, edited)
     }
   }
@@ -682,7 +700,9 @@ function modifyUnit(oi: number, orig: OrigUnit, edited: MdUnit, ctx: PatchCtx): 
     return n
   }
   ctx.skipped.length = skipSnap
-  for (const f of failed) ctx.skipped.push({ reason: "표 칸 위치를 찾지 못함 — 이 칸만 미적용", before: summarize(f.before), after: summarize(f.after) })
+  for (const f of failed) ctx.skipped.push({ reason: f.reason ?? "표 칸 위치를 찾지 못함: 이 칸만 미적용", before: summarize(f.before), after: summarize(f.after) })
+  for (const f of styleOnly) ctx.skipped.push({ reason: STYLE_ONLY_SKIP, before: summarize(f.before), after: summarize(f.after) })
+  for (const f of unstyled) ctx.skipped.push({ reason: EMPHASIS_NOTE, before: summarize(f.before), after: summarize(f.after), partial: true })
   for (const f of hidden) ctx.skipped.push({ reason: HIDDEN_CELL_SKIP, before: summarize(f.before), after: summarize(f.after) })
   return applied
 }
@@ -696,12 +716,14 @@ function handleModifiedUnit(orig: OrigUnit, edited: MdUnit, ctx: PatchCtx): numb
   }
 
   if (orig.role === "caption") return skip("표 캡션 수정은 미지원 (v1)")
-  if (orig.kind === "separator" || orig.kind === "image") return skip("이미지/구분선 변경은 미지원")
   if (!block) return skip("블록 매핑 실패")
+  // 그림만 든 1×1·1열 표는 그림 유닛이다: 그 앞뒤에 글 줄을 더한 편집은 칸 편집으로 받는다
+  const box = block.type === "table" && edited.kind === "text"
+  if (orig.kind === "separator" || orig.kind === "image" && !box) return skip("이미지/구분선 변경은 미지원")
   if (orig.fragment && orig.part === undefined) return skip("문단 분절(강제 줄바꿈/병합 유닛) — 부분 수정은 미지원 (v1)")
 
   if (block.type === "table" && block.table) {
-    if (orig.kind !== edited.kind) return skip("표 ↔ 비표 변경은 미지원 (표 구조 변경)")
+    if (orig.kind !== edited.kind && !(box && orig.kind === "image")) return skip("표 ↔ 비표 변경은 미지원 (표 구조 변경)")
     // IR 최상위 표 수 ≠ 스캔 최상위 표 수면 서수가 밀려 엉뚱한 표가 수정될 수 있음
     if (ctx.obTableOrdinals.size !== ctx.scanTables.length) return skip("표 개수 불일치 — 소스맵 신뢰 불가")
     const ordinal = ctx.obTableOrdinals.get(orig.blockIdx)
@@ -748,6 +770,7 @@ function convertParagraphToTable(
   if (!mapping?.para) return skip("문단 소스맵 매핑 실패 (머리말/글상자/캡션 영역) — 표 변환 불가")
   const para = mapping.para
   if (para.kind !== "body") return skip("본문 외 영역(표 셀/글상자) 문단의 표 변환은 미지원")
+  if (para.equations) return skip("수식이 든 문단의 표 변환은 미지원 (수식 개체가 사라짐)")
 
   const scan = ctx.scans[para.sectionIndex]
   if (!scan) return skip("섹션 매핑 실패")
@@ -812,8 +835,11 @@ function patchParagraphUnit(
   if (block.text && block.text.includes("\n")) return patchLineBreakParagraph(block, orig, edited, mapping, ctx, skip)
 
   // 편집 마크다운 → 평문 + 서식 조각 (강조 표지·첨자 태그는 걷는다: 조각 경계가 run 서식 경계, 원문 hp:t 엔 태그가 없다)
-  const origInline = styledInline(textUnitInline(orig.raw, block))
-  const newInline = styledInline(textUnitInline(edited.raw, block))
+  // 수식 개체는 그대로 두고 앞뒤 글만 고친다: 양쪽 수식을 같은 표지로 바꿔 맞댄다
+  const eq = !!mapping.para.equations || !!mapping.para.notes?.some(ps => ps.some(p => p.equations)), om = eqInline(orig.raw, block, eq), nm = eqInline(markBreaks(edited.raw), block, eq)
+  if (!sameMaths(om.maths, nm.maths)) return skip(MATH_EDIT_SKIP)
+  const origInline = styledInline(om.text)
+  const newInline = styledInline(nm.text)
   let origPlain = origInline.plain
   let newPlain = newInline.plain
   // 각주·참조 부호·자동번호 접두를 떼면 조각 좌표가 어긋나므로 그때는 문단 단위 diff 만
@@ -830,7 +856,7 @@ function patchParagraphUnit(
     const noteMatch = newPlain.match(/\s*\(주: ([\s\S]*)\)$/)
     if (noteMatch) {
       newPlain = newPlain.slice(0, noteMatch.index).trimEnd()
-      if (normForMatch(noteMatch[1]) !== normForMatch(origNote ?? block.footnoteText)) {
+      if (normForMatch(noteMatch[1]) !== normForMatch(origNote ?? (eq ? mdNote : undefined) ?? block.footnoteText)) {
         // 각주 글을 고친 편집 — 각주 본문 문단에 싣는다(주석 안 표는 격자 표기라 미지원). 못 실으면 알리고 본문만
         const sp = block.footnoteBlocks ? NOTE_TEXT_UNSUPPORTED
           : noteEditSplices(mapping.para, ctx.scans[mapping.para.sectionIndex]?.xml, mdNote ?? block.footnoteText, noteMatch[1])
@@ -871,7 +897,8 @@ function patchParagraphUnit(
   // 단일 hp:t로 합쳐 기록하면 재파싱 sanitize에서 변형되는 텍스트(run 경계 이중 공백 등)
   //: 기록 후 동일 렌더가 보장되지 않으므로 미지원. 단 원문 문단이 이미 그 꼴(균등 띄어쓰기 "기   간"이 마크다운에
   // 그대로 보이는 서식 문단)이면 같은 렌더 경로를 타므로 허용한다: 바뀐 자리만 고쳐 원문 띄어쓰기는 그대로 남는다
-  if (sanitizeText(newPlain) !== newPlain && sanitizeText(origPlain) === origPlain) {
+  const lines = breaksToLines(newPlain)
+  if (sanitizeText(lines) !== lines && sanitizeText(origPlain) === origPlain) {
     return Math.max(skip("공백 정규화 불안정 텍스트 — 패치 시 원문 보존 불가로 미지원"), noteApplied ? 1 : 0)
   }
 
@@ -885,12 +912,22 @@ function patchParagraphUnit(
     flags: flagsPerChar(newInline.segs, newInline.flags).slice(off), known: origInline.flags.reduce((a, b) => a | b, 0),
     flagsOf: id => book.flagsOf(id), variant: (id, f) => book.variant(id, f),
   } : undefined
+  if (mapping.para.equations) {
+    // 문단 통째 쓰기는 수식 앞뒤 글을 섞으므로 바뀐 자리만
+    const sp = xml ? lineBreakTextSplices(mapping.para, xml, origPlain, breaksToLines(newPlain), style) : null
+    if (!sp) return Math.max(skip(MATH_ALIGN_SKIP), noteApplied ? 1 : 0)
+    ctx.sectionSplices[mapping.para.sectionIndex].push(...sp)
+    if (style ? style.missed || restyledKept(origInline, newInline, origInline.plain, newInline.plain) : newInline.flags.some(Boolean)) {
+      ctx.skipped.push({ reason: EMPHASIS_NOTE, before: summarize(orig.raw), after: summarize(edited.raw), partial: true })
+    }
+    return 1
+  }
   // 미기입 누름틀 자리에 쓴 값은 누름틀에 채운다 — 아니면 바뀐 자리만, 그것도 안 되면 문단 통째
   const minimal = xml ? minimalTextSplices(mapping.para, xml, origPlain, newPlain, segsUsable ? origInline.segs : undefined, segsUsable ? newInline.segs : undefined, style) : null
   const splices = (xml ? clickHereEditSplices(mapping.para, xml, origPlain, newPlain) : null)
     ?? minimal ?? (xml ? markerRunSplices(mapping.para, xml, newPlain) : null) ?? buildParagraphSplices(mapping.para, newPlain, xml)
   if (splices === null) return Math.max(skip("문단에 텍스트 노드를 만들 수 없음"), noteApplied ? 1 : 0)
-  ctx.sectionSplices[mapping.para.sectionIndex].push(...splices)
+  ctx.sectionSplices[mapping.para.sectionIndex].push(...splices.map(s => ({ ...s, replacement: putBreaks(s.replacement, mapping.para!) })))
   // 강조가 바뀐 편집인데 새 글 서식을 못 맞췄거나(좌표·글자 모양) 바뀐 자리 밖 글의 강조를 바꿨으면 부분 적용으로 알린다
   if (origInline.segs.length !== newInline.segs.length
     && (!minimal || !style || style.missed || restyledKept(origInline, newInline, origInline.plain, newInline.plain))) {
@@ -907,25 +944,36 @@ function patchLineBreakParagraph(
   if (block.footnoteText || mapping.noteMarks?.length || mapping.prefixStripped) {
     return skip("강제 줄바꿈 문단의 각주·자동번호 — 수정 미지원")
   }
-  const plain = (raw: string) => parseEmphasis(textUnitInline(raw, block, "\n")).plain
-  let origNorm = plain(orig.raw)
-  let newNorm = plain(edited.raw)
+  const inline = (raw: string) => {
+    const { text, maths } = eqInline(markBreaks(raw), block, !!mapping.para!.equations, "\n"), st = styledInline(text)
+    return { plain: breaksToLines(st.plain), segs: st.segs.map(breaksToLines), flags: st.flags, maths }
+  }
+  const o = inline(orig.raw), n = inline(edited.raw)
+  if (!sameMaths(o.maths, n.maths)) return skip(MATH_EDIT_SKIP)
+  let origNorm = o.plain, newNorm = n.plain, flags = flagsPerChar(n.segs, n.flags)
   if (newNorm === origNorm) return skip("텍스트 외 변경(헤딩 레벨/서식)만 감지 — 스타일 변경은 미지원")
   if (newNorm.split("\n").some(l => sanitizeText(l) !== l) && origNorm.split("\n").every(l => sanitizeText(l) === l)) {
     return skip("공백 정규화 불안정 텍스트 — 패치 시 원문 보존 불가로 미지원")
   }
   // 빈 줄(줄바꿈 둘)로 갈라진 조각 — 문단 전체 글에서 이 조각 자리만 바꾼다
   if (orig.part !== undefined) {
-    const parts = splitMarkdownUnits(blocksToMarkdown([block])).map(u => plain(u.raw))
+    const parts = splitMarkdownUnits(blocksToMarkdown([block])).map(u => inline(u.raw).plain)
     if (parts[orig.part] !== origNorm) return skip("문단 분절(강제 줄바꿈) 조각 매핑 실패 — 미지원")
     origNorm = parts.join("\n\n")
+    flags = [...new Array<number>(parts.slice(0, orig.part).reduce((sum, p) => sum + p.length + 2, 0)).fill(0), ...flags]
     parts[orig.part] = newNorm
     newNorm = parts.join("\n\n")
   }
-  const xml = ctx.scans[mapping.para!.sectionIndex]?.xml
-  const splices = xml ? lineBreakTextSplices(mapping.para!, xml, origNorm, newNorm) : null
-  if (!splices) return skip("강제 줄바꿈 문단을 원문과 맞대지 못함 — 미지원")
+  const xml = ctx.scans[mapping.para!.sectionIndex]?.xml, book = ctx.charBook
+  const style: InsertStyle | undefined = book && {
+    flags, known: o.flags.reduce((a, b) => a | b, 0), flagsOf: id => book.flagsOf(id), variant: (id, f) => book.variant(id, f),
+  }
+  const splices = xml ? lineBreakTextSplices(mapping.para!, xml, origNorm, newNorm, style) : null
+  if (!splices) return skip("강제 줄바꿈 문단을 원문과 맞대지 못함: 미지원")
   ctx.sectionSplices[mapping.para!.sectionIndex].push(...splices)
+  if (style ? style.missed || restyledKept(o, n, o.plain, n.plain) : n.flags.some(Boolean)) {
+    ctx.skipped.push({ reason: EMPHASIS_NOTE, before: summarize(orig.raw), after: summarize(edited.raw), partial: true })
+  }
   return 1
 }
 
@@ -937,6 +985,12 @@ export function textUnitToPlain(raw: string, block: IRBlock): string {
 /** 텍스트 유닛 마크다운 → 강조 표지·첨자 태그를 걷은 평문과 조각마다 서식 비트 (styledInline). sep 은 마크다운 줄 잇기 */
 export function textUnitStyled(raw: string, block: IRBlock, sep = " "): { plain: string; segs: string[]; flags: number[] } {
   return styledInline(textUnitInline(raw, block, sep))
+}
+
+/** textUnitInline 에서 수식을 표지로 바꾼 글과 수식 목록. 수식 개체가 없는 문단(eq 거짓)은 그대로 */
+function eqInline(raw: string, block: IRBlock, eq: boolean, sep = " "): { text: string; maths: string[] } {
+  const text = textUnitInline(raw, block, sep)
+  return eq ? maskMath(text) : { text, maths: [] }
 }
 
 /** 텍스트 유닛 마크다운 → 강조 표지가 남은 인라인 글 (헤딩 접두·링크·관련 이탤릭만 벗김) */
@@ -960,6 +1014,9 @@ function textUnitInline(raw: string, block: IRBlock, sep = " "): string {
 }
 
 // ─── 검증 diff ───────────────────────────────────────
+
+/** 검증 비교용: 강제 줄바꿈은 편집본이 <br>, 다시 읽은 글이 줄이라 줄로 맞춘다 (글자 "\<br>" 는 그대로) */
+export const breaksShown = (u: MdUnit): MdUnit => ({ ...u, raw: u.raw.replace(CELL_BR, "\n") })
 
 /** 유닛 목록 diff → DiffResult (검증 리포트용) */
 export function diffUnitLists(a: MdUnit[], b: MdUnit[]): DiffResult {

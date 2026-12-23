@@ -105,7 +105,7 @@ export function fillBrushXml(c: Cur, ref: BinRef): string {
   const imgAlpha = type & 2 ? c.u8() : 0
   if (type & 1) {
     win = el("hc:winBrush", [["faceColor", color(winFace)], ["hatchColor", color(winHatch)],
-      ...(hatchStyle >= 0 ? [["hatchStyle", pick(HATCHES, hatchStyle)] as [string, string]] : []), ["alpha", winAlpha]])
+      ...(HATCHES[hatchStyle] ? [["hatchStyle", HATCHES[hatchStyle]] as [string, string]] : []), ["alpha", winAlpha]])
   }
   if (type & 4) {
     grad = el("hc:gradation", [...gradAttrs, ["stepCenter", stepCenter], ["alpha", gradAlpha]],
@@ -117,7 +117,8 @@ export function fillBrushXml(c: Cur, ref: BinRef): string {
   }
   return `<hc:fillBrush>${win}${grad}${img}</hc:fillBrush>`
 }
-const HATCHES = ["HORIZONTAL", "VERTICAL", "BACK_SLASH", "SLASH", "CROSS", "CROSS_DIAGONAL"] as const
+/** 무늬 값 2 는 "\\", 3 은 "/" 모양인데 HWPX 이름은 각각 SLASH·BACK_SLASH 다(한글 2024 가 바꿔 저장한 rhwp issue8978 fill-patterns-0-6). 6 부터는 무늬가 없다 */
+const HATCHES = ["HORIZONTAL", "VERTICAL", "SLASH", "BACK_SLASH", "CROSS", "CROSS_DIAGONAL"] as const
 
 function fontFaces(recs: Rec[], counts: number[]): string {
   let k = 0
@@ -247,15 +248,18 @@ function numbering(r: Rec, id: number): string {
   return el("hh:numbering", [["id", id], ["start", start]], inner)
 }
 
-function bullet(r: Rec, id: number): string {
+/** 글머리표 → hh:bullet. 그림 글머리표는 그림 정보를 hc:img 로(그림이 없으면 한글처럼 참조를 비운다) */
+export function bullet(r: Rec, id: number, ref: BinRef): string {
   const c = new Cur(r.data)
   const head = paraHeadAttrs(c)
   const ch = String.fromCharCode(c.u16())
   const imageId = c.i32()
-  // 체크 글자는 기록 끝 두 바이트 — 그림 글머리 정보가 4바이트인 24바이트 기록과 5바이트인 25바이트 기록이 있다
+  // 그림 글머리 정보(명암·밝기·효과·BinData id)는 5바이트고, 24바이트 기록만 id 가 한 바이트라 4바이트다
+  const image = Buffer.from(r.data.subarray(c.o, c.o + (r.data.length === 24 ? 4 : 5)))
+  // 체크 글자는 기록 끝 두 바이트. 23바이트 기록에는 없다
   const checked = r.data.length >= 24 ? r.data.readUInt16LE(r.data.length - 2) : 0
   let inner = el("hh:paraHead", [["level", 0], ...head])
-  if (imageId) inner = el("hc:img", []) + inner
+  if (imageId) inner = imgXml(new Cur(Buffer.concat([image, Buffer.alloc(5 - image.length)])), 0, ref) + inner
   // 체크 글자가 비었거나 공백이면 한글은 checkedChar 를 쓰지 않는다
   return el("hh:bullet", [["id", id], ["char", ch], ...(checked > 0x20 ? [["checkedChar", String.fromCharCode(checked)] as [string, string]] : []),
     ["useImage", imageId ? 1 : 0]], inner)
@@ -280,9 +284,9 @@ function paraPr(r: Rec, id: number): string {
     ? `<hp:switch><hp:case hp:required-namespace="http://www.hancom.co.kr/hwpml/2016/paragraph">${el("hh:heading", [["type", headType], ["idRef", headId], ["level", level]])}</hp:case>`
       + `<hp:default>${el("hh:heading", [["type", "NONE"], ["idRef", 0], ["level", 0]])}</hp:default></hp:switch>`
     : el("hh:heading", [["type", headType], ["idRef", headId], ["level", level]])
-  // HwpUnitChar 갈래는 값의 절반 — 반으로 안 나뉘는 홀수 값은 한글이 글자 단위(CHAR)로 적는다
+  // HwpUnitChar 갈래는 값의 절반 — 반으로 안 나뉘는 홀수 값 V 는 한글이 글자 단위(CHAR) (V − 1)/2 로 적는다(−1579 → −790)
   const margins = (div: number): string => {
-    const m = (tag: string, x: number): string => el(tag, [["value", div === 1 ? x : Math.trunc(x / div)], ["unit", div !== 1 && x % 2 ? "CHAR" : "HWPUNIT"]])
+    const m = (tag: string, x: number): string => el(tag, [["value", Math.floor(x / div)], ["unit", div !== 1 && x % 2 ? "CHAR" : "HWPUNIT"]])
     return "<hh:margin>" + m("hc:intent", indent) + m("hc:left", left) + m("hc:right", right) + m("hc:prev", prev) + m("hc:next", next) + "</hh:margin>"
   }
   const lineSpacing = (div: number): string => el("hh:lineSpacing", [["type", pick(LINE_SPACINGS, spType)],
@@ -443,7 +447,7 @@ export function headerXml(recs: Rec[], linkInfo: { path: string; pageInherit: nu
   refList += list("hh:charProperties", of(TAG.CHAR_SHAPE).map((r, i) => charPr(r, i)))
   refList += list("hh:tabProperties", of(TAG.TAB_DEF).map((r, i) => tabPr(r, i)))
   refList += list("hh:numberings", of(TAG.NUMBERING).map((r, i) => numbering(r, i + 1)))
-  refList += list("hh:bullets", of(TAG.BULLET).map((r, i) => bullet(r, i + 1)))
+  refList += list("hh:bullets", of(TAG.BULLET).map((r, i) => bullet(r, i + 1, ref)))
   refList += list("hh:paraProperties", of(TAG.PARA_SHAPE).flatMap((r, i) => (paraIds.indexOf(paraIds[i]) === i ? [paraPr(r, paraIds[i])] : [])))
   refList += list("hh:styles", of(TAG.STYLE).map((r, i) => style(r, i, paraIds)))
   refList += list("hh:memoProperties", of(TAG.MEMO_SHAPE).map((r, i) => memoPr(r, i + 1)))

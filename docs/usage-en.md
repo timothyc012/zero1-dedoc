@@ -89,7 +89,8 @@ if (result.success) {
 | `ocrLines` | `--ocr-lines` · `--ocr-lines-all` | built-in OCR lines (box, confidence) as `result.ocrLines` (PDF, images). `"all"` also lists lines dropped for low confidence with `dropped: true` — see [OCR lines and models](#ocr-lines-and-models) |
 | `ocrLineCandidates` | `--ocr-line-candidates <n>` | extends `ocrLines` — up to n (1–5) ranked readings from the recognizer per line as `candidates: [{ text, probability }]`. Used with `ocrLines` — see [OCR lines and models](#ocr-lines-and-models) |
 | `ocrChars` | `--ocr-chars [n]` | extends `ocrLines` — per-character confidence and box per line as `chars: [{ text, box, confidence }]`; with `n` (1–5), up to n alternatives per character as `alternatives`. Used with `ocrLines` — see [OCR lines and models](#ocr-lines-and-models) |
-| `pageImages` | `--page-images png\|webp` | returns the page the existing OCR path read, as `result.pageImages` (PDF, images). `true` / `"png"`: PNG, `"webp"`: lossless WebP. Works with `ocr: false` — see [OCR lines and models](#ocr-lines-and-models) |
+| `pageImages` | `--page-images png\|webp\|watermark-reduced` | returns page images as `result.pageImages` (PDF, images). `true` / `"png"`: PNG, `"webp"`: lossless WebP, `"watermark-reduced"`: PNG with watermarks lightened. Works with `ocr: false`. See [OCR lines and models](#ocr-lines-and-models) |
+| `ocrWatermark` | `--ocr-watermark` | experimental, off by default. Lightens watermarks in the full-page OCR input of scanned PDFs and images. It does not turn OCR on (`ocr: true` or `--ocr-mode on`). The original images and `pageImages` stay unchanged. Pale text and artwork can change too, so check important numbers against the original |
 | `ocrDet` · `ocrDetLongSide` | `--ocr-det` · `--ocr-det-long-side` | text detection model `"mobile"` (default), `"server"` (~88MB, downloaded on first use), `"medium"` (PP-OCRv6, ~62MB, downloaded on first use; for skewed, blurred or scanned input) or a local file `{path, sha256}`; detector input long side (32–4096, default 960) |
 | `ocrRec` · `ocrRecDict` | `--ocr-rec` · `--ocr-rec-dict` (+ `--ocr-*-sha256`) | recognition model — by default the default rec reads every page and clearly handwritten pages are re-read with the handwriting rec. `"printed"` (default rec only), `"handwriting"` (Korean handwriting rec for handwritten forms, ~15MB, downloaded on first use), `"auto"` (re-reads handwritten pages with a looser threshold) or a local file `{path, sha256}` (e.g. a fine-tuned rec); dictionary from a local file. Not loaded if the SHA-256 differs |
 | `formulaOcr` | `--formula-ocr` | PDF and image formula OCR (MFD+MFR, ~155MB models) — detected formulas as `$…$` / `$$…$$` (for images the OCR text at the formula is replaced) |
@@ -233,7 +234,7 @@ await markdownToHwpx(md, {
 
 ### Layout-preserving render
 
-Draws documents exactly as laid out, from the typesetting cache Hancom stores in HWPX (no Hancom on the server). Files without a cache (generated files) are typeset by the built-in reflow engine. Equation objects are not rendered yet.
+Draws documents exactly as laid out, from the typesetting cache Hancom stores in HWPX (no Hancom on the server). Files without a cache (generated files) are typeset by the built-in reflow engine. Equation objects are typeset (fractions, scripts, radicals, matrices) in the place of their stored box.
 
 ```typescript
 import { renderHwpxToSvg, renderDocument, extractRenderedRegions } from "kordoc"
@@ -326,6 +327,9 @@ await parse("printed-scan.pdf", { ocr: true, ocrRec: "printed" })               
   (deskewed or row-flattened when OCR did so); PDF pages are rendered at the OCR scale, including pages that were not OCR'd and with `ocr: false`.
   `"webp"` is lossless; without `sharp`, or for a page with a side over 16,383px, that page is PNG (check `mimeType`). Pages handled after 128MB in total or 1 billion raster pixels (1,000 pages)
   are left out with a `SKIPPED_IMAGE` warning — a PDF collects OCR'd pages first. Image input also carries the page in `images`, so pass `images: false` when the response gets large.
+- To get page images with watermarks lightened and no OCR, use `parse(buffer, { ocr: false, pageImages: "watermark-reduced" })` or `kordoc scan.pdf --ocr-mode off --page-images watermark-reduced --format json`.
+  To read the text, use `parse(buffer, { ocr: true, ocrWatermark: true })` or `kordoc scan.pdf --ocr-mode on --ocr-watermark`. The two options are independent: `pageImages: "png"` does not show the OCR correction.
+  A page is corrected only when its short side is at least 256px and it has up to 12 million pixels (24 million for pale colored diagonals in page images); otherwise its pixels stay as they are.
 - Local model files need an absolute path and a SHA-256; the engine reads the bytes, checks them and loads those bytes. A rec whose output classes are not dictionary + 2 is rejected.
   Built-in models (including `"server"` and `"handwriting"`) are cached under `~/.cache/kordoc/models/ppocr/` and never downloaded under `KORDOC_OFFLINE`. Automatic OCR (no `ocr` option) runs only when the selected model files are present.
 - `ocrRec: "handwriting"` is a public model fine-tuned from PP-OCRv5 korean rec on handwriting and government-form data ([korean-handwriting-rec](https://github.com/VerifiedIdiot/korean-handwriting-rec), Apache-2.0).
@@ -366,6 +370,9 @@ Empty input boxes (single-cell tables) also appear only in this extraction, as `
 When an empty cell keeps the color of a removed hint (gray, blue) but its label is black, HWPX output writes the new text in black.
 Added table rows (`<tr>` or `|` rows) clone the format and merges of a neighbouring data row, and changed rows only rewrite the cells of the original row in the same place (several records in a form's single empty row).
 
+New text takes its Markdown formatting: `**bold**`, `*italic*`, `~~strikethrough~~`, `<u>underline</u>`, `<sup>` and `<sub>`. `<br>` in a paragraph or cell is a line break. Text that was already there keeps its original formatting; an edit that changes only the formatting of existing text is not applied and is reported as skipped.
+You can also edit text and add or remove lines in cells that hold pictures or nested tables. The pictures and nested tables stay where they were, and an edit that moves them is reported as skipped.
+
 HWPX patches also apply added and deleted paragraphs (`--no-structure` turns this off). HWP 5.x patches skip them in place and also write a rewrite (`<output>.rewrite.hwpx`): the original converted to HWPX with its format intact, with these edits applied. A new paragraph clones the nearest original paragraph with the same item marker (□·ㅇ·-·※·1.·가.) and replaces only its text, so indent, font and weight match the neighbouring lines; a line whose marker changed is re-dressed in that marker's paragraph format. Deleted paragraphs are removed whole (paragraphs holding section definitions, objects or page breaks are emptied instead). Reordering blocks is not supported.
 
 To replace a picture, change only the path of its image line in the edited Markdown, including pictures inside table cells (`![image](new.png)`). The object's size, position and border stay and only the picture changes (HWPX and HWP 5.x; PNG, JPG, GIF, BMP).
@@ -376,7 +383,7 @@ To keep the original line positions in HWP 5.x, pass `--keep-lineseg` — the ne
 
 **Copying a template's format** — writing a new document in the look of a sample document uses the same path. Read the sample with `--keep-layout-tables`, keep the cover/approval tables, title, image lines, item markers, `**` emphasis and table notation, rewrite only the content, then run `patch sample.hwpx new.md -o new.hwpx`. `generate` re-lays the document in kordoc's own format, so the sample's logos, approval box and fonts do not carry over.
 
-4.18.8 preserves actual CRLF/CR/LF inside a single cell paragraph when editing the same number of nonempty lines. Blank lines, added/deleted lines, literal `<br>` and complex mappings remain unsupported. The CLI exits with code 2 when any edit is skipped.
+Edits that could not be applied are listed in `skipped` with a reason, and the CLI exits with code 2 when there is any.
 
 ## 💻 CLI
 

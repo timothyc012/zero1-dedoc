@@ -49,26 +49,27 @@ export function registerRenderTools(mcp: McpServer): void {
         const isHwp5 = resolved.toLowerCase().endsWith(".hwp")
         if (!isHwp5 && !pages && (format === "png" || format === "svg")) {
           // 종전 동작(HWPX·pages 미지정): 전 페이지 세로 스택 1장/1파일
-          const { renderHwpxToSvg } = await import("../render/index.js")
+          const { layoutHwpxStack } = await import("../render/svg-render.js")
           // reflow는 조판 캐시가 있으면 무시되므로 항상 켠다 — 한컴본·생성본 모두 커버
-          const result = await renderHwpxToSvg(buffer, { highlights, reflow: true, reflowMode: reflow_mode, password })
-          const summary = [
+          const result = await layoutHwpxStack(buffer, { highlights, reflow: true, reflowMode: reflow_mode, password })
+          // 그림 경고는 조립할 때 붙으므로 요약은 조립한 뒤에 쓴다
+          const summarize = () => [
             `렌더 완료: ${result.pageCount}페이지, ${Math.round(result.width)}x${Math.round(result.height)}pt (텍스트 ${result.stats.texts}·이미지 ${result.stats.images}·표 ${result.stats.tables})`,
             ...result.warnings.map(w => `⚠️ ${w}`),
           ]
           if (format === "svg") {
             await mkdir(dirname(outPath!), { recursive: true })
-            await writeOutputFile(outPath!, result.svg, "utf-8")
-            summary.push(`저장: ${outPath}`)
-            return { content: [{ type: "text", text: summary.join("\n") }] }
+            await writeOutputFile(outPath!, result.svg(), "utf-8")
+            return { content: [{ type: "text", text: [...summarize(), `저장: ${outPath}`].join("\n") }] }
           }
           const { rasterizeSvg } = await import("../render/rasterize.js")
           // 폭만 맞췄을 때의 배율(rasterizeSvg 와 같은 값): 쌓은 높이·크기 상한이 이보다 더 줄였는지 본다
           const full = Math.min((max_width_px ?? 1400) / result.width, 2)
           const illegible = (scale: number) => result.pageCount > 1 && scale < STACK_MIN_SCALE && scale < full * 0.99
           const raster = illegible(STACK_MAX_HEIGHT_PX / result.height) ? undefined
-            : await rasterizeSvg(result.svg, result.width, result.height, max_width_px ? { maxWidthPx: max_width_px } : undefined)
+            : await rasterizeSvg(result.raster(), result.width, result.height, max_width_px ? { maxWidthPx: max_width_px } : undefined)
           if (raster && !illegible(raster.scale)) {
+            const summary = summarize()
             for (const w of raster.warnings ?? []) summary.push(`⚠️ ${w}`)
             if (outPath) {
               await mkdir(dirname(outPath), { recursive: true })
@@ -89,7 +90,7 @@ export function registerRenderTools(mcp: McpServer): void {
         const MAX_PAGES = 8
         // 파일로 저장하지 않는 PNG·JPEG 는 응답에 담을 앞 8쪽만 래스터한다: 144쪽 문서 pages "1-200" 이 PNG 145장(11.2초)을 만들고 8장만 담았다
         const imageOnly = !outPath && (format === "png" || format === "jpeg")
-        const { renderDocument } = await import("../render/index.js")
+        const { renderDocument, assertSvgFilesSize } = await import("../render/index.js")
         const { scene, assets } = await renderDocument(buffer, { format, pages: imageOnly ? firstPages(pages ?? `1-${MAX_PAGES}`, MAX_PAGES) : pages, highlights, reflow: true, reflowMode: reflow_mode, maxWidthPx: max_width_px, password })
         const summary = [
           `렌더 완료: 문서 ${scene.pages.length}페이지 중 ${assets.filter(a => a.page !== undefined).length || 1}건 (텍스트 ${scene.stats.texts}·이미지 ${scene.stats.images}·표 ${scene.stats.tables}·도형 ${scene.stats.shapes})`,
@@ -100,6 +101,7 @@ export function registerRenderTools(mcp: McpServer): void {
         if (outPath) {
           const files = assets.map(a => a.page === undefined || assets.length === 1 ? outPath : suffixed(outPath, a.page))
           await assertNotInput(files, [resolved])
+          assertSvgFilesSize(assets)
           await mkdir(dirname(outPath), { recursive: true })
           for (const [i, a] of assets.entries()) {
             await writeOutputFile(files[i], a.data as Buffer | string)

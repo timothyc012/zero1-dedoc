@@ -534,18 +534,20 @@ const titleLike = (text: string): boolean => {
   const t = text.replace(MARKUP, "").trim()
   return !t.includes("\n") && [...t].length <= 40 && !SENTENCE_END.test(t)
 }
-/** 쪽 넘김 잇기로 이은 문단의 쪽 경계 (#136) — 키는 이은 블록의 bbox(PARA_LAST_LINE 과 같은 이유). head 는 뒤 쪽 몫 앞까지의 글,
- *  gap 은 그 사이 이음자 길이, tail 은 뒤 쪽 블록(쪽 번호·기하·모양만 쓴다). 세 쪽 넘게 이으면 앞에서부터 차례로 쌓인다 */
-const PAGE_BREAK_JOINS = new WeakMap<BoundingBox, { head: string; gap: number; tail: IRBlock }[]>()
+/** 쪽 넘김 잇기로 이은 문단의 쪽 경계 (#136). own 은 앞 쪽 몫의 글, joiner 는 그 뒤 이음자, tail 은 뒤 쪽 블록(글은 그 쪽 몫만 든다),
+ *  next 는 뒤 쪽 블록이 다시 다음 쪽과 이어진 경계다. 쪽마다 이은 글 전체를 들면 메모리가 쪽 수의 제곱으로 는다(1,500쪽에 2.4GB) */
+interface PageJoin { own: string; joiner: string; tail: IRBlock; next?: PageJoin }
+/** 키는 이은 블록의 bbox(PARA_LAST_LINE 과 같은 이유) */
+const PAGE_BREAK_JOINS = new WeakMap<BoundingBox, PageJoin>()
+/** 이은 뒤 글에서 판정에 쓰는 앞머리 길이. 첫 어절과 40자 제목꼴만 보므로 넉넉하다 */
+const JOIN_HEAD_CHARS = 2000
 
 /** Keep saved page boundaries in the same text coordinate space as character cleanup. */
 export function mapPageBreakText(block: IRBlock, transform: (text: string) => string): void {
   if (!block.text) return
-  const cuts = block.bbox && PAGE_BREAK_JOINS.get(block.bbox)
-  if (cuts) for (const cut of cuts) {
-    const head = transform(cut.head)
-    cut.gap = transform(cut.head + " ".repeat(cut.gap)).length - head.length
-    cut.head = head
+  for (let j = block.bbox && PAGE_BREAK_JOINS.get(block.bbox); j; j = j.next) {
+    j.own = transform(j.own)
+    j.joiner = transform(j.joiner)
   }
   block.text = transform(block.text)
 }
@@ -569,11 +571,19 @@ export function joinPageBreakWraps(blocks: IRBlock[], lex?: WrapLexicon): void {
     pageLeft.set(b.pageNumber, Math.min(pageLeft.get(b.pageNumber) ?? Infinity, b.bbox.x))
     pageParagraphs.set(b.pageNumber, (pageParagraphs.get(b.pageNumber) ?? 0) + 1)
   }
+  // 뒤에서부터 이으므로 글은 다 정한 뒤 한 번에 붙인다. 그때까지 블록의 글은 제 쪽 몫이다
+  const joins = new Map<IRBlock, PageJoin>()
+  const headText = (b: IRBlock): string => {
+    let t = b.text ?? ""
+    for (let j = joins.get(b); j && t.length < JOIN_HEAD_CHARS; j = j.next) t += j.joiner + j.tail.text
+    return t
+  }
   for (let i = blocks.length - 1; i > 0; i--) {
     // 앞 쪽 끝 문단과 다음 쪽 첫 문단 사이에 그 쪽 바닥 각주(번호로 여는 작은 글자 문단)가 끼면 건너뛰어 잇는다 — 각주는 이은 문단 뒤에 남는다
     // (일문 계약서 "…別途規定するものと" ⏎ [각주 1 この契約書のモデルは…] ⏎ "する。")
-    const note = i >= 2 && footnoteBetween(blocks[i - 2], blocks[i - 1], blocks[i], lex) ? blocks[i - 1] : null
-    const a = note ? blocks[i - 2] : blocks[i - 1], b = blocks[i]
+    const b = blocks[i], next = headText(b)
+    const note = i >= 2 && footnoteBetween(blocks[i - 2], blocks[i - 1], b, next, lex) ? blocks[i - 1] : null
+    const a = note ? blocks[i - 2] : blocks[i - 1]
     if (!a.pageNumber || b.pageNumber !== a.pageNumber + 1 || !a.text || !b.text) continue
     if ((a.type !== "paragraph" && a.type !== "list") || b.type !== "paragraph") continue
     const last = a.bbox && PARA_LAST_LINE.get(a.bbox), fs = last ? last.fontSize : 0
@@ -589,7 +599,7 @@ export function joinPageBreakWraps(blocks: IRBlock[], lex?: WrapLexicon): void {
     //   시작한 4곳은 같은 문단 3
     // · 글자 크기(정수 반올림)가 다른 짧은 제목꼴 블록은 제목·캡션. 크기만 다른 블록 34곳 중 같은 문단 24(긴 본문 — 쪽마다 반올림
     //   크기가 13·12 로 흔들리는 문서)라 크기만으로는 가르지 않는다
-    const at = pageBoundaryText(a.text), bt = pageBoundaryText(b.text)
+    const at = pageBoundaryText(a.text), bt = pageBoundaryText(next)
     if (startsNewItem(at, bt) || PAGE_REF_TAIL.test(at) || PAGE_ITEM_HEAD.test(bt)) continue
     if (PAGE_HEAD_MARK.test(bt) && !(/^[\u25a0-\u25ff]/.test(bt) && a.text.includes(bt[0]))) continue
     const firstLeft = b.bbox && PARA_FIRST_LEFT.get(b.bbox)
@@ -608,11 +618,10 @@ export function joinPageBreakWraps(blocks: IRBlock[], lex?: WrapLexicon): void {
     if (/\t/.test(a.text.slice(a.text.lastIndexOf("\n") + 1).replace(/^\S{1,8}\t/, "")) && titleLike(bt.trim().split("\n")[0])) continue
     // 앞 쪽 끝줄 끝 아이템 뒤에 공백 글리프가 찍혔으면 어절 경계다 — 같은 쪽 줄 잇기(pushLineParagraphs)와 같은 거부 (markTrailingSpaceGlyphs)
     const joined = wrapJoiner(at, bt, lex, true, last.spaceAfter === false)
-    const head = a.text, joiner = joined === "" && last.spaceAfter ? " " : joined
-    a.text += joiner + b.text
-    // b 가 이미 다음 쪽과 이어졌으면 그 경계는 a 글 안에서 head + 이음자만큼 뒤로 밀린다
-    const later = (b.bbox && PAGE_BREAK_JOINS.get(b.bbox)) || []
-    PAGE_BREAK_JOINS.set(a.bbox!, [{ head, gap: joiner.length, tail: b }, ...later.map(c => ({ ...c, head: head + joiner + c.head }))])
+    const join: PageJoin = { own: a.text, joiner: joined === "" && last.spaceAfter ? " " : joined, tail: b, next: joins.get(b) }
+    joins.delete(b)
+    joins.set(a, join)
+    PAGE_BREAK_JOINS.set(a.bbox!, join)
     const bl = b.bbox && PARA_LAST_LINE.get(b.bbox)
     if (bl) PARA_LAST_LINE.set(a.bbox!, bl)
     else PARA_LAST_LINE.delete(a.bbox!)
@@ -620,10 +629,15 @@ export function joinPageBreakWraps(blocks: IRBlock[], lex?: WrapLexicon): void {
     // 건너뛴 각주는 b 를 빼고 나면 이은 문단 바로 뒤에 남는다 — 다음 차례는 a 와 그 앞 블록
     if (note) i--
   }
+  for (const [b, first] of joins) {
+    const parts = [first.own]
+    for (let j: PageJoin | undefined = first; j; j = j.next) parts.push(j.joiner, j.tail.text!)
+    b.text = parts.join("")
+  }
 }
 
-/** a(앞 쪽 끝 문단)와 b(다음 쪽 첫 문단) 사이의 f 가 a 쪽 바닥 각주인가 — 같은 쪽·a 보다 아래·더 작은 글자·각주 번호("1 "·"*"·"※")로 연다 */
-function footnoteBetween(a: IRBlock, f: IRBlock, b: IRBlock, lex?: WrapLexicon): boolean {
+/** a(앞 쪽 끝 문단)와 b(다음 쪽 첫 문단, 글 앞머리 next) 사이의 f 가 a 쪽 바닥 각주인가. 같은 쪽·a 보다 아래·더 작은 글자이고 각주 번호("1 "·"*"·"※")로 연다 */
+function footnoteBetween(a: IRBlock, f: IRBlock, b: IRBlock, next: string, lex?: WrapLexicon): boolean {
   if (f.type !== "paragraph" || !f.text || !a.pageNumber || f.pageNumber !== a.pageNumber || b.pageNumber !== a.pageNumber + 1) return false
   const afs = a.style?.fontSize ?? 0, ffs = f.style?.fontSize ?? 0
   if (!afs || !ffs || ffs > afs * 0.95 || !a.bbox || !f.bbox || f.bbox.y + f.bbox.height > a.bbox.y + 1) return false
@@ -633,7 +647,7 @@ function footnoteBetween(a: IRBlock, f: IRBlock, b: IRBlock, lex?: WrapLexicon):
   const at = a.text?.replace(MARKUP, "").trimEnd() ?? ""
   if (SENTENCE_END.test(at) || !/^(?:\d{1,2}\)?\s|\*|※)/.test(f.text.replace(MARKUP, "").trimStart())) return false
   if (!/[가-힣]/.test(at)) return true
-  const bt = b.text?.replace(MARKUP, "").trimStart() ?? ""
+  const bt = next.replace(MARKUP, "").trimStart()
   return /[가-힣]$/.test(at) && /^[가-힣]/.test(bt) && wrapJoiner(at, bt, lex) === ""
 }
 
@@ -644,19 +658,19 @@ function footnoteBetween(a: IRBlock, f: IRBlock, b: IRBlock, lex?: WrapLexicon):
  */
 export function splitPageBreakWraps(blocks: IRBlock[]): IRBlock[] {
   const splitText = (b: IRBlock): IRBlock[] => {
-    const cuts = b.bbox && PAGE_BREAK_JOINS.get(b.bbox)
     const text = b.text
-    if (!cuts || !text) return [b]
+    if (!b.bbox || !text) return [b]
     const out: IRBlock[] = []
-    let from = 0, cur = b
-    for (const c of cuts) {
-      if (c.head.length < from || !text.startsWith(c.head)) break
-      out.push({ ...cur, text: text.slice(from, c.head.length) })
-      from = c.head.length + c.gap
-      cur = c.tail
+    let from = 0, cur = b, joiner = ""
+    for (let j = PAGE_BREAK_JOINS.get(b.bbox); j; j = j.next) {
+      if (!text.startsWith(joiner + j.own, from)) break
+      from += joiner.length
+      out.push({ ...cur, text: text.slice(from, from += j.own.length) })
+      joiner = j.joiner
+      cur = j.tail
     }
     if (!out.length) return [b]
-    out.push({ ...cur, text: text.slice(from) })
+    out.push({ ...cur, text: text.slice(from + joiner.length) })
     return out
   }
   return blocks.flatMap(b => {

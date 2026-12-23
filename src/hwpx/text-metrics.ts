@@ -17,17 +17,8 @@
  * 이 테이블로 근사한다(오차 수 % 이내 — 공문서 본문은 어차피 함초롬바탕 관행).
  */
 
-import { HANCOM_FALLBACK_W, fontWidthFn, hasFontMetrics, isHalfwidthForm } from "./font-metrics.js"
-
-/** ASCII 0x20~0x7E advance (em×1000). 0x20은 useFontSpace=1일 때의 글꼴값(300) */
-const ASCII_W = [
-  300, 320, 320, 610, 610, 830, 724, 320, 320, 320, 550, 550, 320, 550, 320, 550, // 0x20-0x2F
-  550, 550, 550, 550, 550, 550, 550, 550, 550, 550, 320, 320, 550, 550, 550, 550, // 0x30-0x3F
-  830, 706, 605, 685, 719, 627, 617, 683, 734, 305, 315, 660, 605, 839, 734, 732, // 0x40-0x4F
-  603, 705, 660, 627, 664, 731, 706, 910, 705, 705, 626, 320, 550, 320, 550, 550, // 0x50-0x5F
-  320, 569, 597, 552, 597, 536, 356, 562, 635, 287, 288, 582, 287, 907, 635, 588, // 0x60-0x6F
-  597, 579, 478, 496, 356, 635, 563, 720, 542, 543, 486, 320, 320, 320, 550, 0,   // 0x70-0x7E(+DEL)
-]
+import { HANCOM_FALLBACK_W, HCR_ASCII, fontSpaceEm, fontWidthFn, hasFontMetrics, isHalfwidthForm, latinBase } from "./font-metrics.js"
+import { nameTable } from "../shared/name-table.js"
 
 /** 개별 실측 예외 기호 (em×1000) */
 const SYM_W: Record<number, number> = {
@@ -38,12 +29,12 @@ const SYM_W: Record<number, number> = {
   0x203b: 770, 0x20ac: 656, 0x261c: 1012, 0x261e: 1012,
   0x274d: 970, // ❍ 2단계 부호(일부 중앙부처) — 미실측, ○ 와 같은 전각으로 둔다
   // 한컴 PDF 임베드 HCRBatang /W 실측 — 종전 기본값 550 으로 떨어지던 기호
-  0x2bc: 164, 0x2022: 399, 0x2023: 369, 0x2024: 289, 0x2027: 289,
+  0x2bc: 164, 0x2022: 399, 0x2023: 369, 0x2024: 289, 0x2027: 289, 0x205d: 291,
 }
 
 /** 코드포인트의 advance(em×1000). 미상 문자는 CJK권 970 / 라틴권 550 폴백 */
 export function charWidthEm1000(cp: number): number {
-  if (cp >= 0x20 && cp <= 0x7e) return ASCII_W[cp - 0x20]
+  if (cp >= 0x20 && cp <= 0x7e) return HCR_ASCII[cp - 0x20]
   const sym = SYM_W[cp]
   if (sym !== undefined) return sym
   if (isHalfwidthForm(cp)) return 500 // 반각 형태 ｢ ｣ ･
@@ -59,10 +50,13 @@ export function charWidthEm1000(cp: number): number {
   if (cp >= 0x25a0 && cp <= 0x26ff) return 970 // 도형 □○◆★
   if (cp >= 0x3200 && cp <= 0x33ff) return 970 // 괄호한글 ㉮·단위 ㎡㎏
   if (cp >= 0xff01 && cp <= 0xff60) return 970 // 전각형 ！～
-  // 기술 기호 ⌜⌟·상자 선 ━│┌·딩뱃 ❶➊➀ 는 전각(한컴 PDF HCRBatang 실측 970), 한컴 사용자 기호(보충 사용 영역)는 반각 몫 485
-  if ((cp >= 0x2300 && cp <= 0x23ff) || (cp >= 0x2500 && cp <= 0x259f) || (cp >= 0x2700 && cp <= 0x27bf)) return 970
+  // 기술 기호 ⌜⌟·상자 선 ━│┌·딩뱃 ❶➊➀·수학 기호 ⟨⦁⨀ 는 전각(한컴 PDF HCRBatang 실측 970), 한컴 사용자 기호(보충 사용 영역)는 반각 몫 485
+  if ((cp >= 0x2300 && cp <= 0x23ff) || (cp >= 0x2500 && cp <= 0x259f) || (cp >= 0x2700 && cp <= 0x2aff)) return 970
   if (cp >= 0xf0000) return 485
-  return cp >= 0x2e80 ? 970 : 550
+  // 기호 글꼴 자리는 함초롬에도 글자가 없어 다른 글꼴처럼 Wingdings 로 찍힌다(한컴 PDF 4문서: 함초롬바탕 글의 U+F09F 54자 0.457em)
+  if (cp >= 0xf020 && cp <= 0xf0ff) return HANCOM_FALLBACK_W[cp] ?? 970
+  const base = latinBase(cp)
+  return base !== undefined ? HCR_ASCII[base - 0x20] : cp >= 0x2e80 ? 970 : 550
 }
 
 /** 폭 없는 문자 — 폭 없는 공백·연결자(U+200B~200D·2060·FEFF)와 결합 부호(U+0300~036F). 어느 글꼴로 재든 0(한컴 PDF 실측 0) */
@@ -82,7 +76,7 @@ export const SPACE_EM_FONT = 300
  * (bench/verify-linebreak.mjs seoul 코퍼스 실측: fixedPitch 테이블로 74/75 일치. 한컴 저장본 HFT 명조 문단 1,782개 중 1,776개·고딕 89개 중 83개 일치).
  */
 const FIXED_PITCH_FACES = /^(굴림체|돋움체|바탕체|궁서체|명조|고딕)$/
-export type FaceClass = "hcr" | "fixedPitch" | "gothic" | "cjk" | `font:${string}`
+export type FaceClass = "hcr" | "fixedPitch" | "gothic" | `font:${string}`
 
 /**
  * HWP 글꼴명 → 폭 테이블 클래스. 미상/미지정은 hcr (기존 동작 불변).
@@ -100,35 +94,82 @@ export function faceClassOf(face: string | null | undefined): FaceClass {
  * 같은 글자 반복 문단 323개가 모두 50 에서만 맞는다 — 46 이면 55개가 한 글자씩 더 든다),
  * 굵은 글꼴이 있는 바탕·맑은 고딕·함초롬·휴먼명조 등은 더하면 나빠진다. 휴먼명조도 글꼴 항목이 HFT(fontface font type="HFT")면 굵은 글꼴이
  * 없어 넓힌다(TTF 휴먼명조와 HFT 휴먼명조를 함께 쓰는 문서 27개: 휴먼명조 문단 줄 시작 일치 88.9% → 91.5%).
- * HFT 항목의 #세나루·강낭콩(HWP 3 문서 영문·제목 글꼴)·HCI Tulip·신명 태고딕도 넓힌다(두 줄 이상 문단 +16·+2·+4).
+ * HFT 항목의 #세나루·강낭콩(HWP 3 문서 영문·제목 글꼴)·HCI Tulip·신명 계열도 넓힌다(두 줄 이상 문단 +16·+2·신명 태고딕 +4. 한컴 PDF 의 진하게
+ * 글자 폭: 신명 순명조 rhwp issue9087, 신명 신그래픽 exam_math, 신명 세고딕 issue9698, 신명 견명조 1490000-201600081 모두 +0.05em).
  * 휴먼 계열(휴먼고딕 등)도 휴먼명조처럼 HFT 항목일 때만 넓힌다 — TTF 휴먼고딕은 굵은 글꼴이 있다(보도자료 휴먼고딕 TTF 진하게 문단 +6)
  * 한양 계열도 HFT 항목일 때만 — TTF 한양해서(HYhaeseo)는 넓히지 않는다(한글 2022 재조판: 시험지 굵은 한양해서 줄)
  */
 export function syntheticBoldEm(face: string | null | undefined, hft = false): number {
   if (!face) return 0
   const f = face.trim()
-  return /^(명조|고딕|필기)$/.test(f) || (hft && (/^(한양|휴먼)/.test(f) || /^(#세나루|강낭콩|HCI Tulip|신명 태고딕)$/.test(f))) ? 50 : 0
+  return /^(명조|고딕|필기)$/.test(f) || (hft && (/^(한양|휴먼|신명 )/.test(f) || /^(#세나루|강낭콩|HCI Tulip)$/.test(f))) ? 50 : 0
 }
 
 /** 한컴 글꼴의 영문 이름 → 한글 이름(같은 글꼴). 한컴 PDF 에 같은 이름으로 박히고 폭도 같다(Haansoft Batang 괄호 0.5em = 한컴바탕) */
-const REFLOW_FACE_ALIAS: Record<string, string> = {
+const REFLOW_FACE_ALIAS: Record<string, string> = nameTable({
   "Haansoft Batang": "한컴바탕", "Haansoft Dotum": "한컴돋움", "HCR Batang": "함초롬바탕", "HCR Dotum": "함초롬돋움",
-}
+  // 같은 글꼴의 영문 이름(rhwp k-water-rfp-2024 13쪽: 가운뎃점이 1em 인데 0.32em 으로 재어 뒤 글자가 덮었다). "Batang"·"Dotum"·"Gulim" 은
+  // 영문 이름으로 저장된 줄에 따로 맞춘 표가 있다
+  "HYHeadLine-Medium": "HY헤드라인M", "HYHeadLine M": "HY헤드라인M", "HYGothic-Extra": "HY견고딕", "HYGothic-Medium": "HY중고딕", "HYMyeongJo-Extra": "HY견명조",
+  "Malgun Gothic": "맑은 고딕", "BatangChe": "바탕체", "DotumChe": "돋움체", "GulimChe": "굴림체", "Gungsuh": "궁서", "GungsuhChe": "궁서체",
+  // 새굴림의 글자 폭은 굴림과 같다(rhwp 156086935_none_image_fill 등 한컴 PDF /W 135자)
+  "새굴림": "굴림", "New Gulim": "굴림",
+  "NanumGothic": "나눔고딕", "NanumMyeongjo": "나눔명조", "나눔명조 ExtraBold": "나눔명조",
+  // 한글 폭은 굵기마다 같고 영문만 평균 0.02~0.035em 다르다
+  "나눔스퀘어 Bold": "나눔스퀘어", "나눔스퀘어 ExtraBold": "나눔스퀘어", "Pretendard Medium": "Pretendard",
+  // 두 글꼴은 폭이 같다(rhwp cheonan-waste-plan 의 150문단에서 줄 시작이 모두 맞는 것: 한컴바탕 폭 10, 가는각진제목체 폭 136)
+  "가는둥근제목체": "가는각진제목체",
+})
 
 /**
- * reflow(조판 캐시 없는 문단) 폭 클래스 — 실측 폭표·고정폭은 faceClassOf 와 같고, 폭표 없는 한글 글꼴은 'cjk'(한글 1em).
- * 함초롬만 함초롬 폭으로 둔다. 한컴 저장본 두 줄 이상 문단 22,577개 대조: 줄 시작 전부 일치 39.4% → 49.8%(이 클래스만)
+ * reflow(조판 캐시 없는 문단) 폭 클래스: 실측 폭표와 고정폭은 faceClassOf 와 같고, 함초롬만 함초롬 폭으로 둔다.
+ * 폭표 없는 글꼴은 한컴바탕이다. 글꼴이 없는 PC 의 한컴은 한컴바탕으로 줄을 짜고 찍는다(한컴 저장본: -윤명조120 문단 491개,
+ * 산돌명조 L 210개, 문체부 바탕체 42개, -소망M 89개의 줄 시작이 모두 맞는다)
  */
 export function faceClassForReflow(face: string | null | undefined): FaceClass {
   face = face && (REFLOW_FACE_ALIAS[face.trim()] ?? face)
   const c = faceClassOf(face)
-  if (c !== "hcr" || !face || /^함초롬/.test(face.trim())) return c
-  return "cjk"
+  return c !== "hcr" || !face || /^함초롬/.test(face.trim()) ? c : "font:한컴바탕"
 }
 
-/** 래스터 글 폭 맞춤(rasterize fitTextLength) 폭 클래스: 영문 이름은 한글 이름 폭표로, 폭표 없는 글꼴은 한컴 기본(hcr) 그대로 */
+/** 쪽 SVG 의 font-family 첫 이름(영문 시스템 이름, head-styles FONT_ALIASES) → 폭표의 한글 이름 */
+const RASTER_FACE_ALIAS: Record<string, string> = nameTable({
+  ...REFLOW_FACE_ALIAS, "Batang": "바탕", "Dotum": "돋움", "Gulim": "굴림",
+  "Malgun Gothic Semilight": "맑은 고딕 Semilight",
+})
+
+/** 글자를 찍는 폭의 글꼴. 저장된 줄로 조판 폭을 아는 이 글꼴들도 한컴 PDF 는 모두 글꼴이 없는 PC 에서 만들어 한컴바탕으로 찍혔다
+ *  (rhwp cheonan-waste-plan 24~27쪽의 가는둥근제목체: 따옴표 0.27em·괄호 0.5em·숫자 0.583em) */
+export const drawnFace = (face: string | null | undefined): string | null | undefined => (/^\s*(가는둥근제목체|나눔명조|NanumMyeongjo|나눔스퀘어|Pretendard)/.test(face ?? "") ? "한컴바탕" : face)
+
+/**
+ * 래스터 글 폭 맞춤(rasterize fitTextLength) 폭 클래스: 조판(faceClassForReflow)과 같은 폭표다. font-family 첫 이름이 영문 시스템 이름이라
+ * 한글 이름 폭표로 바꿔 찾는다("Batang" 은 다른 표라 숫자 1 이 0.87em 으로 잡혀 "1 4,626" 처럼 벌어졌다. 코리아 보도자료 156782376 1쪽).
+ * 쪽 SVG 의 글자 자리(render/reflow-glyph drawnWidth)도 이 폭이다
+ */
 export function faceClassForRaster(face: string | null | undefined): FaceClass {
-  return faceClassOf(face && (REFLOW_FACE_ALIAS[face.trim()] ?? face))
+  face = drawnFace(face)
+  return faceClassForReflow(face && (RASTER_FACE_ALIAS[face.trim()] ?? face))
+}
+
+/** font-family 목록의 첫 글꼴 이름(따옴표를 벗긴 것) */
+export const firstFamily = (list: string | null | undefined): string | undefined => list?.split(",")[0].trim().replace(/^['"]|['"]$/g, "")
+
+/** 글꼴의 빈칸 폭(em×1000). 영문 이름은 같은 글꼴의 한글 이름으로 찾는다. 모르는 글꼴은 undefined */
+export function fontSpaceOf(face: string | null | undefined): number | undefined {
+  const f = face ? RASTER_FACE_ALIAS[face.trim()] ?? face.trim() : ""
+  return fontSpaceEm(f) ?? (FIXED_PITCH_FACES.test(f) ? 500 : undefined)
+}
+
+/** 글에 그대로 든 U+00A0 의 폭(em×1000). 한컴은 이것을 글자로 찍는다(짝 PDF 22편): 함초롬 0.3em·맑은 고딕 0.352em 은 제 빈칸 폭이고 바탕·돋움·
+ *  굴림·궁서·한컴바탕은 반각이다. 이 글자가 없는 글꼴은 한컴바탕으로 찍어 역시 반각이다 */
+export const nbspEm = (face: string | null | undefined): number => (/^(함초롬|HCR |맑은 고딕|Malgun Gothic|Times New Roman$|Arial$)/.test(face ?? "") ? fontSpaceOf(face) : undefined) ?? 500
+
+/** 쪽 SVG 글꼴(font-family 첫 이름) 파일의 빈칸 폭(em×1000): 브라우저가 빈칸에 주는 폭. 한컴 조판의 빈칸(대개 0.5em)과의 차이는 word-spacing 으로
+ *  적는다. 모르는 글꼴과 drawnFace 의 글꼴은 1/3em(HY·한컴·굴림·궁서 등 설치 글꼴 대부분이 333). HFT 이름도 그렇다: 한컴 안에만 있는 글꼴이라 뒤에 적은
+ *  HY 글꼴로 그려진다 */
+export function fontBlankEm(face: string | null | undefined): number {
+  return (/^(#|한양(?!해서)|신명 |(명조|고딕)$)/.test(face ?? "") || drawnFace(face) !== face ? undefined : fontSpaceOf(face)) ?? 1000 / 3
 }
 
 /**
@@ -162,19 +203,14 @@ function gothicWidthEm1000(cp: number): number {
   return 500
 }
 
-/** 폭표 없는 한글 글꼴 advance(em×1000) — 자모·한글·한자·전각 기호(U+1100 이후)는 1em, 그 아래(ASCII·라틴)는 함초롬 폭.
- *  실측 한글 글꼴(바탕·돋움·한양신명조·HY신명조·한컴바탕 …)의 음절 폭은 1em 이고 함초롬 계열만 0.97em 이다 */
-function cjkWidthEm1000(cp: number): number {
-  return isHalfwidthForm(cp) ? 500 : cp >= 0x1100 ? 1000 : charWidthEm1000(cp)
-}
-
 /** 고정폭 글꼴 advance(em×1000) — ASCII 반각 500, 그 외 전각 1000 */
 function fixedPitchWidthEm1000(cp: number): number {
   return cp < 0x80 || isHalfwidthForm(cp) ? 500 : 1000
 }
 
-/** 보충 사용자 영역에서 전각으로 조판되는 한컴 기호 — U+F0000~F02FB·U+F035F~F03F4(글머리 동그라미 숫자·가운데점 등), 그 밖은 반각 */
-const isPuaFull = (cp: number): boolean => cp <= 0xf02fb || (cp >= 0xf035f && cp <= 0xf03f4)
+/** 보충 사용자 영역에서 전각으로 조판되는 한컴 기호: U+F0000~F02FB·U+F035F~F03F4(글머리 동그라미 숫자·가운데점 등)·U+F0850~F0853(따옴표,
+ *  한컴 PDF: 156775878 2쪽 15pt 88% 글의 따옴표 13.2pt), 그 밖은 반각 */
+const isPuaFull = (cp: number): boolean => cp <= 0xf02fb || (cp >= 0xf035f && cp <= 0xf03f4) || (cp >= 0xf0850 && cp <= 0xf0853)
 
 /** 폭 클래스 → advance 함수. `font:이름` 은 실측 폭표(없는 글꼴명이면 gothic 근사) */
 function widthFnOf(faceClass: FaceClass | undefined, fallback = true): (cp: number) => number {
@@ -186,18 +222,15 @@ function widthFnOf(faceClass: FaceClass | undefined, fallback = true): (cp: numb
   // 딩뱃 원문자 ❶~➓(U+2776~2793)는 함초롬 글꼴(970)·한컴바탕에만 있다 — 다른 글꼴은 한컴바탕으로 대체돼 1em
   // (한컴 PDF: 한컴 윤고딕 230 문단의 ➌ 이 Haansoft Batang 15pt 로 15.0pt)
   const hcr = faceClass === "hcr" || faceClass === "font:함초롬돋움" || faceClass === "font:함초롬바탕"
-  // 기호 사설 영역의 U+F0A0(워드 기호 글꼴의 묶음 빈칸)은 그 글꼴의 빈칸 폭 — 한컴 PDF: 함초롬바탕 14pt 자간 −8 칸 글 안의 U+F0A0 이
-  // U+00A0 로 3.96pt(= 0.3em 빈칸 388 + 격자). 1em 으로 재면 한 줄 칸 글이 두 줄로 꺾였다
-  const f = (cp: number): number => (cp >= 0xf0000 ? (isPuaFull(cp) ? 1000 : 500) : cp === 0xf0a0 ? base(0x20) : !hcr && cp >= 0x2776 && cp <= 0x2793 ? 1000 : base(cp))
-  // 실측 폭표 없는 reflow 근사 클래스(고정폭·한글 1em)도 글꼴에 없는 글자는 한컴바탕 대체 폭 — 함초롬(hcr)은 그 글자를 가진다
-  if (fallback && (faceClass === "fixedPitch" || faceClass === "cjk")) return cp => (isZeroWidthCp(cp) ? 0 : HANCOM_FALLBACK_W[cp] ?? f(cp))
+  const f = (cp: number): number => (cp >= 0xf0000 ? (isPuaFull(cp) ? 1000 : 500) : !hcr && cp >= 0x2776 && cp <= 0x2793 ? 1000 : base(cp))
+  // 고정폭 클래스도 글꼴에 없는 글자는 한컴바탕 대체 폭이다. 함초롬(hcr)은 그 글자를 가진다
+  if (fallback && faceClass === "fixedPitch") return cp => (isZeroWidthCp(cp) ? 0 : HANCOM_FALLBACK_W[cp] ?? f(cp))
   return cp => (isZeroWidthCp(cp) ? 0 : f(cp))
 }
 
 function baseWidthFnOf(faceClass: FaceClass | undefined, fallback = true): (cp: number) => number {
   if (faceClass === "fixedPitch") return fixedPitchWidthEm1000
   if (faceClass === "gothic") return cp => (isHalfwidthForm(cp) ? 500 : gothicWidthEm1000(cp))
-  if (faceClass === "cjk") return cjkWidthEm1000
   if (faceClass?.startsWith("font:")) {
     const face = faceClass.slice(5)
     return fontWidthFn(face, fallback) ?? gothicWidthEm1000
@@ -319,7 +352,27 @@ export function prepareWrap(text: string, mode: WrapMode, opts?: MeasureOptions)
   return { units: splitWrapUnits(text, mode), advances, steps }
 }
 
+/** 소프트 하이픈 컨트롤(hp:hypen) 자리. reflow 가 비문자로 넣는다. 글로 적힌 U+00AD 는 한컴이 보이는 글자로 그리고 재므로 이것과 다르다 */
+export const SOFT_HYPHEN_MARK = "\ufdd4"
+
+/** 소프트 하이픈 자리 바로 뒤에서 단위를 끊는다(그 자리가 낱말 안 줄 나눔 자리다). 혼자 남은 자리 표지는 앞 단위 끝에 붙인다 */
+function splitAtSoftHyphens(units: string[]): string[] {
+  const out: string[] = []
+  for (const u of units) {
+    for (const part of u.split(/(?<=\ufdd4)/u)) {
+      if (part === SOFT_HYPHEN_MARK && out.length && !/[ \u2005\ufdd4]$/.test(out[out.length - 1])) out[out.length - 1] += part
+      else out.push(part)
+    }
+  }
+  return out
+}
+
 function splitWrapUnits(text: string, mode: WrapMode, latinBreak = false): string[] {
+  const units = splitWrapUnitsRaw(text, mode, latinBreak)
+  return text.includes(SOFT_HYPHEN_MARK) ? splitAtSoftHyphens(units) : units
+}
+
+function splitWrapUnitsRaw(text: string, mode: WrapMode, latinBreak = false): string[] {
   // 영문 단어 끊기(breakLatinWord="BREAK_WORD" — 영문은 이름 그대로): 영문 글자도 한 글자씩 끊는다
   // 글자 단위에서 폭 없는 컨트롤(U+2060 — 하이퍼링크 필드 시작 등)은 뒤 글자와 한 단위 — 한컴은 그 컨트롤을 다음 줄 머리에 둔다
   // (한컴 저장 lineseg: 각주 끝 " " 뒤 하이퍼링크 URL 의 줄 시작이 필드 시작 컨트롤 자리. 두 줄 이상 문단 +32)
@@ -542,8 +595,14 @@ export function simulateWrap(
     if (u === "\u3000" && !empty() && lineW + rangeW(pos, pos + 1) - lastSp(pos, pos + 1) > cap()) { lineW += rangeW(pos, pos + 1); placed++; pos += u.length; continue }
     if (lineEnded) breakAt(pos, 0)
     const w = rangeW(pos, pos + u.length)
-    if (lineW + w - lastSp(pos, pos + u.length) <= cap()) {
-      lineW += w
+    // 소프트 하이픈 자리로 끝나는 단위: 그 자리에서 줄을 나누면 줄 끝에 "-" 가 서니 그 몫(자리 표지 폭)까지 들어야 놓고, 줄 가운데선 폭 0 이다
+    const hy = u.endsWith(SOFT_HYPHEN_MARK) ? charWAt(pos + u.length - 1, SOFT_HYPHEN_MARK) : 0
+    // 소프트 하이픈으로 나뉜 영문 낱말의 끝 조각도 "-" 몫이 남아야 놓는다(issue7993 한컴 2020 PDF: "… Verwaltungsgerichts-" / "ordnung …",
+    // 끝 조각까지 놓은 줄 자연 폭 47928 은 줄 폭 48188 안인데 다음 줄로 갔다. "-" 832 를 더하면 넘친다). 근거는 합성 견본 한 줄이다(그 문서 나머지 37줄과는
+    // 어긋나지 않는다). 한글 글자 단위 줄은 근거가 없어 그대로 둔다
+    const tailHy = !hy && pos > 0 && text[pos - 1] === SOFT_HYPHEN_MARK && /^[\x21-\x7e\u00a1-\u024f\u2018-\u201f]/.test(u) ? charWAt(pos - 1, SOFT_HYPHEN_MARK) : 0
+    if (lineW + w + tailHy - lastSp(pos, pos + u.length) <= cap()) {
+      lineW += w - hy
       realSeen = true
       placed++
       pos += u.length
@@ -567,6 +626,7 @@ export function simulateWrap(
       continue
     }
     breakBefore(pos, w)
+    lineW -= hy
     placed++
     pos += u.length
   }
