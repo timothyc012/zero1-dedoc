@@ -7,7 +7,7 @@
  * 보통 HWPX 를 쓴다.
  */
 
-import { openHwp5Container, readHwp5DocInfoRecords, readHwp5SectionStreams, readHwp5SectionRecords, readHwp5BinData, sectionLimitWarning, collectSections, type Hwp5Container } from "../parser.js"
+import { joinedSections, openHwp5Container, readHwp5DocInfoRecords, readHwp5SectionStreams, readHwp5SectionRecords, readHwp5BinData, sectionLimitWarning, collectSections, type Hwp5Container } from "../parser.js"
 import { decompressStream, readRecords, FLAG_TRACK_CHANGES, TAG_SHAPE_COMPONENT_PICTURE } from "../record.js"
 import { isHwp5TableCtrl } from "../table-ids.js"
 import { zipHwpxParts, type HwpxPart } from "./zip-out.js"
@@ -18,7 +18,7 @@ import type { ConvertContext } from "./controls.js"
 import { VERSION, KordocError } from "../../utils.js"
 import type { ParseWarning } from "../../types.js"
 import { oleChartXml } from "../ole-chart.js"
-import { binDataUpTo, binPackedSize } from "../images.js"
+import { binPackedSize, packedBin } from "../images.js"
 
 export interface HwpToHwpxOptions {
   /** 암호 문서의 열기 암호 */
@@ -162,12 +162,14 @@ export interface HwpxParts {
   parts: Map<string, HwpxPart>
   warnings: ParseWarning[]
   objects?: { tables: number; pictures: number }
+  /** 변경 추적 사본(ViewText)으로 만든 변환본: 지운 표·그림이 지움 표지와 함께 들어 있다 */
+  tracked?: boolean
 }
 
 /**
  * hwpToHwpxWithWarnings 의 파트 단계. 렌더는 이 파트를 ZIP 으로 묶지 않고 바로 받는다(묶고 다시 열어 표 id 를 바꾸고 또 묶던 일을 뺀다).
  * countObjects 면 렌더 어댑터가 변환이 빠뜨린 개체를 보려고 세던 레코드의 표·그림 수도 낸다(BodyText 구역 레코드 기준).
- * lazyBins 면 BinData 파트는 data 를 처음 읽을 때 푼다(packed 는 압축 바이트 수): 렌더는 쓰는 그림만 읽는다
+ * lazyBins 면 BinData 파트는 data 를 처음 읽을 때 푼다(packed 는 압축 바이트 수). 렌더는 압축된 채로 든 그림(image)으로 쓰는 그림만 푼다
  */
 export function hwpToHwpxParts(input: Uint8Array | ArrayBuffer, options?: HwpToHwpxOptions, countObjects = false, lazyBins = false): HwpxParts {
   // 입력은 복사하지 않고 보기로 연다(96MB HWP 에서 한 벌 96MB). 컨테이너는 입력을 읽기만 한다
@@ -188,7 +190,11 @@ export function hwpToHwpxParts(input: Uint8Array | ArrayBuffer, options?: HwpToH
   let objects: HwpxParts["objects"]
   if (countObjects) {
     // 변경 추적 문서도 BodyText 구역으로 센다(렌더 어댑터가 따로 열어 세던 그대로)
-    const recs = tracked ? readHwp5SectionRecords(c, readHwp5SectionStreams(c, []), []) : sections
+    let recs = sections
+    if (tracked) {
+      const body = readHwp5SectionStreams(c, []), joined = joinedSections(c, body)
+      recs = readHwp5SectionRecords(c, body.filter((_, i) => !joined.has(i)), [])
+    }
     objects = { tables: 0, pictures: 0 }
     for (const rs of recs) for (const r of rs ?? []) { if (isHwp5TableCtrl(r)) objects.tables++; else if (r.tagId === TAG_SHAPE_COMPONENT_PICTURE) objects.pictures++ }
   }
@@ -281,7 +287,7 @@ export function hwpToHwpxParts(input: Uint8Array | ArrayBuffer, options?: HwpToH
     const name = `BinData/${r.id}.${ext}`
     // 이미 눌린 그림은 누르지 않는다
     const store = /^(png|jpe?g|gif)$/i.test(ext)
-    if (lazyBins && packed !== undefined) out.set(name, { get data() { return data.data }, packed, upTo: max => binDataUpTo(data, max), ...(store ? { store } : {}) })
+    if (lazyBins && packed !== undefined) out.set(name, { get data() { return data.data }, packed, get image() { return packedBin(data) }, ...(store ? { store } : {}) })
     else put(name, data.data, store)
     manifest.push(el("opf:item", [["id", r.id], ["href", name],
       ["media-type", r.kind === "ole" ? "application/ole" : `image/${ext.toLowerCase()}`], ["isEmbeded", r.kind === "ole" ? 0 : 1]]))
@@ -333,7 +339,7 @@ export function hwpToHwpxParts(input: Uint8Array | ArrayBuffer, options?: HwpToH
     + el("opf:itemref", [["idref", "header"], ["linear", "yes"]]) + sectionNames.map((_, i) => el("opf:itemref", [["idref", `section${i}`], ["linear", "yes"]])).join("")
     + "</opf:spine></opf:package>")
 
-  return { parts: out, warnings: c.warnings, ...(objects ? { objects } : {}) }
+  return { parts: out, warnings: c.warnings, ...(objects ? { objects } : {}), ...(tracked ? { tracked: true } : {}) }
 }
 
 export interface ConvertToHwpxResult {

@@ -5,7 +5,8 @@
 
 import { findChildByLocalName } from "../hwpx/parser-shared.js"
 import { noteAttrsOf, noteAutoNumOf, noteRefMark, readSectionNoteFormats } from "../hwpx/notes.js"
-import { toInt32, solveRowHeights } from "./layout.js"
+import { clickHereGuide } from "../hwpx/section-nodes.js"
+import { toInt32, solveRowHeights, tableColumnBoundaries } from "./layout.js"
 import { type RenderParaGeom } from "./head-styles.js"
 
 export function ln(el: Element): string {
@@ -41,14 +42,16 @@ export interface Seg { textpos: number; vertpos: number; horzpos: number; horzsi
 /** tab: 탭 컨트롤 첫 슬롯(나머지 7슬롯은 필러) — 폭은 줄 조판 때 탭 정지점으로 정한다. tabW: 저장된 hp:tab width.
  * nb: 묶음 빈칸(hp:nbSpace) — 그리기는 공백, 줄바꿈은 끊지 않는 빈칸(U+00A0). br: 강제 줄바꿈(hp:lineBreak) — 폭 0, 뒤 글은 새 줄.
  * ctrlText: 컨트롤이 그리는 글(주석 머리 번호 "1)" 등 hp:autoNum, 각주·미주 본문 참조 번호) — 줄 채우기에서 그 글의 폭을 차지한다.
- * ctrlSup: 그 글을 위첨자 크기로 잰다(각주·미주 본문 참조 번호). fieldEnd: 필드 끝 컨트롤 — 넘친 줄에도 그 줄 끝에 붙는다.
- * tabRight: 오른쪽 탭(hp:tab type 2) — 그 뒤 글은 탭 자리에 맞춰 놓인다 */
-export interface ParaChar { ch: string; prId: string | null; tab?: boolean; tabW?: number; tabRight?: boolean; nb?: boolean; ctrl?: boolean; br?: boolean; ctrlText?: string; ctrlSup?: boolean; fieldEnd?: boolean; note?: Element }
+ * ruby: 덧말(hp:dutmal). ctrlText 는 그 본말이다.
+ * ctrlSup: 그 글을 위첨자 크기로 잰다(각주·미주 본문 참조 번호). pageNo: 그 글이 쪽 번호다. fieldEnd: 필드 끝 컨트롤 — 넘친 줄에도 그 줄 끝에 붙는다.
+ * tabRight: 오른쪽 탭(hp:tab type 2) — 그 뒤 글은 탭 자리에 맞춰 놓인다. tabFill: 탭 채움 종류(leader 값 그대로, 없음은 두지 않는다).
+ * shy: 소프트 하이픈(hp:hypen). 줄 가운데선 폭·글 없고, 그 자리에서 줄을 나누면 줄 끝에 "-" 를 그린다. field: 필드 머리·끝 요소(hp:fieldBegin·fieldEnd) */
+export interface ParaChar { ch: string; prId: string | null; tab?: boolean; tabW?: number; tabRight?: boolean; tabFill?: string; nb?: boolean; ctrl?: boolean; br?: boolean; ctrlText?: string; ctrlSup?: boolean; pageNo?: boolean; fieldEnd?: boolean; field?: Element; note?: Element; compose?: Element; ruby?: Element; shy?: boolean }
 
 /** 렌더 대상 개체 태그 — 이 외(도형류)는 경고 후 생략 */
 /** 양식 컨트롤 — 글자처럼 취급하면 그 크기로 줄을 차지한다(한컴 저장본: 체크 상자 높이 1984 줄 = 1984, 기준선 85%) */
 export const FORM_TAGS = new Set(["checkBtn", "radioBtn", "btn", "comboBox", "listBox", "edit", "scrollBar"])
-export const OBJ_TAGS = new Set(["tbl", "pic", "container", "equation", "rect", "ellipse", "polygon", "curv", "curve", "line", "arc", "ole", "textart", ...FORM_TAGS])
+export const OBJ_TAGS = new Set(["tbl", "pic", "container", "equation", "rect", "ellipse", "polygon", "curv", "curve", "line", "connectLine", "arc", "ole", "textart", ...FORM_TAGS])
 
 /** omL/omR: 글자처럼 취급하는 개체(TAC)의 outMargin 좌/우(HWPUNIT) — 한글은 TAC 개체를 "outMargin 포함
  * 폭의 문자"로 배치한다: 가로 전진폭 = om좌 + 개체 폭 + om우, 개체 자체는 pen + om좌
@@ -109,15 +112,16 @@ export function pushTextSlots(t: Element, chars: ParaChar[], prId: string | null
         // inline 컨트롤 8슬롯 — 첫 슬롯에 탭 표지(폭은 planLines 가 탭 정지점으로), 나머지는 필러
         if (del.deleted) pushFillers(chars, 8, prId)
         else {
-          const width = num(el, "width", -1)
-          chars.push({ ch: "", prId, tab: true, ...(width >= 0 ? { tabW: width } : {}), ...(el.getAttribute("type") === "2" ? { tabRight: true } : {}) })
+          const width = num(el, "width", -1), fill = el.getAttribute("leader") ?? ""
+          chars.push({ ch: "", prId, tab: true, ...(width >= 0 ? { tabW: width } : {}), ...(el.getAttribute("type") === "2" ? { tabRight: true } : {}), ...(/^(?:|0|NONE)$/i.test(fill) ? {} : { tabFill: fill }) })
           pushFillers(chars, 7, prId)
         }
       } else if (tag === "titleMark") {
         // 제목 차례 표시도 inline 컨트롤 8슬롯(HWP5 0x08) — 폭 없음. 0슬롯으로 세면 그 문단 줄 경계가 8씩 밀린다
         pushFillers(chars, 8, prId)
       } else if (CHAR_CTRL_1SLOT.has(tag)) {
-        chars.push(del.deleted ? { ch: "", prId } : tag === "nbSpace" ? { ch: " ", prId, nb: true } : tag === "lineBreak" ? { ch: "", prId, br: true } : { ch: tag === "fwSpace" ? "\u2005" : "", prId })
+        chars.push(del.deleted ? { ch: "", prId } : tag === "nbSpace" ? { ch: " ", prId, nb: true } : tag === "lineBreak" ? { ch: "", prId, br: true }
+          : tag === "hypen" || tag === "hyphen" ? { ch: "", prId, shy: true } : { ch: tag === "fwSpace" ? "\u2005" : "", prId })
       } else {
         pushTextSlots(el, chars, prId, depth + 1, del)
       }
@@ -137,9 +141,28 @@ function deletionDelta(ctrl: Element, depth: number, xmlDepth = 0): number {
   if (ln(ctrl) === "ctrl") for (const ch of elements(ctrl)) depth = deletionDelta(ch, depth, xmlDepth + 1)
   return depth
 }
+/** 앞 문단으로 옮긴 문단의 첫 run. 지운 문단 끝이 그 앞에서 글자 자리 하나를 차지한다 */
+const joinedRuns = new WeakSet<Element>()
+/**
+ * 변경 추적으로 문단 끝이 지워져 앞 문단에 합쳐진 문단(merged="1")의 내용을 앞 문단으로 옮긴다. 한컴은 이 문단들을 따로 놓지 않고, 줄은 앞 문단에
+ * 저장한다: 지운 문단 끝마다 한 자리를 친 textpos 다(rhwp issue9026 press_release_orphan_hidden_end 표 8 + 지운 표 8 + 지운 글 111 + 문단 끝 32 = 둘째 줄 159,
+ * press_release_repeated_hidden_end 는 앞 문단이 비었는데 줄이 0·44 둘). 종전에는 줄 없는 빈 문단 32개로 보고 구역을 다시 조판해 빈 쪽이 생겼다(한컴 PDF 8쪽이 11쪽)
+ */
+function joinMergedParas(root: Element): void {
+  let host: Element | null = null
+  for (const p of elements(root)) {
+    if (ln(p) !== "p") continue
+    if (!host || p.getAttribute("merged") !== "1") { host = p; continue }
+    const lines = findChildByLocalName(host, "linesegarray"), body = elements(p).filter(e => ln(e) !== "linesegarray"), first = body.find(e => ln(e) === "run")
+    if (first) joinedRuns.add(first)
+    for (const e of body) host.insertBefore(e, lines)
+    root.removeChild(p)
+  }
+}
 export function prepareDeletedRanges(root: Element, depth = 0): void {
   if (depth > 64) return
   let deleted = 0
+  const gone: Element[] = []
   for (const p of elements(root)) {
     if (ln(p) !== "p") continue
     deletedStarts.set(p, deleted)
@@ -149,6 +172,7 @@ export function prepareDeletedRanges(root: Element, depth = 0): void {
       else {
         if (ln(el) === "deleteBegin" || ln(el) === "deleteEnd") deleted = deletionDelta(el, deleted)
         deletedControls.set(el, deleted > 0)
+        if (deleted > 0 && OBJ_TAGS.has(ln(el))) gone.push(el)
       }
     }
     for (const ch of elements(p)) {
@@ -156,6 +180,15 @@ export function prepareDeletedRanges(root: Element, depth = 0): void {
       else if (ln(ch) === "deleteBegin" || ln(ch) === "deleteEnd") scan(ch, depth + 1)
     }
   }
+  // 지운 개체는 여덟 자리만 남긴 빈 컨트롤로 바꾼다. 문단의 개체를 XML 에서 바로 읽는 판정이 지운 표를 앞 개체로 보지 않게(rhwp issue9026
+  // press_release_orphan_hidden_end 한컴 2020 PDF 6·7쪽: 지운 표 뒤 54행 표가 6쪽 남은 자리부터. 앞 표 아래 쌓인 표로 보아 7쪽 맨 위로 보냈다)
+  for (const el of gone) {
+    const blank = el.ownerDocument.createElement("hp:ctrl") as unknown as Element
+    deletedControls.set(blank, true)
+    el.parentNode!.insertBefore(blank, el)
+    el.parentNode!.removeChild(el)
+  }
+  joinMergedParas(root)
   // Nested table cells, headers, and shape text have independent deletion state.
   function nested(el: Element, depth: number): void {
     if (depth > 64) return
@@ -178,6 +211,7 @@ export function buildPara(p: Element, onControl?: (el: Element, index: number) =
     const tag = ln(runEl)
     if (tag === "run") {
       const prId = runEl.getAttribute("charPrIDRef")
+      if (joinedRuns.has(runEl)) pushFillers(chars, 1, prId)
       runs.push({ at: chars.length, prId })
       for (const ch of elements(runEl)) {
         const cn = ln(ch)
@@ -230,11 +264,19 @@ export function buildPara(p: Element, onControl?: (el: Element, index: number) =
             const note = cn === "ctrl" ? findChildByLocalName(ch, "footNote") ?? findChildByLocalName(ch, "endNote") : null
             const t = an ? pageFieldText.get(an) ?? noteAutoNumOf(an) : note ? noteRefMark(noteAttrsOf(note), sectionNoteFormats(p)[ln(note) === "endNote" ? "endnote" : "footnote"]) : ""
             if (t) slot.ctrlText = t
+            if (an && pageFieldText.has(an)) slot.pageNo = true
             if (note) { slot.ctrlSup = true; slot.note = note }
-            if (cn === "ctrl" && findChildByLocalName(ch, "fieldEnd")) slot.fieldEnd = true
-            // 글자 겹치기(hp:compose)는 겹친 글자 수와 상관없이 한 글자 칸(1em) 폭을 차지한다 — 폭만 재는 전각 빈칸으로 둔다
+            const fe = cn === "ctrl" ? findChildByLocalName(ch, "fieldEnd") : null, field = fe ?? (cn === "ctrl" ? findChildByLocalName(ch, "fieldBegin") : null)
+            if (fe) slot.fieldEnd = true
+            if (field) slot.field = field
+            // 글자 겹치기(hp:compose)는 겹친 글자 수와 상관없이 한 글자 칸(1em) 폭을 차지한다. 폭은 한글 한 글자로 잰다: 전각 빈칸은 휴먼명조·돋움·
+            // HY헤드라인M 에서 반각이라 뒤 글이 겹친 글자를 덮었다(한컴 PDF: licbyl 17703131 ⑯ 9.72pt = 10pt 97%, issue9228 20쪽 ⑮ 15.0pt)
             // (한컴 저장본: 겹치기 문서 16개 두 줄 이상 문단 +14. 폭 0 이면 그 문단 첫 줄에 글자가 더 들어갔다)
-            if (cn === "compose" && ch.getAttribute("composeText")) slot.ctrlText = "\u3000"
+            const composed = cn === "compose" ? ch.getAttribute("composeText") : ""
+            // 전각 빈칸만 겹친 것은 그 빈칸 폭 그대로다(한컴 PDF: 행정업무운영 편람 59쪽)
+            if (composed) { slot.ctrlText = composed.trim() ? "가" : "\u3000"; slot.compose = ch }
+            const main = cn === "dutmal" && !deleted ? findChildByLocalName(ch, "mainText")?.textContent : ""
+            if (main) { slot.ctrlText = main; slot.ruby = ch }
           }
         }
       }
@@ -257,6 +299,32 @@ export function buildPara(p: Element, onControl?: (el: Element, index: number) =
     if (segs.slice(1).some(s => s.textpos < lead)) segs = segs.map((s, k) => k > 0 ? { ...s, textpos: s.textpos + secSlots } : s)
   }
   return { chars, segs, objs, paraPrId: p.getAttribute("paraPrIDRef"), runs }
+}
+
+/**
+ * 값을 안 채운 누름틀의 안내문을 그릴 글에서 뺀다(폭도 0). 한컴은 안내문을 본문 글로 저장해 두고 화면에만 보이며 인쇄에서는 없는 글로 친다
+ * (한컴 PDF 짝 24문서의 안내문 필드 모두. rhwp issue1893_clickhere_field_roundtrip 의 "제 [0000-000000] 호" 가 "제  호"). 판정은 파서와 같다:
+ * 고친 적 없고(clickHereGuide) 값 자리 글이 안내문 그대로인 필드. 끝은 제 시작(beginIDRef)과, 짝이 없으면 마지막에 연 필드와 짝짓는다.
+ * 함께 열린 필드는 64개까지만 본다(겹친 필드마다 안쪽 글을 다시 읽어 필드 수의 제곱이 된다). 뺀 안내문이 있으면 참
+ */
+export function dropFieldGuides(m: ParaModel): boolean {
+  const open: { id: string | null; guide?: string; at: number }[] = [], hidden: [number, number][] = []
+  for (let i = 0; i < m.chars.length; i++) {
+    const el = m.chars[i].field
+    if (!el) continue
+    if (ln(el) === "fieldBegin") {
+      if (open.length >= 64) open.shift()
+      open.push({ id: el.getAttribute("id"), guide: clickHereGuide(el), at: i + 1 })
+      continue
+    }
+    const own = open.map(o => o.id).lastIndexOf(el.getAttribute("beginIDRef")), f = open.splice(own < 0 ? open.length - 1 : own, 1)[0]
+    if (f?.guide === undefined) continue
+    let text = ""
+    for (let k = f.at; k < i; k++) text += m.chars[k].br ? "\n" : m.chars[k].tab ? "\t" : m.chars[k].ch
+    if (text === f.guide || text.trimEnd() === f.guide) hidden.push([f.at, i])
+  }
+  for (const [from, to] of hidden) for (let k = from; k < to; k++) m.chars[k].ch = ""
+  return hidden.length > 0
 }
 
 /**
@@ -301,6 +369,13 @@ export function paperOrigin(p: Element): [number, number, number] {
   return o
 }
 
+/** 머리말·꼬리말 목록의 문단에 앵커한 개체인가. 그 안에서 용지 기준(PAPER)은 용지가 아니라 머리말·꼬리말 영역이다 */
+function inRunningStory(el: Element): boolean {
+  let list = el.parentNode
+  while (list && ln(list as Element) !== "subList") list = list.parentNode
+  return !!list?.parentNode && /^(header|footer)$/.test(ln(list.parentNode as Element))
+}
+
 /**
  * 문단에 앵커한 떠 있는 개체가 흐름(폭 areaW)에서 차지하는 가로 영역 [왼쪽, 오른쪽]. 바깥 여백까지, 흐름 좌표.
  * 개체 자리 = 오프셋 + 바깥 왼쪽(오른쪽 정렬은 − 바깥 오른쪽, 한컴 PDF 실측). 문단 기준(horzRelTo PARA)은 문단 왼쪽 여백과 문단 폭
@@ -312,7 +387,7 @@ export function floatSpanX(el: Element, width: number, areaW: number, g?: { marg
   const pos = findChildByLocalName(el, "pos"), om = findChildByLocalName(el, "outMargin")
   const hRel = pos?.getAttribute("horzRelTo") ?? "COLUMN", hAlign = pos?.getAttribute("horzAlign") ?? "LEFT"
   const marginL = g?.marginLeft ?? 0, avail = Math.max(1440, Math.floor(areaW / 4) * 4 - marginL - (g?.marginRight ?? 0))
-  const paper = hRel === "PAPER" ? paperOrigin(el) : null
+  const paper = hRel !== "PAPER" ? null : inRunningStory(el) ? [0, 0, areaW] : paperOrigin(el)
   const ho = num(pos, "horzOffset"), base = paper ? -paper[0] : hRel === "PARA" ? marginL : 0, span = paper ? paper[2] : hRel === "PARA" ? avail : areaW
   const x0 = base + (hAlign === "RIGHT" ? span - ho - width : hAlign === "CENTER" ? (span - width) / 2 + ho : ho)
   const omL = num(om, "left"), omR = num(om, "right")
@@ -333,11 +408,6 @@ export const DEFAULT_TAB_HU = 4000
  * 정지점(법제처 서식 "(a)⇥" 실측: 부호폭 + 탭폭 = 내어쓰기). 그 밖엔 저장된 폭(한컴이 조판 때 잰 값 —
  * 문서 고유 탭 정의를 대신한다 — 명시적 0폭도 보존), 없으면 기본 간격 배수.
  */
-/** 선택한 앞머리 폭과 본문까지의 간격. 예약 폭은 원래 글꼴, 실폭은 대체 글꼴까지 반영해 호출부에서 잰다. */
-export function paraHeadAdvance(head: NonNullable<RenderParaGeom["bullet"]>, offsetHeight: number, width: number): number {
-  return width + (head.offsetPct ? Math.trunc(offsetHeight * head.offset / 100) : head.offset)
-}
-
 export function tabAdvance(x: number, firstLine: boolean, geom: RenderParaGeom | undefined, saved?: number): number {
   const hang = geom && geom.marginIntent < 0 ? -geom.marginIntent : 0
   if (firstLine && geom?.autoTabLeft && hang > 0 && x < hang - 0.5) return hang - x
@@ -366,7 +436,11 @@ export interface ExtentMemo {
   paraGeom?: Map<string, RenderParaGeom>
 }
 
-/** 셀 콘텐츠 세로 범위 — 줄(vp+th) + 인라인 개체(중첩표·treatAsChar) + PARA 앵커 개체(anchor+h) 최대값 */
+/** 칸 문단에 제 글이 있나(그림 캡션, 칸 안 표·글상자의 글은 치지 않는다) */
+export function cellHasText(c: CellModel): boolean {
+  return !!c.sub && elements(c.sub).some(p => ln(p) === "p" && elements(p).some(run => ln(run) === "run" && elements(run).some(t => ln(t) === "t" && (t.textContent ?? "").trim() !== "")))
+}
+
 /** 칸 안 다단(subList 첫 문단의 colPr colCount ≥ 2) — 단 수·간격. 다단 칸은 줄 vertpos 가 되돌아가면 다음 단이다(쪽 나눔이 아니다) */
 export function cellColumns(sub: Element | null): { n: number; gap: number } | null {
   const p0 = sub ? elements(sub).find(q => ln(q) === "p") : undefined
@@ -375,7 +449,11 @@ export function cellColumns(sub: Element | null): { n: number; gap: number } | n
   return n > 1 ? { n, gap: num(cp, "sameGap") } : null
 }
 
-export function cellContentExtent(cell: CellModel, memo?: ExtentMemo): number {
+/**
+ * 셀 콘텐츠 세로 범위: 줄(vp+th) + 인라인 개체(중첩표·treatAsChar) + PARA 앵커 개체(anchor+h) 최대값.
+ * ownCut: 쪽 바닥에서 제 행이 갈리는 안쪽 표(나눔 CELL·TABLE)는 뺀다. 이때 memo 는 주지 않는다
+ */
+export function cellContentExtent(cell: CellModel, memo?: ExtentMemo, ownCut = false): number {
   if (!cell.sub) return 0
   const hit = memo?.cell.get(cell.el)
   if (hit !== undefined) return hit
@@ -384,10 +462,12 @@ export function cellContentExtent(cell: CellModel, memo?: ExtentMemo): number {
   // 한컴이 칸을 쪽에서 갈라 저장했으면 줄 vertpos 가 다음 쪽 기준 0 으로 되돌아간다 — 되돌아가는 곳마다 앞 줄 끝(+간격)에 이어 잰다
   // (같은 vertpos 가 같거나 왼쪽에서 다시 오는 곳도 — table-pages cellLineBoxes 와 같은 판정)
   let shift = 0, prevV = Number.NEGATIVE_INFINITY, prevH = 0, prevEnd = 0
+  /** 앞 문단들의 떠 있는 개체 바닥 */
+  let floatEnd = 0
   for (const p of elements(cell.sub)) {
     if (ln(p) !== "p") continue
     const m = buildPara(p)
-    const paraStart = prevEnd
+    let paraStart = prevEnd
     let firstShift = shift
     const lineTops: number[] = []
     m.segs.forEach((s, k) => {
@@ -400,6 +480,9 @@ export function cellContentExtent(cell: CellModel, memo?: ExtentMemo): number {
       ext = Math.max(ext, s.vertpos + s.textheight + shift)
     })
     const baseV = (m.segs[0]?.vertpos ?? 0) + firstShift
+    // 첫 줄이 앞 문단의 떠 있는 개체 바닥 아래면 문단 위는 그 바닥이다. 줄을 민 것은 제 개체가 아니라 앞 개체다(1613000-202200037 한컴 PDF 58·59쪽:
+    // 칸 안 어울림 표 바닥 50763 에 저장된 줄의 표 31130 이 그 줄에서 시작해 다음 쪽까지. 줄 위 33049 부터 잡아 칸이 본문에 드는 줄 알고 가르지 않았다)
+    if (floatEnd > paraStart && baseV >= floatEnd - 100) paraStart = floatEnd
     for (const o of m.objs) {
       if (o.inline) {
         // 인라인 개체(중첩 표·treatAsChar 이미지)는 줄 위치에서 개체 높이만큼 아래로 뻗는다.
@@ -410,6 +493,7 @@ export function cellContentExtent(cell: CellModel, memo?: ExtentMemo): number {
         ext = Math.max(ext, (lineTops[line] ?? baseV) + h)
         continue
       }
+      if (ownCut && o.tag === "tbl" && /^(CELL|TABLE)$/.test(o.el.getAttribute("pageBreak") ?? "")) continue
       const pos = findChildByLocalName(o.el, "pos")
       // 쪽 영역 안으로 제한을 끈 개체는 칸을 벗어난다 — 칸을 키우지 않는다(한컴 PDF: 그림 328pt 를 품은 칸의 행이 저장 높이 174.8pt 그대로)
       if ((pos?.getAttribute("vertRelTo") ?? "PARA") !== "PARA" || pos?.getAttribute("flowWithText") === "0") continue
@@ -424,7 +508,9 @@ export function cellContentExtent(cell: CellModel, memo?: ExtentMemo): number {
       // 떠 있는 표도 행으로 잰 높이까지 — 쪽을 넘는 표의 저장 sz 는 첫 쪽 조각뿐이다(한컴 PDF: sz 67,874 인 26행 안쪽 표가 행 합 142,876 으로 세 쪽)
       const oh = o.tag === "tbl" ? Math.max(o.height, measureTableHeight(o.el, memo)) : o.height
       // 바깥 아래 여백까지 — 같은 판 한컴 PDF: 바깥 여백 283 인 칸 안 떠 있는 표 65,396 을 품은 행이 65,396 + 283 × 2 + 칸 여백
-      ext = Math.max(ext, anchor + num(om, "top") + Math.max(0, vo) + oh + num(om, "bottom"))
+      const bottom = anchor + num(om, "top") + Math.max(0, vo) + oh + num(om, "bottom")
+      ext = Math.max(ext, bottom)
+      floatEnd = Math.max(floatEnd, bottom)
     }
   }
   memo?.cell.set(cell.el, ext)
@@ -469,6 +555,20 @@ export function collectCells(tbl: Element): CellModel[] {
   }
   return budgetCells(tbl, cells)
 }
+
+/**
+ * 표의 열 경계 x 와 칸 간격 gap(cellSpacing). 그리기와 다시 짜기(reflowTablesIn)가 함께 쓴다. 칸 너비는 경계 차이 + 걸친 열 사이 간격(columnsWidth).
+ * 칸 간격이 있는 표의 너비는 칸 너비 합 + 간격 × (열 + 1)이다(행정업무운영 편람 16행 표 255). 한컴 PDF 는 첫 칸을 표 왼끝에 놓고 칸 사이에만 간격을
+ * 둔다(가장자리 몫은 오른쪽에 남는다). 그래서 경계는 간격을 뺀 너비로 풀고 칸마다 앞 칸 사이 간격만큼 민다
+ */
+export function tableColumns(tbl: Element, cells: CellModel[]): { x: number[]; gap: number } {
+  const count = cells.reduce((n, c) => Math.max(n, c.ca + c.cs), 0), total = num(findChildByLocalName(tbl, "sz"), "width"), gap = num(tbl, "cellSpacing")
+  // 넓혀 조판한 표의 칸은 적어도 좌우 여백 + 1mm 다(licbyl 18280793: 여백 1020 인 849 칸이 PDF 에서 1303)
+  const spans = cells.map(c => ({ a: c.ca, b: c.ca + c.cs, size: c.w, min: c.marginL + c.marginR + 283 }))
+  return { x: tableColumnBoundaries(spans, count, (total && gap > 0 ? total - gap * (count + 1) : total) || undefined), gap }
+}
+
+export const columnsWidth = (cols: { x: number[]; gap: number }, c: CellModel): number => cols.x[c.ca + c.cs] - cols.x[c.ca] + cols.gap * (c.cs - 1)
 
 /** 여러 행 칸이 덮는 행 수 합의 상한(칸 수 상한 MAX_TABLE_CELLS 의 10배). 행 높이 풀이·쪽 나눔이 칸마다 덮는 행을 훑는다 */
 export const MAX_TABLE_SPAN_ROWS = 2_000_000
@@ -516,6 +616,10 @@ function inCell(el: Element): boolean {
   for (let n = el.parentNode as Element | null; n; n = n.parentNode as Element | null) if (ln(n) === "tc") return true
   return false
 }
+
+/** 단 정의 말고 다른 컨트롤(머리말, 쪽 감추기, 새 번호 …)을 품은 문단. 글이 없어도 빈 문단으로 치지 않는다 */
+export const hasControl = (p: Element): boolean =>
+  elements(p).some(r => ln(r) === "run" && elements(r).some(c => ln(c) === "ctrl" && elements(c).some(x => ln(x) !== "colPr")))
 
 /**
  * 단 정의(colPr)를 품은 문단 — 칸 안에서 새 단 영역을 연다. 한컴은 그 영역 줄 vertpos 를 0 부터 다시 센다:
@@ -579,27 +683,57 @@ export function rowGroupEnds(cells: Array<{ ra: number; rs: number }>, nRows: nu
 
 /** 다시 짜기(reflow)가 줄을 만들어 넣은 문단 — 한컴이 저장한 줄과 가른다(표 행 유지 판정) */
 export const reflowedParas = new WeakSet<Element>()
+/** 다시 짜기가 칸을 쪽에서 가르며 다음 쪽 기준으로 다시 적은 첫 줄(reflow-tables rebaseSplitCells). 저장된 줄이 되돌아간 자리와 가른다 */
+export const cutPartStarts = new WeakSet<Element>()
+/** 다시 짜기가 앞 문단의 표가 끝나는 뒤 쪽에 놓은 문단. 앵커 줄 끝과 표 바닥이 같은 높이면 줄 자리만으로는 앵커 쪽에 이어지는 문단과 가를 수 없다 */
+export const belowSplit = new WeakSet<Element>()
+/** 다시 짜기가 새 쪽 맨 위에서 시작한 문단. 제 표에 밀린 첫 줄은 앞 쪽 끝 줄보다 아래일 수 있어 줄 자리로는 쪽 넘김을 알 수 없다 */
+export const turnedParas = new WeakSet<Element>()
+/** 본문에서 다시 짠 문단의 떠 있는 위아래 배치 표: 첫 줄에서 문단 영역 위까지의 높이. 표에 밀린 줄과 제자리에 남은 줄을 줄 자리만으로는 가를 수 없어 다시 짜기가 적는다.
+ *  둘째 줄 이후에 앵커한 표는 다시 짜기가 표째 다음 쪽 맨 위로 보냈을 때만 적는다(값은 쓰지 않는다) */
+export const floatLead = new WeakMap<Element, number>()
+/** 다시 짠 문단의 첫 줄이 제 표가 끝난 쪽으로 갔을 때 그 표: 시작한 자리(top: 문단 영역 위), 첫 줄까지 넘긴 쪽 수(pages), 시작한 쪽(turn 0: 앞 문단과 같은 쪽,
+ *  1: 다음 쪽이나 앞 표가 끝난 쪽, 2: 앞 표가 끝난 다음 쪽) */
+export const floatFrom = new WeakMap<Element, { tbl: Element; top: number; pages: number; turn: number }>()
+
+/**
+ * 표의 행이 가질 수 있는 가장 낮은 높이: 칸 높이 고정(noAdjust) 표는 1, 그 밖은 100. 병합 칸이 끝나는 행처럼 제 몫이 0 인 행도 이만큼 선다
+ * (행이 100 보다 낮게 풀리는 한컴 저장 표 가운데 이 값으로 표 높이가 갈리는 68개가 다 저장 sz 와 꼭 같다: 고정 52, 그 밖 16)
+ */
+export const minRowHeight = (tbl: Element): number => tbl.getAttribute("noAdjust") === "1" ? 1 : 100
+
+/** 글은 그대로고 놓일 자리만 달라져 저장된 줄을 버린 문단의 그 줄. 줄 폭이 같으면 다시 짜기도 저장된 자리에서 줄을 나눈다 */
+export const storedBreaks = new WeakMap<Element, Seg[]>()
 
 export function measureTableRowHeights(tbl: Element, memo?: ExtentMemo): number[] {
   const cells = collectCells(tbl)
   if (cells.length === 0 || cells.length > MAX_TABLE_CELLS) return []
   const nRows = tableRowCount(cells)
-  const sp = num(tbl, "cellSpacing")
+  const sp = num(tbl, "cellSpacing"), minRow = minRowHeight(tbl)
   const declared = num(findChildByLocalName(tbl, "sz"), "height") - (sp > 0 ? sp * (nRows + 1) : 0)
   // 글자처럼 취급하는 표의 높이(sz)가 칸 저장 높이로 푼 행 합과 같으면 한컴이 그 높이로 조판했다 — 줄이 저장된 칸은 내용이 넘쳐도 행을 키우지 않는다
   // (넘친 내용은 잘린다). 한컴 PDF: sz 20856 = 1582 + 19274 인 차트 표의 그림 19275·둘째 줄 그림이 행을 키우지 않은 자리(두 차트 간격 258.5pt).
   // 같은 문서에서 넘치는 칸이 든 글자처럼 취급 표 66개 중 sz 가 칸 높이 합과 같은 20개가 이 자리, sz 가 키운 높이와 같은 46개는 종전대로 내용으로 키운다.
   // 줄이 없는 칸(채움·패치로 글이 바뀐 칸)은 한컴이 다시 짜니 키운다. 글자처럼 취급하는 표만 본다 — 쪽에서 갈리지 않아 sz 가 언제나 표 전체 높이다
-  // (떠 있는 표는 쪽을 넘으면 sz·칸 높이가 첫 쪽 몫뿐이다 — 한컴 저장본: 칸 글로 세 쪽에 걸친 틀 표 sz 67886 = 칸 높이)
-  const keepAll = declared > 0 && findChildByLocalName(tbl, "pos")?.getAttribute("treatAsChar") === "1" && Math.abs(solveRowHeights(cells.map(c => ({ rowAddr: c.ra, rowSpan: c.rs, height: c.h - sp * (c.rs - 1) })), nRows).reduce((x, y) => x + y, 0) - declared) <= 2
+  // (떠 있는 표는 쪽을 넘으면 sz·칸 높이가 첫 쪽 몫뿐이다 — 한컴 저장본: 칸 글로 세 쪽에 걸친 틀 표 sz 67886 = 칸 높이).
+  // 내용으로 키운 행의 합도 sz 와 같으면(늘어난 몫을 병합 칸의 나머지 행이 내준다) sz 로는 알 수 없고 한컴은 키운다(별지 서식 한컴 PDF: 저장 높이 282 인
+  // 두 줄 행이 28.7pt, 2행 병합 칸 6018 의 나머지 행이 31.6pt)
+  const plain = cells.map(c => ({ rowAddr: c.ra, rowSpan: c.rs, height: c.h - sp * (c.rs - 1) }))
+  // 여러 행 칸은 내용(+ 칸 여백)이 저장 높이보다 크면 내용 높이로 — 솔버가 모자란 만큼 그 칸 마지막 행을 키운다
+  // (같은 판 PDF: 두 줄 든 2행 병합 칸 내용 2882 > 저장 2564 → 둘째 행이 318 자라고 첫 행은 그대로)
+  const grown = cells.map((c, i) => {
+    const contentH = cellContentExtent(c, memo) + c.marginT + c.marginB
+    return { ...plain[i], height: Math.max(plain[i].height, c.rs > 1 ? contentH - sp * (c.rs - 1) : 0), contentH }
+  })
+  const isSz = (list: typeof plain): boolean => Math.abs(solveRowHeights(list, nRows, Number.POSITIVE_INFINITY, false, minRow).reduce((x, y) => x + y, 0) - declared) <= 2
+  const keepAll = declared > 0 && findChildByLocalName(tbl, "pos")?.getAttribute("treatAsChar") === "1" && isSz(plain) && !isSz(grown)
   const keep = (c: CellModel): boolean => keepAll && !!c.sub && elements(c.sub).every(q => ln(q) !== "p" || (!!findChildByLocalName(q, "linesegarray") && !reflowedParas.has(q)))
   const rows = solveRowHeights(
-    // 여러 행 칸은 내용(+ 칸 여백)이 저장 높이보다 크면 내용 높이로 — 솔버가 모자란 만큼 그 칸 마지막 행을 키운다
-    // (같은 판 PDF: 두 줄 든 2행 병합 칸 내용 2882 > 저장 2564 → 둘째 행이 318 자라고 첫 행은 그대로)
-    cells.map(c => ({ rowAddr: c.ra, rowSpan: c.rs, height: (c.rs > 1 && !keep(c) ? Math.max(c.h, cellContentExtent(c, memo) + c.marginT + c.marginB) : c.h) - sp * (c.rs - 1), contentH: keep(c) ? undefined : cellContentExtent(c, memo) + c.marginT + c.marginB })),
+    cells.map((c, i) => keep(c) ? plain[i] : grown[i]),
     nRows,
     declared || Number.POSITIVE_INFINITY,
     !inCell(tbl) && !cells.some(c => c.ra + c.rs === nRows && splitSaved(c)),
+    minRow,
   )
   if (sp > 0) { for (let r = 0; r < rows.length; r++) rows[r] += sp; rows[rows.length - 1] += sp }
   return rows

@@ -154,7 +154,8 @@ function bump(counters, tag) {
 }
 
 /** 미기입 누름틀의 안내문 — CLICK_HERE·dirty≠1 일 때만 (whitelist: clickhere-placeholder, 파서와 독립 구현).
- *  stringParam Direction, 없으면 Command 의 "Direction:wstring:<N>:" 뒤 N자 */
+ *  stringParam Direction, 없으면 Command 의 "Direction:wstring:<N>:" 뒤 N자. "Clickhere:" 로 시작하지 않는 Command 는 전자결재·경찰 서식의
+ *  옛 꼴 "안내문;메모;" 다: 첫 ";" 앞까지고, 안내문 안의 ";" 는 "\;" 로 적혀 있다 */
 function clickHereGuide(fb) {
   if ((fb.attrs?.type ?? "").toUpperCase() !== "CLICK_HERE" || fb.attrs?.dirty === "1") return undefined
   let fromCommand
@@ -167,6 +168,11 @@ function clickHereGuide(fb) {
       if (c.attrs?.name === "Command") {
         const m = /Direction:wstring:(\d+):/.exec(t)
         if (m) fromCommand = t.slice(m.index + m[0].length, m.index + m[0].length + Number(m[1])) || undefined
+        else if (!/^clickhere:/i.test(t)) {
+          let end = 0
+          while (end < t.length && t[end] !== ";") end += t[end] === "\\" ? 2 : 1
+          if (end < t.length) fromCommand = t.slice(0, end).replaceAll("\\;", ";") || undefined
+        }
       }
     }
   }
@@ -374,15 +380,23 @@ export async function extractRef(buffer) {
         if (t === "tab") { addText(" "); continue }
         if (t === "br" || t === "linebreak") { addText("\n"); continue }
         if (t === "fwspace" || t === "hwspace") { addText(" "); continue }
-        // 양식 선택 상자(☐/☑)·라디오 단추(○/●) — 한컴이 인쇄하는 상자와 캡션(캡션은 개체 폭이 상자 + 글자 한 자 이상일 때만,
-        // rhwp issue2470 폭 1297 은 상자만 나옴)
+        // 양식 선택 상자(☐/☑)·라디오 단추(○/●): 한컴이 인쇄하는 상자와 캡션. 캡션은 표시(10pt 에서 1050) + 240 뒤에서 오른쪽 안쪽 225 앞까지라
+        // 폭 1515 를 넘어야 나온다(한컴 PDF: 폭 1295·1297 은 상자만, 2267·2270 은 "E"·"TV"). "&&" 는 "&" 하나로 찍힌다
         if (t === "checkbtn" || t === "radiobtn") {
           inlineObj = true
           const sz = ch.children.find(c => typeof c !== "string" && c.tag === "sz")
-          const cap = (ch.attrs.caption ?? "").trim()
+          const cap = (ch.attrs.caption ?? "").replaceAll("&&", "&").trim()
           const on = ch.attrs.value === "CHECKED"
           const mark = t === "radiobtn" ? (on ? "●" : "○") : (on ? "☑" : "☐")
-          addText(cap && Number(sz?.attrs.width ?? 0) >= 2300 ? `${mark} ${cap}` : mark)
+          addText(cap && Number(sz?.attrs.width ?? 0) > 1515 ? `${mark} ${cap}` : mark)
+          continue
+        }
+        // 명령 단추 이름과 콤보 상자에 보이는 글도 찍힌다(calendar_year 한컴 PDF "2010 달력 보기"). 인쇄하지 않는 개체는 뺀다
+        if (t === "btn" || t === "combobox") {
+          inlineObj = true
+          if (ch.attrs.printable === "0") continue
+          const item = ch.children.find(c => typeof c !== "string" && c.tag === "listitem")
+          addText(t === "btn" ? ` ${(ch.attrs.caption ?? "").replaceAll("&&", "&").trim()} ` : ch.attrs.selectedvalue || item?.attrs.displaytext || item?.attrs.value || "")
           continue
         }
         if (t === "equation") {

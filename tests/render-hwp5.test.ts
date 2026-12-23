@@ -78,9 +78,16 @@ describe("hwp5-scene: DocInfo → RenderStyles", () => {
     const d = Buffer.alloc(54)
     d.writeUInt32LE(0, 0) // 속성1 아래 2비트 = 0(비율 자리표)
     d.writeUInt32LE(3, 46) // 속성3 = 최소
-    d.writeUInt32LE(1200, 50)
+    d.writeUInt32LE(2400, 50)
     const st = buildHwp5RenderStyles([{ tagId: 0x19, level: 0, data: d, size: d.length } as never])
     assert.deepEqual([st.paraGeom.get("0")!.lineSpacingType, st.paraGeom.get("0")!.lineSpacingValue], ["AT_LEAST", 1200])
+  })
+  it("paraGeom: 여백·간격은 저장값의 절반(HWPUNIT 의 두 배로 저장), 홀수는 글자 단위. 비율 줄간격은 그대로", () => {
+    const d = Buffer.alloc(54)
+    ;[4000, 1000, -2437, 6000, 0].forEach((v, i) => d.writeInt32LE(v, 4 + i * 4)) // 왼쪽·오른쪽·들여쓰기·위·아래
+    d.writeUInt32LE(160, 50)
+    const g = buildHwp5RenderStyles([docCharShape({ baseSize: 1000 }), { tagId: 0x19, level: 0, data: d, size: d.length } as never]).paraGeom.get("0")!
+    assert.deepEqual([g.marginLeft, g.marginRight, g.marginIntent, g.spaceBefore, g.spaceAfter, g.lineSpacingValue], [2000, 500, -1219 * 5, 3000, 0, 160])
   })
   it("borderFill: 1-based id, 변 type/width(mm→pt)/색, NONE 은 생략, 배경색 COLORREF→#RRGGBB", () => {
     const st = buildHwp5RenderStyles(docInfoRecords())
@@ -116,7 +123,41 @@ describe("hwp5-scene: 레코드 → section DOM", () => {
     assert.ok(xml.includes('<hp:cellAddr colAddr="1" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="20000" height="4000"/>'))
     assert.ok(xml.includes('<hp:tc borderFillIDRef="3" header="0">'), xml.match(/<hp:tc [^>]*>/)?.[0])
     assert.ok(xml.includes('<hp:pic textWrap="SQUARE"><hp:sz width="6000" height="3000"/>') && xml.includes('<hp:img binaryItemIDRef="bin1"/>'), xml)
-    assert.ok(xml.includes('<hp:imgDim dimwidth="6000" dimheight="3000"/>') && !xml.includes("imgClip"), "크롭 없음")
+    assert.ok(!xml.includes("imgClip"), "크롭 없음")
+  })
+  /** 그림 레코드의 그림 정보(73바이트) 뒤에 tail 을 이은 그림의 XML(원래 크기부터) */
+  const picXml = (tail: Buffer): string => {
+    const picture = shapePicture(2, 1, [57646, 5579, 94619, 29280])
+    const recs = simplePara("", [{ vertpos: 0, horzsize: 48190 }], {
+      parts: [{ ctrl: "gso " }],
+      ctrls: [ctrlHeader(1, "gso ", { tac: true, w: 44325, h: 28425 }), shapeComponent(2, "$pic", { orgW: 44325, orgH: 28425 }), { ...picture, data: Buffer.concat([picture.data, tail]) }],
+    })
+    const xml = hwp5SectionToXml(recs, { tableIds: new Map(), imageRef: id => `bin${id}`, warnings: [] })
+    return /<hp:orgSz[\s\S]*?<\/hp:pic>/.exec(xml)![0]
+  }
+  const picHead = '<hp:orgSz width="44325" height="28425"/><hp:curSz width="44325" height="28425"/><hp:imgClip left="57646" top="5579" right="94619" bottom="29280"/>'
+  const noDim = `${picHead}<hp:img binaryItemIDRef="bin1"/></hp:pic>`, withDim = `${picHead}<hp:imgDim dimwidth="104940" dimheight="29280"/><hp:img binaryItemIDRef="bin1"/></hp:pic>`
+  it("그림 자르기 값은 그림 안 좌표(왼쪽·위·오른쪽·아래)다. 기준 크기는 레코드에 있을 때만 적는다", () => {
+    // 종전엔 오른쪽·아래를 가장자리에서 잘라 낸 양으로 읽고 기준을 개체 원래 크기로 적어, 자르지 않은 그림도 왼쪽 위 조각만 그렸다
+    assert.equal(picXml(Buffer.alloc(0)), noDim)
+    const dims = Buffer.alloc(17)
+    dims.writeUInt32LE(104940, 9); dims.writeUInt32LE(29280, 13)
+    assert.equal(picXml(dims), withDim)
+  })
+  it("그림 효과(그림자·네온·부드러운 가장자리·반사)가 있으면 기준 크기는 효과 자료 뒤에 있다", () => {
+    const u32 = (...v: number[]): Buffer => { const b = Buffer.alloc(4 * v.length); v.forEach((x, i) => b.writeUInt32LE(x, 4 * i)); return b }
+    // 색: 종류, 값(RGB 는 4바이트, scRGB 는 12바이트), 색 효과 개수, 색 효과(8바이트씩)
+    const rgb = u32(0, 0xff8040, 0), scRgb = u32(5, 1, 2, 3, 2, 9, 9, 9, 9)
+    const shadow = Buffer.alloc(44, 0x3f), glow = Buffer.alloc(8, 0x3f), soft = u32(0x41200000), reflection = Buffer.alloc(56, 0x3f)
+    const effects = (flags: number, ...parts: Buffer[]): Buffer => Buffer.concat([Buffer.alloc(5), u32(flags), ...parts])
+    const dims = Buffer.concat([u32(104940, 29280), Buffer.of(0)])
+    for (const [flags, ...parts] of [[4, soft], [1, shadow, rgb], [2, glow, scRgb], [8, reflection], [15, shadow, scRgb, glow, rgb, soft, reflection]] as Array<[number, ...Buffer[]]>) {
+      assert.equal(picXml(Buffer.concat([effects(flags, ...parts), dims])), withDim, `깃발 ${flags}`)
+      // 옛 한글은 효과까지만 적는다(rhwp basic 의 그림자 그림 32개·부드러운 가장자리 그림)
+      assert.equal(picXml(effects(flags, ...parts)), noDim, `깃발 ${flags}, 기준 크기 없음`)
+    }
+    // 개수를 속인 색 효과
+    assert.equal(picXml(Buffer.concat([effects(1, shadow, u32(0, 0, 0xffffffff)), dims])), noDim)
   })
   it("탭·줄바꿈·묶음빈칸은 슬롯 모델대로(탭=8슬롯 hp:tab, 0x1e=nbSpace), 외부 연결 이미지는 ref 없음", () => {
     const tab = Buffer.alloc(16); tab.writeUInt16LE(9, 0); tab.writeUInt16LE(9, 14)
@@ -198,9 +239,12 @@ describe("hwp5-scene: 통합 렌더(renderHwp5Records)", () => {
     assert.equal(scene.pages.length, 2)
     assert.deepEqual([...pageSvgs.keys()], [2])
   })
-  it("이미지 바이너리 누락은 placeholder + 경고, 표 순번은 구역 누적", () => {
-    const { scene } = renderHwp5Records(docInfo(), styles(), [sectionRecords(), sectionRecords()], new Map())
+  it("이미지 바이너리 누락은 빈 자리 + 경고, 표 순번은 구역 누적", () => {
+    const { scene, pageSvgs } = renderHwp5Records(docInfo(), styles(), [sectionRecords(), sectionRecords()], new Map())
     assert.ok(scene.warnings.some(w => w.includes("이미지 바이너리 누락")))
+    // 한컴 PDF(rhwp missing_picture_print, 36483048_approval_body)는 자료가 없는 그림 자리에 아무것도 그리지 않는다. 영역은 남는다
+    assert.ok(![...pageSvgs.values()].some(s => String(s).includes("#eee")), "회색 상자")
+    assert.ok(scene.regions.some(r => r.type === "image"))
     assert.deepEqual(scene.regions.filter(r => r.type === "table").map(r => r.sourceId), ["t1", "t2"])
     assert.equal(scene.pages.length, 2)
   })

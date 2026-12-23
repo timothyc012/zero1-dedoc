@@ -11,6 +11,9 @@ import { basename, dirname, join, relative, sep } from "path"
 import { fontConfigXml, prepareRasterFonts, resetRasterFontsForTest } from "../src/render/raster-fonts.js"
 import { fitTextLength } from "../src/render/rasterize.js"
 
+/** 글꼴 설정 파일을 쓰는 경로는 윈도우에서 타지 않는다(설치 글꼴을 GDI 로 찾는다): 권한 비트·읽기 전용 폴더·HOME 이 없다 */
+const UNIX_ONLY = process.platform === "win32" && "윈도우는 글꼴 설정 파일을 쓰지 않음"
+
 test("fontconfig 설정은 시스템 폴더 뒤에 더할 폴더를 넣고 일반 이름을 한컴 기본 글꼴로 먼저 찾는다", () => {
   const xml = fontConfigXml(["/System/Library/Fonts"], ["/fonts/A&B"], "/tmp/c", undefined)
   assert.match(xml, /<dir>\/System\/Library\/Fonts<\/dir><dir>\/fonts\/A&amp;B<\/dir><cachedir>\/tmp\/c<\/cachedir>/)
@@ -19,7 +22,7 @@ test("fontconfig 설정은 시스템 폴더 뒤에 더할 폴더를 넣고 일�
   assert.match(fontConfigXml([], ["/f"], "/c", "/etc/fonts/fonts.conf"), /<include ignore_missing="yes">\/etc\/fonts\/fonts\.conf<\/include><dir>\/f<\/dir>/)
 })
 
-test("더할 글꼴 폴더가 있으면 설정 파일을 쓰고 환경 변수를 정한다(리눅스는 백엔드를 건드리지 않는다)", () => {
+test("더할 글꼴 폴더가 있으면 설정 파일을 쓰고 환경 변수를 정한다(리눅스는 백엔드를 건드리지 않는다)", { skip: UNIX_ONLY }, () => {
   const dir = mkdtempSync(join(tmpdir(), "kordoc-fonts-"))
   const cache = mkdtempSync(join(tmpdir(), "kordoc-fonts-cache-"))
   resetRasterFontsForTest()
@@ -35,7 +38,7 @@ test("더할 글꼴 폴더가 있으면 설정 파일을 쓰고 환경 변수를
   assert.equal(prepareRasterFonts({ KORDOC_FONT_DIRS: dir }, "linux"), false)
 })
 
-test("사용자 캐시 폴더에 못 쓰면(읽기 전용 홈) 이 프로세스만 쓰는 새 임시 폴더에 설정을 둔다", { skip: process.getuid?.() === 0 }, () => {
+test("사용자 캐시 폴더에 못 쓰면(읽기 전용 홈) 이 프로세스만 쓰는 새 임시 폴더에 설정을 둔다", { skip: UNIX_ONLY || process.getuid?.() === 0 }, () => {
   const dir = mkdtempSync(join(tmpdir(), "kordoc-fonts-"))
   const cache = mkdtempSync(join(tmpdir(), "kordoc-fonts-ro-"))
   chmodSync(cache, 0o500)
@@ -54,7 +57,7 @@ test("사용자 캐시 폴더에 못 쓰면(읽기 전용 홈) 이 프로세스�
   }
 })
 
-test("XDG_CACHE_HOME 가 상대 경로면 쓰지 않고 홈의 .cache 를 쓴다(XDG 규약)", () => {
+test("XDG_CACHE_HOME 가 상대 경로면 쓰지 않고 홈의 .cache 를 쓴다(XDG 규약)", { skip: UNIX_ONLY }, () => {
   const dir = mkdtempSync(join(tmpdir(), "kordoc-fonts-"))
   const home = mkdtempSync(join(tmpdir(), "kordoc-fonts-home-"))
   const elsewhere = mkdtempSync(join(tmpdir(), "kordoc-fonts-xdg-"))
@@ -142,4 +145,13 @@ test("굵은 글꼴 파일이 없는 한컴 글꼴의 진하게는 한컴처럼 
   assert.match(strokeSyntheticBold(t("'Haansoft Dotum','한컴돋움'", ` fill="#1F4E79"`)), /fill="#1F4E79" stroke="#1F4E79" stroke-width="0.5">/)
   // 굵은 글꼴 파일이 있는 함초롬·맑은 고딕은 그대로(font-weight)
   for (const f of ["'HCR Dotum','함초롬돋움'", "'Malgun Gothic'"]) assert.equal(strokeSyntheticBold(t(f)), t(f))
+  // 바탕·돋움·굴림·궁서도 굵은 파일이 없다(보도자료 표지의 진하게 돋움체 "보도시점"이 PDF 보다 두꺼웠다)
+  for (const f of ["'Batang','바탕'", "'DotumChe','돋움체'", "'Gulim','굴림'", "GungsuhChe,'Haansoft Batang'", "'New Gulim','새굴림'"]) assert.match(strokeSyntheticBold(t(f)), / stroke="#000000" stroke-width="0.5">/, f)
+})
+
+test("HFT 글꼴의 진하게는 획을 크기 2% 만큼 두껍게 한다. HCI 글꼴은 쪽 SVG 가 이미 테두리로 적는다", async () => {
+  const { strokeSyntheticBold } = await import("../src/render/rasterize.js")
+  const t = (family: string) => `<text x="0" y="20" font-size="20" font-family="${family}" font-weight="bold">제목</text>`
+  for (const f of ["한양신명조", "한양중고딕", "신명 태고딕", "#태고딕", "명조", "견고딕"]) assert.match(strokeSyntheticBold(t(`'${f}','Haansoft Batang'`)), / stroke-width="0.4">/, f)
+  for (const f of ["HCI Poppy", "HCI Hollyhock", "나눔명조"]) assert.equal(strokeSyntheticBold(t(`'${f}',serif`)), t(`'${f}',serif`))
 })

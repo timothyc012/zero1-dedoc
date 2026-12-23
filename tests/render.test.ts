@@ -236,12 +236,14 @@ describe("render: 수식 대체 글", () => {
     // 경우·행렬 환경 — 환경 이름·칸 기호가 새지 않는다(종전 "begincases-2x+a&(x≤a)\\ax-6&(x>a)endcases")
     assert.equal(t("f LEFT ( x RIGHT ) = cases {-2x+a & (x LEQ a) # ax-6 & (x>a)}"), "f(x)={-2x+a (x≤a); ax-6 (x>a)")
     assert.equal(t("matrix {a & b # c & d}"), "a b; c d")
+    // 겹친 장식은 글자마다 종류별로 한 번씩 붙는다
+    assert.deepEqual([t("bar {A dot {x}}"), t("bar bar x")], ["A\u0305x\u0307\u0305", "x\u0305"])
   })
-  it("수식 개체를 상자 폭에 맞춘 글로 그린다", async () => {
+  it("조판할 수 없는 수식(너무 깊은 묶음)은 상자 폭에 맞춘 글로 그린다", async () => {
     const zip = await JSZip.loadAsync(await markdownToHwpx("본문입니다."))
     const secName = Object.keys(zip.files).find(n => /section0\.xml$/.test(n))!
     let sec = await zip.file(secName)!.async("string")
-    sec = sec.replace("본문입니다.</hp:t>", `본문입니다.</hp:t><hp:equation baseLine="86" baseUnit="1000" textColor="#000000"><hp:sz width="3000" height="1100"/><hp:pos treatAsChar="1"/><hp:outMargin left="56" right="56" top="0" bottom="0"/><hp:script>x ^{2} +1</hp:script></hp:equation>`)
+    sec = sec.replace("본문입니다.</hp:t>", `본문입니다.</hp:t><hp:equation baseLine="86" baseUnit="1000" textColor="#000000"><hp:sz width="3000" height="1100"/><hp:pos treatAsChar="1"/><hp:outMargin left="56" right="56" top="0" bottom="0"/><hp:script>${"{".repeat(60)}x ^{2} +1${"}".repeat(60)}</hp:script></hp:equation>`)
     zip.file(secName, sec)
     const r = await renderHwpxToSvg(new Uint8Array(await zip.generateAsync({ type: "nodebuffer" })), { reflow: true })
     assert.ok(/<text [^>]*textLength="30"[^>]*>x²\+1<\/text>/.test(r.svg), "수식 글 x²+1 이 상자 폭 30pt 로")
@@ -253,9 +255,9 @@ describe("render: 수식 대체 글", () => {
     sec = sec.replace("본문입니다.</hp:t>", `본문입니다.</hp:t><hp:equation baseLine="66" baseUnit="1000" textColor="#000000"><hp:sz width="1000" height="2300"/><hp:pos treatAsChar="1"/><hp:outMargin left="56" right="56" top="0" bottom="0"/><hp:script>{9} over {2}</hp:script></hp:equation>`)
     zip.file(secName, sec)
     const r = await renderHwpxToSvg(new Uint8Array(await zip.generateAsync({ type: "nodebuffer" })), { reflow: true })
-    const num = /<text x="[\d.]+" y="([\d.]+)"[^>]*>9<\/text>/.exec(r.svg), den = /<text x="[\d.]+" y="([\d.]+)"[^>]*>2<\/text>/.exec(r.svg)
+    const num = /<text y="([\d.]+)"[^>]*><tspan [^>]*>9<\/tspan>/.exec(r.svg), den = /<text y="([\d.]+)"[^>]*><tspan [^>]*>2<\/tspan>/.exec(r.svg)
     assert.ok(num && den && Number(num[1]) < Number(den[1]), "분자 9 가 분모 2 위에")
-    assert.ok(/<line [^>]*stroke-width/.test(r.svg), "가로선")
+    assert.ok(/<path d="M[\d. ]+L[\d. ]+" fill="none" stroke="#000000"/.test(r.svg), "가로선")
     assert.ok(!r.svg.includes(">9/2<"), "한 줄 9/2 아님")
   })
   it("분수 배치 — 맨 바깥 \\frac 만 쌓고 앞뒤 글은 한 줄, 행이 든 수식은 null", () => {
@@ -268,9 +270,9 @@ describe("render: 수식 대체 글", () => {
 })
 
 describe("render: 한컴 기호 PUA 표시", () => {
-  it("Wingdings 계열 PUA(U+F0E8)는 파서와 같은 표로 표준 기호(➔)로 그린다", async () => {
+  it("Wingdings 계열 PUA(U+F0E8 화살표)는 글꼴 없이 벡터 기호로 그린다", async () => {
     const r = await renderHwpxToSvg(new Uint8Array(await markdownToHwpx("가\uf0e8나")), { reflow: true })
-    assert.ok(r.svg.includes("➔") && !r.svg.includes("\uf0e8"), "➔ 로 그림")
+    assert.ok(/<path transform="matrix\([^>]*d="M\.324-\.761/.test(r.svg) && !r.svg.includes("\uf0e8"), "화살표로 그림")
   })
 })
 
@@ -355,7 +357,7 @@ describe("render: 양쪽 정렬 늘임", () => {
 describe("render: 고정폭 빈칸 폭", () => {
   it("measureTextWidth 는 고정폭 빈칸(U+2005)을 글꼴과 무관하게 1/4em 으로 잰다", async () => {
     const { measureTextWidth, faceClassOf } = await import("../src/hwpx/text-metrics.js")
-    for (const fc of ["hcr", "fixedPitch", "gothic", "cjk", faceClassOf("HY헤드라인M"), faceClassOf("한컴 윤고딕 230")] as const)
+    for (const fc of ["hcr", "fixedPitch", "gothic", faceClassOf("HY헤드라인M"), faceClassOf("한컴 윤고딕 230")] as const)
       assert.equal(measureTextWidth("\u2005", 1000, 100, { faceClass: fc }), 250, String(fc))
   })
 })

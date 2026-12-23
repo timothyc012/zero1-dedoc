@@ -15,6 +15,8 @@ async function docWith(after: string, sections: string[] = []): Promise<Uint8Arr
   const first = sec0.replace(/<\/hp:p>/, `${seg(0)}</hp:p>`).replace("</hs:sec>", `${after}</hs:sec>`)
   zip.file("Contents/section0.xml", first)
   sections.forEach((s, i) => zip.file(`Contents/section${i + 1}.xml`, s))
+  // header 구역 수도 맞춘다(한컴은 secCnt 만큼만 연다)
+  if (sections.length) zip.file("Contents/header.xml", (await zip.file("Contents/header.xml")!.async("string")).replace(/secCnt="\d+"/, `secCnt="${sections.length + 1}"`))
   return new Uint8Array(await zip.generateAsync({ type: "nodebuffer" }))
 }
 
@@ -56,7 +58,7 @@ describe("render: 쪽 테두리·배경 보이기", () => {
       const zip = await JSZip.loadAsync(await markdownToHwpx("본문"))
       let sec = await zip.file("Contents/section0.xml")!.async("string")
       sec = sec.replace(/border="SHOW_ALL" fill="SHOW_ALL"/, `border="${border}" fill="${fill}"`)
-        .replace("</hp:secPr>", `<hp:pageBorderFill type="BOTH" borderFillIDRef="9" textBorder="PAPER" headerInside="0" footerInside="0" fillArea="PAPER"><hp:offset left="1984" right="1984" top="5669" bottom="1984"/></hp:pageBorderFill></hp:secPr>`)
+        .replace("</hp:secPr>", `<hp:pageBorderFill type="BOTH" borderFillIDRef="9" textBorder="CONTENT" headerInside="0" footerInside="0" fillArea="PAPER"><hp:offset left="1984" right="1984" top="5669" bottom="1984"/></hp:pageBorderFill></hp:secPr>`)
         .replace(/<\/hp:p>/, `${seg(0)}</hp:p>`)
         .replace("</hs:sec>", para(0, "둘째", `pageBreak="1"`) + para(0, "셋째", `pageBreak="1"`, `<hp:ctrl><hp:pageHiding hideHeader="0" hideFooter="0" hideMasterPage="0" hideBorder="1" hideFill="1" hidePageNum="0"/></hp:ctrl>`) + "</hs:sec>")
       zip.file("Contents/section0.xml", sec)
@@ -65,7 +67,7 @@ describe("render: 쪽 테두리·배경 보이기", () => {
       head = head.replace(/<hh:borderFills itemCnt="(\d+)">/, (_m, n) => `<hh:borderFills itemCnt="${Number(n) + 1}"><hh:borderFill id="9" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">${edge("leftBorder")}${edge("rightBorder")}${edge("topBorder")}${edge("bottomBorder")}<hc:fillBrush xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core"><hc:winBrush faceColor="#203864" hatchColor="#000000" alpha="0"/></hc:fillBrush></hh:borderFill>`)
       zip.file("Contents/header.xml", head)
       const r = await renderHwpxPages(new Uint8Array(await zip.generateAsync({ type: "nodebuffer" })))
-      return [...r.pageSvgs.values()].map(svg => `${/fill="#203864"/i.test(svg) ? "F" : "-"}${svg.includes(`x1="19.84" y1="56.69" x2="575.44" y2="56.69"`) ? "B" : "-"}`)
+      return [...r.pageSvgs.values()].map(svg => `${/fill="#203864"/i.test(svg) ? "F" : "-"}${svg.includes(`x1="19.67" y1="56.69" x2="575.61" y2="56.69"`) ? "B" : "-"}`)
     }
     assert.deepEqual(await pages("SHOW_ALL", "SHOW_ALL"), ["FB", "FB", "--"])
     assert.deepEqual(await pages("HIDE_FIRST", "SHOW_FIRST"), ["F-", "-B", "--"])
@@ -203,7 +205,7 @@ describe("render: 구역 첫 빈 문단과 같은 vertpos 0 에 저장된 다음
 })
 
 describe("render: 본문 바닥을 넘는 문단 기준 그림", () => {
-  it("다음 쪽 첫 문단이 그림(위 캡션 포함) 높이 자리에 저장됐으면 그림은 다음 쪽 맨 위, 앵커 쪽 뒤 문단은 그 쪽에 남는다", async () => {
+  it("본문 바닥을 넘는 그림(위 캡션 포함)은 다음 쪽 맨 위, 앵커 쪽 뒤 문단은 그 쪽에 남는다", async () => {
     // rhwp issue9698 top_caption_picture_next_page 한컴 2020 PDF 3·4쪽: 43560 에 앵커한 위 캡션 그림(25380 + 캡션 1100 + 간격 850)이 3쪽 바닥을 넘어
     // 4쪽 맨 위, 다음 쪽 첫 문단 저장 줄 27330 = 그림 몫. 앵커 쪽에 그려 그림이 용지 밖으로 잘리고 뒤 문단 "7) [싱가폴]" 을 덮었다
     const pic = `<hp:pic id="1" zOrder="1" numberingType="PICTURE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES"><hp:sz width="40000" widthRelTo="ABSOLUTE" height="25380" heightRelTo="ABSOLUTE"/>` +
@@ -217,8 +219,8 @@ describe("render: 본문 바닥을 넘는 문단 기준 그림", () => {
       return { cap: where("그림캡션"), same: where("같은쪽"), next: where("다음쪽") }
     }
     assert.deepEqual(await pages(27330), { cap: [2], same: [1], next: [2] })
-    // 다음 쪽 첫 문단이 그림 몫 자리가 아니면 한컴이 그림을 앵커 쪽에 둔 것이다: 종전대로
-    assert.deepEqual((await pages(1000)).cap, [1])
+    // 다음 쪽 첫 문단이 어디에 저장됐든 같다
+    assert.deepEqual((await pages(1000)).cap, [2])
   })
 
   it("바로 뒤 문단이 쪽 나누기 문단이면 그림만 다음 쪽 맨 위, 쪽 나누기 문단은 그다음 쪽", async () => {
@@ -227,14 +229,14 @@ describe("render: 본문 바닥을 넘는 문단 기준 그림", () => {
     const pic = `<hp:pic id="1" zOrder="1" numberingType="PICTURE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES"><hp:sz width="40000" widthRelTo="ABSOLUTE" height="30000" heightRelTo="ABSOLUTE"/>` +
       `<hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>` +
       `<hp:outMargin left="0" right="0" top="0" bottom="0"/><hc:img xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" binaryItemIDRef="p"/></hp:pic>`
-    const pages = async (picV: number) => {
-      const r = await renderHwpxPages(await docWith(para(38400, "앞") + para(picV, "", "", pic) + para(500, "다음장", `pageBreak="1"`)))
+    const pages = async (picV: number, front = 38400) => {
+      const r = await renderHwpxPages(await docWith(para(front, "앞") + para(picV, "", "", pic) + para(500, "다음장", `pageBreak="1"`)))
       const img = r.scene.regions.find(g => g.type === "image" && g.sourceId === "p")
       return [img?.page, [...r.pageSvgs].filter(([, svg]) => svg.includes(">다음장<")).map(([n]) => n)]
     }
     assert.deepEqual(await pages(40000), [2, [3]])
-    // 줄이 앞 개체에 밀려 문단 위보다 아래에 저장됐으면(문단 위 40000, 줄 70000) 그 줄 자리로 넘침을 따지지 않는다: 종전대로 앵커 쪽
-    assert.deepEqual(await pages(70000), [1, [2]])
+    // 줄이 그림에 밀려 문단 위보다 아래에 저장됐으면(문단 위 30000, 줄 60000) 줄이 아니라 문단 위에서 잰다: 그림 바닥 60000 은 앵커 쪽에 든다
+    assert.deepEqual(await pages(60000, 28400), [1, [2]])
   })
 })
 

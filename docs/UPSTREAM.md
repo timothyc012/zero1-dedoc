@@ -207,3 +207,11 @@ The public 200-document evaluator (OpenDataLoader 7af1d8f4d0c09f51ea1a5c6ba5f66e
 Merged upstream f8258ef26 (v4.26.5) over af40b53e. Raw XLS/XLSX cell provenance and uncached-formula marks now sit beside upstream's HYPERLINK links in `src/xls/cell.ts` and `src/xlsx/parser.ts`; German recognition and the fork identity are unchanged. Upstream 4.26.4 turns `reflowPages` on by default for HWP and HWPX, and 4.26.5 escapes a trailing `\` and entity-like text such as `&lt;` in Markdown. `hono` moved to 4.13.28 (GHSA-fchq-xxfc-3c5m).
 
 OpenDataLoader (7af1d8f4d0c09f51ea1a5c6ba5f66e993286d109, unchanged evaluator, 200 PDFs, none missing): with OCR off all 200 outputs are byte-identical to v4.26.1, so the score stays 0.939549. With automatic OCR the score is 0.965507 and no document changed, so no new score file is stored. German smoke, type check, build and `npm audit --omit dev` passed. Of 8,968 tests, 20 time-limit tests failed and one was cancelled while the machine was heavily loaded; each passed when rerun with less load or with the suite's own CI limits. The private Korean corpus was unavailable.
+
+## 2026-12-23 · Kordoc v4.26.9
+
+Merged upstream 918bb1468 (v4.26.9) over 54faacd3, taking 4.26.6 to 4.26.9 together. The fork's `ocrLanguage` and upstream's experimental `ocrWatermark` are both accepted; the recognized-line rotation the fork records stays beside upstream's watermark row ordering. Upstream now stores page-break joins as a linked list in `src/pdf/line-wrap.ts`, so `mapPageBreakText` cleans each part of that list; the fork's page-margin and link-label rules still decide the joins. Symlink tests keep the fork's `symlinkOrSkip` helper.
+
+Behaviour that changes for users: text watermarks in PDFs (for example 대외비) come out as the first paragraph of their page instead of inside tables and sentences. The "OCR applied" notice is no longer shown when OCR changed no page.
+
+OpenDataLoader (7af1d8f4d0c09f51ea1a5c6ba5f66e993286d109, unchanged evaluator, 200 PDFs, none missing): all 200 outputs are byte-identical to v4.26.5, both with OCR off (0.939549) and with automatic OCR (0.965507). The 29 HWP, HWPX and Office fixtures in `tests` also convert identically. German smoke, type check, build and `npm audit --omit dev` passed; 10,068 tests passed, none failed. The private Korean corpus was unavailable.
