@@ -15,11 +15,12 @@
  */
 
 import JSZip from "jszip"
-import { blocksToMarkdown, tableBudgetWarning } from "../table/builder.js"
+import { blocksToMarkdown, showEmptyColumnTables, tableBudgetWarning } from "../table/builder.js"
 import { liftCellPages, stampCellParaPages, unframeLayoutTables } from "../table/layout-frames.js"
-import { tableCacheWarning, tablePageWarning, tableUnsizedWarning, reflowPageWarning, reflowLimitWarning, clearRowPages } from "../hwp-table-page.js"
+import { tableCacheWarning, tablePageWarning, tableUnsizedWarning, clearRowPages } from "../hwp-table-page.js"
+import { MAX_AUTO_REFLOW, reflowPageWarning, reflowStopWarning, reflowFailWarning, reflowBudgetWarning } from "../reflow-notices.js"
 import { renderedSectionPages } from "./page-reflow-fallback.js"
-import { MAX_PROBE_PAGES, type PageProbe } from "../render/page-probe.js"
+import { MAX_PROBE_MS, type PageProbe } from "../render/page-probe.js"
 import { splitRowPagedTables } from "../hwp-table-page.js"
 import type { DocumentMetadata, InternalParseResult, IRBlock, OutlineItem, ParseOptions, ParseWarning } from "../types.js"
 import { KordocError, precheckZipSize } from "../utils.js"
@@ -32,6 +33,7 @@ import { applyPageText, createSectionShared, MAX_DECOMPRESS_SIZE, MAX_ZIP_ENTRIE
 import { extractHwpxStyles, detectHwpxHeadings } from "./styles.js"
 import { parseSectionDocument, readSectionXml } from "./section-walker.js"
 import { blankSection } from "./page-dom.js"
+import { hwpxSectionTrail } from "../page-trail-break.js"
 import { extractImagesFromZip } from "./images.js"
 import { extractHwpxMetadata } from "./metadata.js"
 import { extractFromBrokenZip, resolveSectionPaths, readKordocLayout } from "./zip-sections.js"
@@ -68,8 +70,9 @@ export function withKnownEntryTexts(buffer: ArrayBuffer, texts: ReadonlyMap<stri
 }
 
 /** chartScan: chartImages 차트 준비를 미리 거르지 않는다(차트 요소를 본 뒤 다시 읽을 때).
- *  probe: reflowPages 로 렌더러가 그린 쪽(조판 캐시로 못 센 구역이 있어 다시 읽을 때) */
-export async function parseHwpxDocument(buffer: ArrayBuffer, options?: ParseOptions, chartScan = false, probe?: PageProbe | null): Promise<InternalParseResult> {
+ *  probe: reflowPages 로 렌더러가 그린 쪽(조판 캐시로 못 센 구역이 있어 다시 읽을 때).
+ *  auto: 공개 parse 에 reflowPages 를 주지 않은 기본 경로(큰 문서는 다시 짜지 않는다, MAX_AUTO_REFLOW) */
+export async function parseHwpxDocument(buffer: ArrayBuffer, options?: ParseOptions, chartScan = false, probe?: PageProbe | null, auto = false): Promise<InternalParseResult> {
   const known = knownEntryTexts.get(buffer)
   // Best-effort 사전 검증 — CD 선언 크기 기반 (위조 가능, 실제 방어는 per-file 누적 체크)
   precheckZipSize(buffer, MAX_DECOMPRESS_SIZE, MAX_ZIP_ENTRIES)
@@ -155,6 +158,8 @@ export async function parseHwpxDocument(buffer: ArrayBuffer, options?: ParseOpti
   let parsedSections = 0
   /** 구역마다 렌더러가 찍지 않는 문서 끝 빈 구역 후보면 그 구역이 더한 쪽 수, 아니면 -1 */
   const blankPages: number[] = []
+  /** 구역마다 마지막 구역이면 세지 않을 끝 쪽 나누기 빈 문단 쪽 수(page-trail-break.ts) */
+  const trailPages: number[] = []
   for (let si = 0; si < sectionPaths.length; si++) {
     const file = zip.file(sectionPaths[si])
     if (!file) { chartSource?.skip(sectionPaths[si]); continue }
@@ -175,6 +180,7 @@ export async function parseHwpxDocument(buffer: ArrayBuffer, options?: ParseOpti
       for (const b of section) allBlocks.push(b)
       sectionRanges.push({ sectionNum: si + 1, start, end: allBlocks.length })
       blankPages[si] = si > 0 && section.length === 0 && blankSection(document.documentElement as unknown as Element) ? shared.pageState.base - baseBefore : -1
+      trailPages[si] = hwpxSectionTrail.get(document.documentElement as unknown as Element) ?? 0
       parsedSections++
       options?.onProgress?.(parsedSections, sectionPaths.length)
     } catch (secErr) {
@@ -186,13 +192,16 @@ export async function parseHwpxDocument(buffer: ArrayBuffer, options?: ParseOpti
     }
   }
   // 차트 파트가 빠진 차트 요소가 있었다(손상 문서): 차트 준비를 켜고 다시 읽어 생략 경고를 낸다
-  if (sawChartElement) return parseHwpxDocument(buffer, options, true, probe)
-  // reflowPages: 조판 캐시로 못 센 구역이 있으면 문서를 렌더러로 다시 짜 그린 쪽을 모아 한 번 더 읽는다
-  if (options?.reflowPages && !probe && !shared.pageState.allUsable && parsedSections > 0) {
+  if (sawChartElement) return parseHwpxDocument(buffer, options, true, probe, auto)
+  // reflowPages: 조판 캐시로 못 센 구역이 있으면 문서를 렌더러로 다시 짜 그린 쪽을 모아 한 번 더 읽는다(공개 parse·parseHwpx 는 기본 켬).
+  // 쪽·시간 상한(auto 는 문서 크기 상한도)에 닿거나 그리지 못하면 섹션 근사 그대로 두고 경고로 남긴다. 표 칸 예산을 넘은 문서는 렌더러도 그만큼 무거워 다시 짜지 않는다
+  if (options?.reflowPages && !probe && !shared.pageState.allUsable && parsedSections > 0 && shared.tableBudget.refused) warnings.push(reflowBudgetWarning())
+  else if (options?.reflowPages && !probe && !shared.pageState.allUsable && parsedSections > 0) {
     const { probeRenderedPages } = await import("../render/document.js")
-    const rendered = await probeRenderedPages(buffer, "hwpx", options.password)
-    if (rendered?.stopped) warnings.push(reflowLimitWarning(MAX_PROBE_PAGES))
-    else if (rendered) return parseHwpxDocument(buffer, options, chartScan, rendered)
+    const rendered = await probeRenderedPages(buffer, "hwpx", options?.password, false, performance.now() + MAX_PROBE_MS, auto ? MAX_AUTO_REFLOW : undefined)
+    if (rendered?.stopped) warnings.push(reflowStopWarning(rendered.stopped))
+    else if (rendered) return parseHwpxDocument(buffer, options, chartScan, rendered, auto)
+    else warnings.push(reflowFailWarning())
   }
   // 칸 예산으로 표 대신 칸 글을 문단으로 낸 표가 있으면 경고 하나
   const budgetWarning = tableBudgetWarning(shared.tableBudget)
@@ -206,10 +215,15 @@ export async function parseHwpxDocument(buffer: ArrayBuffer, options?: ParseOpti
   const reflowFrom = layoutPages ? shared.pageState.reflowFrom : undefined
   if (reflowFrom != null) warnings.push(reflowPageWarning(reflowFrom))
   metadata.pageMode = reflowFrom != null ? "reflow" : layoutPages ? "layout" : "section"
+  // 다시 그린 쪽으로 읽었는데도 섹션 근사면(그린 쪽을 문단에 맞추지 못함) 경로를 경고로 남긴다
+  if (probe && !layoutPages) warnings.push(reflowFailWarning())
   // 문서 끝의 빈 구역(글·개체·바탕쪽 없음)은 쪽으로 세지 않는다 — 렌더러도 찍지 않는다(licbyl2 과세자료 제출 서식 HWPX 한컴 PDF 1쪽:
   // 서식 구역 뒤 빈 구역이 조판 캐시로 한 쪽이라 2쪽이었다)
   let tailBlank = 0
-  for (let si = sectionPaths.length - 1; si > 0 && (blankPages[si] ?? -1) >= 0; si--) tailBlank += blankPages[si]
+  let lastSec = sectionPaths.length - 1
+  for (; lastSec > 0 && (blankPages[lastSec] ?? -1) >= 0; lastSec--) tailBlank += blankPages[lastSec]
+  // 내용 있는 마지막 구역 끝의 쪽 나누기 빈 문단 쪽도 렌더처럼 세지 않는다(앞 쪽 내용이 본문 위 40% 를 넘을 때, page-trail-break.ts)
+  tailBlank += trailPages[lastSec] ?? 0
   metadata.pageCount = layoutPages ? Math.max(shared.pageState.base - tailBlank, 1) : sectionPaths.length
   if (!layoutPages) {
     // 섹션 근사 — 종전(v4.7.2까지) 의미 그대로 pageNumber = 섹션 번호
@@ -241,6 +255,8 @@ export async function parseHwpxDocument(buffer: ArrayBuffer, options?: ParseOpti
   stampCellParaPages(blocks)
   const shown = options?.layoutTables === "keep" ? blocks : unframeLayoutTables(blocks, !!options?.keepTrailingEmptyCols)
   if (options?.layoutTables !== "keep") liftCellPages(shown)
+
+  if (options?.keepTrailingEmptyCols) showEmptyColumnTables(shown)
 
   // 스타일 기반 헤딩 감지
   detectHwpxHeadings(shown, styleMap, shared.tocTexts)

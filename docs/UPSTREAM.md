@@ -201,3 +201,9 @@ The two hash-pinned German smoke inputs passed. Type checking and the distributi
 Merged upstream 22eec3a534a7ce7d73910760f5bff7452643c037 over e2f2ae66. Retained raw XLS/XLSX cell provenance alongside superscript and subscript markup and kept the deterministic ODT range check. The upstream DOCX, presentation, HWP and PDF changes are included.
 
 The public 200-document evaluator (OpenDataLoader 7af1d8f4d0c09f51ea1a5c6ba5f66e993286d109) returned the same totals with automatic OCR (0.965507) and explicit OCR off (0.939549) as the prior build. See [document-level comparison](benchmarks/zero1-v4.26.1.csv). German smoke passed. The private Korean corpus was unavailable.
+
+## 2026-12-22 · Kordoc v4.26.5
+
+Merged upstream f8258ef26 (v4.26.5) over af40b53e. Raw XLS/XLSX cell provenance and uncached-formula marks now sit beside upstream's HYPERLINK links in `src/xls/cell.ts` and `src/xlsx/parser.ts`; German recognition and the fork identity are unchanged. Upstream 4.26.4 turns `reflowPages` on by default for HWP and HWPX, and 4.26.5 escapes a trailing `\` and entity-like text such as `&lt;` in Markdown. `hono` moved to 4.13.28 (GHSA-fchq-xxfc-3c5m).
+
+OpenDataLoader (7af1d8f4d0c09f51ea1a5c6ba5f66e993286d109, unchanged evaluator, 200 PDFs, none missing): with OCR off all 200 outputs are byte-identical to v4.26.1, so the score stays 0.939549. With automatic OCR the score is 0.965507 and no document changed, so no new score file is stored. German smoke, type check, build and `npm audit --omit dev` passed. Of 8,968 tests, 20 time-limit tests failed and one was cancelled while the machine was heavily loaded; each passed when rerun with less load or with the suite's own CI limits. The private Korean corpus was unavailable.

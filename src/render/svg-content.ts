@@ -18,6 +18,8 @@ import { maxOf } from "./layout.js"
 import { mulAffine, objectGeometry, renderingMatrix, shapeGeometry, rotatedBounds, SHAPE_TAGS, type Affine, type RegionRotation } from "./shape-geometry.js"
 import { anchorObject, linePushedBy, paraVertOffset, stackedFloatTops } from "./object-anchor.js"
 import type { RenderProbe } from "./page-probe.js"
+import { isWmf, wmfToSvg, type WmfBudget } from "./wmf-svg.js"
+import { wmfBitmap } from "../image/wmf.js"
 
 export function escapeXml(s: string): string {
   // XML 1.0 에 쓸 수 없는 글자를 지운다: C0 제어문자(탭 0x09·개행 0x0A·CR 0x0D는 유지), U+FFFE·U+FFFF, 짝 없는 대리 쌍.
@@ -81,6 +83,12 @@ export interface Ctx {
   parentStack: string[]
   /** 앞선 구역들의 페이지 수 누계 — 전역 1-based 페이지 = pageBase + page + 1 */
   pageBase: number
+  /** 문서 전체 쪽 수(전체 쪽 수 필드가 있고 구역이 여럿인 문서만). 없으면 이 구역까지의 쪽 수가 전체다 */
+  totalPages?: number
+  /** 쪽 수만 구한다: 구역을 쪽으로 나누고 그리지 않는다 */
+  countOnly?: boolean
+  /** 문단을 그리기 전에 그 문단의 쪽 번호·전체 쪽 수 필드 글을 그리는 쪽의 값으로 적는다 */
+  fillPageFields?: (p: Element, page: number) => void
   /** 앞선 구역에서 이어지는 찍는 쪽 번호 누계: 새 번호(newNum)로 다시 센 구역 뒤는 쪽 수 누계(pageBase)와 다르다 */
   pageNumBase: number
   /** 앞선 구역의 쪽 번호 위치(pageNum): 위치 컨트롤이 없는 구역은 이것을 잇는다 */
@@ -97,8 +105,8 @@ export interface Ctx {
 export interface PageNumDecl { el: Element; page: number; prId: string | null }
 export interface PaintJob { page: number; layer: number; z: number; draw: () => void; body?: boolean }
 
-/** 그림 원본(바이트·MIME). 조판 장면은 이것만 든다: data URI(base64 로 1.33배)는 쪽 SVG 를 조립할 때 그 쪽이 쓰는 그림만 만든다 */
-export interface RenderImage { bytes: Uint8Array; mime: string; symId?: string; orgW?: number; orgH?: number }
+/** 그림 원본(바이트·MIME). 조판 장면은 이것만 든다: data URI(base64 로 1.33배)는 쪽 SVG 를 조립할 때 그 쪽이 쓰는 그림만 만든다. wmf 는 문서 그림이 함께 쓰는 WMF 변환 상한 */
+export interface RenderImage { bytes: Uint8Array; mime: string; symId?: string; orgW?: number; orgH?: number; wmf?: WmfBudget }
 
 /**
  * 그림을 싣는 defs 항목(그림 심볼·그림 채움 무늬): 조립할 때 head + data URI + tail 로 푼다.
@@ -110,8 +118,20 @@ export type SvgDef = string | ImageDef
 /** 그림 원본 → data URI(MIME 은 고정 낱말, base64 는 XML 에 그대로 쓸 수 있는 글자뿐) */
 export function imageDataUri(img: RenderImage): string {
   const b = img.bytes
+  // WMF 는 브라우저·래스터가 못 그린다 — 비트맵 하나만 든 WMF 는 그 BMP, 벡터 WMF 는 SVG 로 바꿔 싣는다(rhwp issue5866 memo_field 의 메모 그림 WMF 가 빈 자리였다)
+  if (isWmf(b)) {
+    let conv = wmfUriMemo.get(img)
+    if (conv === undefined) {
+      const bmp = wmfBitmap(b), svg = bmp ? null : wmfToSvg(b, img.wmf)
+      conv = bmp ? `data:image/bmp;base64,${Buffer.from(bmp).toString("base64")}` : svg ? `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}` : null
+      wmfUriMemo.set(img, conv)
+    }
+    if (conv) return conv
+  }
   return `data:${img.mime};base64,${Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("base64")}`
 }
+/** WMF 그림을 바꾼 data URI(바꾸지 못하면 null) — 쪽마다 다시 바꾸지 않는다 */
+const wmfUriMemo = new WeakMap<RenderImage, string | null>()
 
 /** defs 항목 → SVG 글. 그림 항목은 여기서 data URI 를 만든다(uri 를 주면 그 글) */
 export function svgDefText(d: SvgDef, uri?: (img: RenderImage) => string): string {
@@ -337,7 +357,10 @@ function advanceTo(m: ParaModel, styles: RenderStyles, plan: LinePlan, upto: num
  *   셀/중첩 콘텐츠는 전달하지 않아 호스트의 ctx.page 를 상속한다.
  */
 export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx: Ctx, depth: number, segPages?: number[]): void {
-  if (depth > 16) { warnOnce(ctx, "depth", "중첩 깊이 16 초과 — 이하 생략"); return }
+  // 그리기 깊이(표 하나 = 표 + 칸 문단 2) 상한. 요소 깊이는 읽을 때 MAX_XML_DEPTH 로 이미 잘렸다. 표를 아홉 번 중첩한 칸 글(깊이 19)을
+  // 16 에서 잘라 한컴 PDF 네 쪽 글이 빈 칸 틀로 나왔다(docs1094 73498)
+  if (depth > 64) { warnOnce(ctx, "depth", "중첩 깊이 64 초과: 이하 생략"); return }
+  ctx.fillPageFields?.(p, segPages?.[0] ?? ctx.page)
   const m = buildPara(p)
   const numText = nextParaNumber(ctx.nums, m.paraPrId != null ? ctx.styles.paraGeom.get(m.paraPrId) : undefined)
   if (m.segs.length === 0) {
@@ -551,6 +574,14 @@ export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx:
     const top = ctx.paraTops?.get(p)
     ctx.escOrigin = top !== undefined ? { x: ox, y: oy + top, w: areaW } : undefined
   }
+  /** 문단에 떠 있는 개체가 있을 때 한 번만 구하는 값: 문단 기준 위아래 배치 개체 수, 글도 인라인 개체도 없는 문단인가, 마지막 글자 자리(개체마다 문단 전체를
+   *  다시 훑으면 개체 수의 제곱이다. 한 문단에 떠 있는 표 4천 개 8초) */
+  let tbFloats = 0, noInk = false, lastInk = -1
+  if (m.objs.some(q => !q.inline)) {
+    tbFloats = m.objs.filter(q => !q.inline && (q.el.getAttribute("textWrap") ?? "TOP_AND_BOTTOM") === "TOP_AND_BOTTOM" && (findChildByLocalName(q.el, "pos")?.getAttribute("vertRelTo") ?? "PARA") === "PARA").length
+    noInk = !m.objs.some(q => q.inline) && !m.chars.some(c => c.ch !== "" && !c.nb && c.ch.trim() !== "")
+    m.chars.forEach((c, i) => { if (c.ch.trim() !== "") lastInk = i })
+  }
   for (const o of m.objs) {
     if (o.inline) {
       let planIdx = 0
@@ -618,8 +649,7 @@ export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx:
         // 칸 안 문단의 글 뒤·앞·어울림 개체는 위 간격 앞(칸 안 문단 영역 위)이 원점이다(같은 판 한컴 PDF: 위 간격 500 칸 문단의 vertOffset 0 글 뒤 그림이 줄보다 5pt 위)
         else if (depth > 0 && start > top0 && Math.abs(baseV - start) <= 100) { objBaseV = top0; if (anchorLineV === baseV) anchorLineV = top0 }
       }
-      const tbFloats = m.objs.filter(q => !q.inline && (q.el.getAttribute("textWrap") ?? "TOP_AND_BOTTOM") === "TOP_AND_BOTTOM" && (findChildByLocalName(q.el, "pos")?.getAttribute("vertRelTo") ?? "PARA") === "PARA").length
-      let stay = tbFloats < 2 && !m.objs.some(q => q.inline) && !m.chars.some(c => c.ch !== "" && !c.nb && c.ch.trim() !== "")
+      let stay = tbFloats < 2 && noInk
       // 제자리 줄 문단의 개체는 문단 영역 위(위 간격 앞)에 놓인다 — reflow 와 같다(한컴 PDF: 위 간격 1000 문단의 표가 줄보다 10pt 위)
       const sbA = m.paraPrId != null ? ctx.styles.paraGeom.get(m.paraPrId)?.spaceBefore ?? 0 : 0
       // 줄이 개체만큼 밀려 저장됐으면 제자리가 아니다 — 줄 자리에 두면 그림이 쪽 밖으로 밀려났다
@@ -643,8 +673,8 @@ export function drawPara(p: Element, ox: number, oy: number, areaW: number, ctx:
       const firstLine = anchorLineV === undefined || anchorLineV === baseV
       let { x, y } = anchorObject(o, ax, oy, objBaseV, aw, ctx, anchorLineV, stay ? sbA : false, (firstLine || wrapA === "SQUARE") && pTop !== undefined && pTop < baseV ? pTop : undefined, anchorLineH, firstLine ? sbA : 0,
         // 문단 중간 글자 앵커인데 첫 줄부터 앵커 줄만큼 좁게 저장됐으면 개체는 문단 위에 있다(같은 판 한컴 PDF: 둘째 줄 앵커 사진, 네 줄 모두 34602)
-        m.chars.slice(o.index).some(c => c.ch.trim() !== "") && !!anchorSeg && plans.length > 0 && plans[0].seg !== anchorSeg &&
-          Math.abs(plans[0].seg.horzsize - anchorSeg.horzsize) <= 100 && anchorSeg.horzpos + anchorSeg.horzsize < aw - 1000 ? "top" : m.chars.slice(o.index).some(c => c.ch.trim() !== "") ? "mid" : "end")
+        lastInk >= o.index && !!anchorSeg && plans.length > 0 && plans[0].seg !== anchorSeg &&
+          Math.abs(plans[0].seg.horzsize - anchorSeg.horzsize) <= 100 && anchorSeg.horzpos + anchorSeg.horzsize < aw - 1000 ? "top" : lastInk >= o.index ? "mid" : "end")
       if (carried !== undefined) {
         y = oy + carried + num(findChildByLocalName(o.el, "outMargin"), "top") + paraVertOffset(findChildByLocalName(o.el, "pos"))
       }

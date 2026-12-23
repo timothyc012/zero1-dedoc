@@ -586,6 +586,28 @@ describe("DOCX 하이퍼링크 (손실 수정)", () => {
     if (!result.success) return
     assert.ok(result.markdown.includes("[목차항목](#_Toc123)"), `markdown: ${result.markdown}`)
   })
+
+  it("외부 하이퍼링크의 w:anchor 조각 → [text](url#anchor)", async () => {
+    const buffer = await createDocx(
+      `<w:p><w:hyperlink r:id="rId100" w:anchor="sec-2"><w:r><w:t>절 링크</w:t></w:r></w:hyperlink></w:p>`,
+      { relationships: REL("rId100", "https://example.com/page") },
+    )
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.ok(result.markdown.includes("[절 링크](https://example.com/page#sec-2)"), `markdown: ${result.markdown}`)
+  })
+
+  it("주소에 이미 # 조각이 있으면 w:anchor 를 덧붙이지 않는다", async () => {
+    const buffer = await createDocx(
+      `<w:p><w:hyperlink r:id="rId100" w:anchor="sec-2"><w:r><w:t>절 링크</w:t></w:r></w:hyperlink></w:p>`,
+      { relationships: REL("rId100", "https://example.com/page#top") },
+    )
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.ok(result.markdown.includes("[절 링크](https://example.com/page#top)"), `markdown: ${result.markdown}`)
+  })
 })
 
 describe("DOCX 이미지 본문 링크 (누락 수정)", () => {
@@ -705,11 +727,11 @@ describe("DOCX 과학 문서 보충자료 (#104·#105·#107·#108)", () => {
     assert.equal(r.blocks[2].text, "$$E=mc$$")
   })
 
-  it("#105 w:sym — Symbol 글꼴은 유니코드로, 그림 글꼴(Wingdings)은 건너뛴다", async () => {
+  it("#105 w:sym — Symbol 글꼴은 유니코드로, 코드표를 모르는 그림 글꼴(Webdings)은 건너뛴다", async () => {
     const sym = (font: string, ch: string) => `<w:r><w:sym w:font="${font}" w:char="${ch}"/></w:r>`
     const buf = await createDocx(`<w:p>${t("Molar mass in kg")}${sym("Symbol", "F0D7")}${t("mol, stored at 4 ")}` +
       `${sym("Symbol", "F0B0")}${t("C in 0.25")}${sym("Symbol", "F0B4")}${t(" PBS with 1 ")}${sym("Symbol", "F06D")}` +
-      `${t("M ")}${sym("Wingdings", "F0FC")}${sym("Times New Roman", "2264")}${sym("Symbol", "F0A3")}${sym("Symbol", "F044")}</w:p>`)
+      `${t("M ")}${sym("Webdings", "F0FC")}${sym("Times New Roman", "2264")}${sym("Symbol", "F0A3")}${sym("Symbol", "F044")}</w:p>`)
     const r = await parse(buf)
     assert.equal(r.success, true)
     if (!r.success) return

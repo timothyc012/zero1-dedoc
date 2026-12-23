@@ -6,6 +6,7 @@
 import { findChildByLocalName } from "../hwpx/parser-shared.js"
 import { ln, elements, num, findFirst, buildPara, measureTableHeight } from "./para-model.js"
 import type { PageGeom } from "./svg-content.js"
+import type { RenderStyles } from "./head-styles.js"
 import { maxOf } from "./layout.js"
 import { imagePixelCount } from "../qr.js"
 import { MAX_PIXELS } from "../image/transcode.js"
@@ -16,7 +17,8 @@ import { MAX_PIXELS } from "../image/transcode.js"
  */
 export function splitSectionParts(root: Element): Element[] {
   const kids = Array.from(root.childNodes as unknown as Node[])
-  const starts = kids.map((n, i) => (n.nodeType === 1 && i > 0 && ln(n as Element) === "p" && kids.slice(0, i).some(k => k.nodeType === 1 && ln(k as Element) === "p") &&
+  const first = kids.findIndex(k => k.nodeType === 1 && ln(k as Element) === "p")
+  const starts = kids.map((n, i) => (n.nodeType === 1 && i > first && ln(n as Element) === "p" &&
     elements(n as Element).some(r => ln(r) === "run" && elements(r).some(c => ln(c) === "secPr")) ? i : -1)).filter(i => i >= 0)
   if (!starts.length) return [root]
   const parts: Element[] = [root]
@@ -51,6 +53,37 @@ export function absoluteSizes(root: Element, g: PageGeom): void {
   }
 }
 
+/**
+ * 여백을 바꾸기 전 본문 폭으로 저장된 글 문단 줄이 시작하는 최상위 문단 순번, 없으면 −1. 한컴은 열 때 지금 본문 폭으로 다시 나누고 옛 쪽 경계를
+ * 따르지 않는다(rhwp issue10032 stale_body_width_lines 한컴 2020·2024 PDF 14쪽: 문단 51~141 의 저장 줄 폭 42520 = 좌우 여백 30mm 때 본문 폭,
+ * 지금 본문 48188. 저장 줄대로 15쪽).
+ * 개체 없는 글 문단의 줄 오른쪽 끝(horzpos + horzsize)이 모두 한 값이고 지금 오른쪽 끝(본문 폭 − 문단 오른쪽 여백)보다 1000 넘게 왼쪽인 문단부터,
+ * 그 뒤 개체 없는 글 문단이 모두 같은 옛 끝이고 열 개 이상일 때만. 줄 폭 0(폭을 적지 않은 저장)·지금 폭보다 넓은 줄과 다단·글 옆 개체 구역은 보지 않는다
+ */
+export function staleWidthStart(root: Element, BODY_W: number, styles: RenderStyles): number {
+  if (Array.from(root.getElementsByTagName("*") as unknown as Element[]).some(e => ln(e) === "colPr" && num(e, "colCount") > 1)) return -1
+  const ps = elements(root).filter(p => ln(p) === "p")
+  for (const p of ps) for (const r of elements(p)) if (ln(r) === "run") for (const o of elements(r)) {
+    const pos = findChildByLocalName(o, "pos")
+    if (pos && pos.getAttribute("treatAsChar") !== "1" && /^(SQUARE|TIGHT|THROUGH)$/.test(o.getAttribute("textWrap") ?? "")) return -1
+  }
+  const colW = Math.floor(BODY_W / 4) * 4
+  let start = -1, old = 0, count = 0
+  for (let i = 0; i < ps.length; i++) {
+    const p = ps[i], lsa = findChildByLocalName(p, "linesegarray")
+    const segs = lsa ? elements(lsa).filter(s => ln(s) === "lineseg") : []
+    const m = buildPara(p)
+    if (!segs.length || m.objs.length || !m.chars.some(c => c.ch.trim() !== "")) continue
+    const right = num(segs[0], "horzpos") + num(segs[0], "horzsize")
+    const exp = colW - (styles.paraGeom.get(p.getAttribute("paraPrIDRef") ?? "")?.marginRight ?? 0)
+    const stale = right > 0 && right < exp - 1000 && segs.every(s => Math.abs(num(s, "horzpos") + num(s, "horzsize") - right) <= 8)
+    if (start < 0) { if (stale) { start = i; old = right; count = 1 } continue }
+    if (!stale || Math.abs(right - old) > 8) return -1
+    count++
+  }
+  return count >= 10 ? start : -1
+}
+
 /** 최상위 문단 캐시가 쓸 수 없는지 — 쪽 나누기 없이 vertpos 0 인 문단이 셋 이상 잇달고, 그 앞 문단들 높이 합이 본문 높이 절반 이하 */
 export function staleTopCache(root: Element, BODY_H: number): boolean {
   if (BODY_H <= 0) return false
@@ -65,8 +98,18 @@ export function staleTopCache(root: Element, BODY_H: number): boolean {
     if (run >= 2 && sum <= BODY_H / 2) return true
     const last = segs[segs.length - 1]
     // 글자처럼 놓은 개체가 줄보다 크면(종이 기준 크기 그림 — 줄 높이는 원래 크기로 저장된다) 개체 높이로 센다: 쪽을 넘는 그림 문단은 쪽 하나를 채운다
-    const tallest = maxOf(elements(p).flatMap(r => ln(r) === "run" ? elements(r) : [])
-      .filter(o => findChildByLocalName(o, "pos")?.getAttribute("treatAsChar") === "1").map(o => num(findChildByLocalName(o, "sz"), "height")), 0)
+    // 글 없는 문단의 문단 기준 떠 있는 개체도 그 높이(+ 세로 오프셋)로 센다: 쪽 높이 표 하나씩 든 앵커 문단은 줄이 모두 0 이어도 쪽마다 한 문단이다
+    // (rhwp mafra-local-agri-rd-rfp-2027 한컴 2020 PDF 29쪽: 문단마다 69732 과제 표, 표를 빼고 세어 구역을 다시 짜 43쪽이었다). 글 있는 문단은 줄이
+    // 개체에 밀려야 하니 0 에 남은 줄은 망가진 캐시다(rhwp issue2439 page_local_float_exclusion: 글 문단이 모두 0, 다시 짜야 한다)
+    const kids = elements(p).flatMap(r => ln(r) === "run" ? elements(r) : [])
+    const blank = !kids.some(c => ln(c) === "t" && (c.textContent ?? "").trim() !== "")
+    const tallest = maxOf(kids.map(o => {
+      const pos = findChildByLocalName(o, "pos")
+      if (!pos) return 0
+      const h = num(findChildByLocalName(o, "sz"), "height")
+      if (pos.getAttribute("treatAsChar") === "1") return h
+      return blank && (pos.getAttribute("vertRelTo") ?? "PARA") === "PARA" ? Math.max(0, num(pos, "vertOffset")) + h : 0
+    }), 0)
     sum += Math.max(num(last, "vertpos") + num(last, "vertsize") + num(last, "spacing"), tallest)
     run++
   }
@@ -74,14 +117,16 @@ export function staleTopCache(root: Element, BODY_H: number): boolean {
 }
 
 /** 최상위 줄이 쪽으로 되돌아가지 않고 본문 높이를 넘는 자리까지 이어지는 캐시 — 한컴 저장본은 쪽마다 0 부터 다시 센다(쪽 바닥을 넘친 줄은
- *  쪽마다 한 줄 몫이다). 본문 높이를 넘는 줄이 연달아 셋이면 쪽 좌표가 아니다(한컴이 아닌 도구가 1600 씩 늘려 적은 캐시 — 1쪽에 1740pt 까지 그렸다) */
+ *  쪽마다 한 줄 몫이다). 본문 높이를 넘는 줄이 연달아 셋이고 본문 높이 두 배를 넘는 줄까지 있으면 쪽 좌표가 아니다(한컴이 아닌 도구가 1600 씩 늘려 적은
+ *  캐시 — 1쪽에 1740pt 까지 그렸다). 한 쪽 몫 안에서 넘친 누적 줄은 한컴이 저장 줄 그대로 다음 쪽에 잇는다 — 다시 짜지 않고 쪽 나눔(svg-section spill)
+ *  (rhwp issue3798 page_end_trailing_spill 한컴 2020 PDF: 본문 70018 아래 71400 ~ 83400 에 저장된 줄이 저장 간격 2400 그대로 2쪽. 다시 짜면 간격 1600 으로 1쪽) */
 export function overrunTopCache(root: Element, BODY_H: number): boolean {
   if (BODY_H <= 0) return false
   let over = 0
   for (const p of elements(root)) {
     if (ln(p) !== "p") continue
     const lsa = findChildByLocalName(p, "linesegarray")
-    for (const sg of lsa ? elements(lsa) : []) if (ln(sg) === "lineseg") { over = num(sg, "vertpos") > BODY_H ? over + 1 : 0; if (over >= 3) return true }
+    for (const sg of lsa ? elements(lsa) : []) if (ln(sg) === "lineseg") { const v = num(sg, "vertpos"); over = v > BODY_H ? over + 1 : 0; if (over >= 3 && v > 2 * BODY_H) return true }
   }
   return false
 }
@@ -115,18 +160,24 @@ export function absoluteTopCache(root: Element, ML: number, BODY_W: number): boo
  */
 export function trimTrailingBlankPages(root: Element, paraSegPages: Map<Element, number[]>, nPages: number, tableEndPage: number, BODY_H: number, lastSection: boolean): number {
   let lastContent = -1
+  /** 내용 있는 마지막 최상위 문단 바로 뒤 문단(끝 빈 문단 줄의 첫 문단) */
+  let blankHead: Element | undefined
   for (const p of elements(root)) {
     if (ln(p) !== "p") continue
     const pg = paraSegPages.get(p)
     if (!pg?.length) continue
     const pm = buildPara(p)
-    if (pm.objs.length || pm.chars.some(c => c.ch.trim() !== "" || !!c.ctrlText)) lastContent = maxOf(pg, lastContent)
+    if (pm.objs.length || pm.chars.some(c => c.ch.trim() !== "" || !!c.ctrlText)) { lastContent = maxOf(pg, lastContent); blankHead = undefined }
+    else blankHead ??= p
   }
   const contentOnly = lastContent
   lastContent = Math.max(lastContent, tableEndPage)
   const trail = elements(root).filter(p => ln(p) === "p" && (paraSegPages.get(p) ?? []).some(x => x > lastContent))
   const breaks = trail.some(p => p.getAttribute("pageBreak") === "1" || p.getAttribute("columnBreak") === "1")
-  let keepTrail = !lastSection && breaks
+  // 끝 쪽 내용 뒤 빈 문단에 이어 쪽 나누기 빈 문단이 오면 그 쪽을 찍는다 — 40% 판정은 끝 빈 문단 줄이 쪽 나누기 문단으로 시작할 때만(parse trailBreakPages 와 같다.
+  // rhwp issue8688 심결 보고서·issue8480 한컴 PDF: 끝 쪽 목차(본문 80%) 아래 빈 문단 뒤 쪽 나누기 빈 문단, 쪽 번호만 든 끝 쪽을 찍는다)
+  let keepTrail = (!lastSection && breaks) || (lastSection && !!trail.length && trail[0].getAttribute("pageBreak") === "1" && !!blankHead &&
+    blankHead.getAttribute("pageBreak") !== "1" && !trail.includes(blankHead))
   // 쪽 나누기 빈 끝 문단도 앞 쪽 내용이 본문 위 40% 안에서 끝났으면(개체 바닥 포함) 그 쪽을 찍는다 — 한컴 PDF: 쪽 나누기 제목 문단(본문 70014 의
   // 15000~22508, 32%) 뒤 쪽 나누기 빈 문단이 빈 쪽(미주 문서는 그 쪽에 미주). 서식 표가 47% 이상 채운 법령 서식 여섯은 그 쪽 없이 끝난다
   if (!keepTrail && lastSection && trail.length && trail[0].getAttribute("pageBreak") === "1" && lastContent >= 0 && nPages - 1 > lastContent && tableEndPage <= contentOnly) {
@@ -186,7 +237,9 @@ export function readSectionGeom(root: Element): PageGeom {
   // 용지 방향 — width/height는 용지 원방향(세로) 치수로 저장되고 landscape="NARROWLY"가
   // 가로(90° 회전)를 뜻한다(WIDELY=세로). 무시하면 가로 문서의 오른쪽이 잘린다
   // (실측: 가로 A4 문서 lineseg 줄폭 78520 = 84188 − 좌우마진, 세로폭 59528 초과).
-  if (pagePr?.getAttribute("landscape") === "NARROWLY" && PW < PH) {
+  // 저장 폭이 높이보다 커도 바꾼다(rhwp issues/2809 주보 한컴 2020 PDF: NARROWLY 59528 × 42236 이 422 × 595pt 세로 쪽, 저장 줄 폭 34300 =
+  // 42236 − 좌우 여백 3968×2. 바꾸지 않아 가로 쪽에 7쪽, PDF 6쪽)
+  if (pagePr?.getAttribute("landscape") === "NARROWLY") {
     const t = PW; PW = PH; PH = t
   }
   // 제본 여백(gutter) — 왼쪽(LEFT_ONLY·맞쪽 홀수 쪽) 또는 위(TOP_BOTTOM)에 더해 본문을 줄인다

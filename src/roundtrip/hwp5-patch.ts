@@ -30,13 +30,13 @@ import {
   FLAG_COMPRESSED, FLAG_ENCRYPTED, FLAG_DISTRIBUTION, FLAG_DRM, FLAG_TRACK_CHANGES,
 } from "../hwp5/record.js"
 import type { ExtractedImage, IRBlock, PatchOptions, PatchResult, PatchSkip, DiffResult } from "../types.js"
-import { buildOrigUnits, diffUnitLists, patchHwpx, patchInput, fallbackPlain, type OrigUnit } from "./patcher.js"
+import { buildOrigUnits, diffUnitLists, filledBoxesAsText, patchHwpx, patchInput, fallbackPlain, type OrigUnit } from "./patcher.js"
 import { previewTextFromBlocks, PREVIEW_IMAGE_NOTE } from "./preview-text.js"
 import { fixTopLevelLastMark } from "./hwp5-cell-lines.js"
 import { dropPlacementNotes, newParaAfterObject, noteMovedParas } from "./structure-edit.js"
 import { anchorAfter, anchorAfterHost, topParaOf, ownPictures, newBlockText, deleteBodyPara, addBodyPara, type BodyAnchor } from "./hwp5-body-paras.js"
 import { detectFormat } from "../detect.js"
-import { splitMarkdownUnits, alignUnitsEx, alignImageNames, summarize, editedFromVisual, editedFromWideCols, tableShapesKnown, LAYOUT_MODE_MISMATCH, coarsePairDoubtful, COARSE_PAIR_SKIP, type MdUnit } from "./markdown-units.js"
+import { splitMarkdownUnits, looseRaw, alignUnitsEx, alignImageNames, summarize, editedFromVisual, editedFromWideCols, tableShapesKnown, LAYOUT_MODE_MISMATCH, coarsePairDoubtful, COARSE_PAIR_SKIP, type MdUnit } from "./markdown-units.js"
 import { EMPHASIS_NOTE } from "./table-patch.js"
 import { hwpCharBook, type HwpCharBook } from "./hwp5-char-shape.js"
 import { replaceOleStream, renameOleStream } from "./ole-surgeon.js"
@@ -487,7 +487,7 @@ export async function patchHwp(
   const origUnits = buildOrigUnits(origBlocks)
   const editedUnits = splitMarkdownUnits(editedMarkdown)
   // 거친 정렬(대형 문서에서 편집이 너무 많음)의 추가·삭제는 실제 편집이 아닐 수 있다 — 본문 문단 더하기·빼기를 하지 않는다
-  const { pairs, coarse } = alignUnitsEx(origUnits.map(u => u.raw), editedUnits.map(u => u.raw))
+  const { pairs, coarse } = alignUnitsEx(origUnits.map(u => looseRaw(u.raw)), editedUnits.map(u => looseRaw(u.raw)))
   // 그림 경로만 바뀐 곳(#271): 편집 유닛은 원본 경로로 되돌리고 그림 데이터는 아래에서 바꾼다
   const swaps = takeImageSwaps(pairs, origUnits, editedUnits)
 
@@ -582,7 +582,7 @@ export async function patchHwp(
       const orig = origUnits[oi]
       const edited = editedUnits[ei]
       anchor = anchorOf(orig); anchorBlock = orig.blockIdx; anchorPast = pastObject(orig)
-      if (orig.raw === edited.raw) continue
+      if (looseRaw(orig.raw) === looseRaw(edited.raw)) continue
       // 거친 정렬은 가운데를 자리대로 짝짓는다. 종류나 글이 크게 다른 짝은 한 칸 밀린 짝일 수 있어 건너뛴다 (HWPX 와 같다)
       if (coarse && coarsePairDoubtful(orig, edited)) {
         skipped.push({ reason: COARSE_PAIR_SKIP, before: summarize(orig.raw), after: summarize(edited.raw) })
@@ -695,7 +695,7 @@ export async function patchHwp(
       // 본문 문단은 \n(재파싱 방출)과 <br>(편집)로 강제 줄바꿈 표기 규약이 달라 raw 비교가
       // 항상 잔차를 낸다 — 표기를 통일해 완전 적용된 패치를 '잔차'로 오보고하지 않게 한다 (hwp5-2)
       const normBr = (u: MdUnit): MdUnit => ({ ...u, raw: u.raw.replace(/<br\s*\/?\s*>/gi, "\n") })
-      const got = splitMarkdownUnits(reparsed.markdown).map(normBr), want = editedUnits.map(normBr)
+      const got = splitMarkdownUnits(reparsed.markdown).map(normBr), want = filledBoxesAsText(editedUnits).map(normBr)
       verification = diffUnitLists(got, want)
       dropPlacementNotes(skipped, verification)
       noteMovedParas(skipped, got, want, added)

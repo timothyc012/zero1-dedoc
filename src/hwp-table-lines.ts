@@ -69,7 +69,12 @@ export interface FlowTable {
   /** 칸 문단의 [0, 0] 줄을 앞 줄 끝에 잇는다(cellLines). 칸 되돌림으로 세지 않은 [0, 0] 줄이 있는 표를 다시 흘릴 때 */
   zeroShift?: boolean
   /** 표 높이(sz)를 넘는 여러 행 칸은 행을 정하지 않는다(rowHeights). 옛 HWP 형식(5.1 미만) 저장본만 */
-  spanCap?: boolean}
+  spanCap?: boolean
+  /**
+   * 칸 문단 안 앞 줄과 같은 vertpos 줄을 캐시가 쪽에서 가른 줄로 본다(cellLines zeroBreak): 앞 줄 끝에 잇고 되돌린 줄(brk)로 흘린다.
+   * [0, 0] 줄까지 칸 되돌림으로 센 표(zeroTextBreaks)를 다시 흘릴 때. 글 문단 첫 줄을 앞 줄과 같은 자리에 적은 표는 빼고(paraFirstZero)
+   */
+  zeroBreak?: boolean}
 
 export interface TableFlow {
   /** 행마다 표 시작 쪽에서 센 쪽 차이(행이 갈리면 첫 조각 쪽) */
@@ -98,8 +103,26 @@ export interface TableFlow {
 }
 
 /**
+ * 칸에 글 문단 첫 줄을 앞 문단 줄과 같은 vertpos 에 적은 자리가 있는 표인가(빈 문단 뒤 제목 문단을 같은 0 에 적음). 그 [0, 0] 줄은 문단이 다음 쪽 맨
+ * 위에서 시작한 자리인데 흘림으로 가르면 쪽이 한컴과 어긋나, 칸 되돌림 셈 길 그대로 둔다(FlowTable.zeroBreak 를 켜지 않는다. licbyl 지방교부세법
+ * 시행규칙 별표 한컴 PDF 3쪽 "2. 세입 확충", 친환경농어업법 시행규칙 허용물질 별표 한컴 PDF 17쪽: 흘림으로 가르면 줄 캐시 없는 칸이 든 행을 행째
+ * 넘겨 18쪽이었다). rhwp issue6764 1613000 항공교통관제사 보고서의 표들은 문단 안 [0, 0] 줄만 있다
+ */
+export function paraFirstZero(t: FlowTable): boolean {
+  return t.cells.some(c => {
+    let prevV = -1
+    return c.paras.some(p => {
+      const hit = p.segs.length > 0 && prevV >= 0 && p.segs[0].v === prevV && p.segs[0].vs > 0 && p.text.trim() !== ""
+      if (p.segs.length) prevV = p.segs[p.segs.length - 1].v
+      return hit
+    })
+  })
+}
+
+/**
  * 칸 줄 [위, 아래]. 칸 안 쪽 나눔으로 되돌아간 줄은 앞 줄 끝에 잇는다. 합성 캐시면 글자 폭으로 줄 수를 다시 잰다.
- * grown: 캐시가 담지 않은 중첩 표를 행(줄 상자)으로 넣었다. zeroBreak: 문단 안에서 앞 줄과 같은 vertpos 인 줄도 되돌아간 줄로 본다(tableBoxes)
+ * grown: 캐시가 담지 않은 중첩 표를 행(줄 상자)으로 넣었다. zeroBreak: 문단 안에서 앞 줄과 같은 vertpos 인 줄도 되돌아간 줄로 본다(tableBoxes,
+ * FlowTable.zeroBreak)
  */
 export function cellLines(c: FlowCellInput, synthetic: boolean, zeroShift = false, zeroBreak = false): { lines: FlowLine[]; grown: boolean } {
   const out: FlowLine[] = []
@@ -276,16 +299,20 @@ const savedHeight = (c: FlowCellInput): number => c.height > 0 && c.height < 2 *
 /** 행 r 의 한 행 칸 저장 높이들 */
 export const byRowSaved = (t: FlowTable, r: number): number[] => t.cells.filter(c => c.row === r && c.rowSpan === 1).map(savedHeight)
 
-/** 행 높이: 칸 저장 높이와 칸 내용(줄 바닥 + 칸 위아래 여백) 중 큰 값, 여러 행 칸은 렌더러 솔버. 줄 없는 글 칸은 내용 높이를 모른다(저장 높이만 근거) */
-export function rowHeights(t: FlowTable, lines: FlowLine[][]): number[] {
+/**
+ * 행 높이: 칸 저장 높이와 칸 내용(줄 바닥 + 칸 위아래 여백) 중 큰 값, 여러 행 칸은 렌더러 솔버. 줄 없는 글 칸은 내용 높이를 모른다(저장 높이만 근거).
+ * paged: 쪽을 걸친 여러 행 칸의 저장 높이에서 쪽 바닥 빈자리를 뺀 높이(pagedSpanHeights). 그런 칸은 저장 높이 대신 이 높이로 행을 정한다
+ */
+export function rowHeights(t: FlowTable, lines: FlowLine[][], paged?: Map<FlowCellInput, number>): number[] {
+  let ratio: number | undefined
   const extent = (k: number): number => {
     const ls = lines[k], c = t.cells[k]
-    if (!ls.length && c.paras.some(p => p.text.trim())) return 0
+    if (!ls.length && c.paras.some(p => p.text.trim())) return uncachedExtent(c, ratio ??= pitchRatio(t))
     return (ls.length ? Math.max(...ls.map(l => l[1])) : 0) + c.marginT + c.marginB
   }
   return solveRowHeights(t.cells.map((c, k) => ({
     rowAddr: c.row, rowSpan: c.rowSpan,
-    height: c.rowSpan > 1 ? Math.max(savedHeight(c), extent(k)) : savedHeight(c),
+    height: c.rowSpan > 1 ? Math.max(paged?.get(c) ?? savedHeight(c), extent(k)) : savedHeight(c),
     contentH: staleNumberCell(c) ? savedHeight(c) : extent(k),
     // 옛 HWP 형식(5.1 미만) 저장본은 표 높이(sz)를 넘는 여러 행 칸이 쪽을 걸친 칸이라 행을 정하지 않는다(렌더 measureTableRowHeights 와 같은
     // maxTotal). 그러지 않으면 그런 칸이 제 끝 행을 키워(rhwp task2287 교육과정 지도 5.0.5.0: 10행 병합 칸 47708 > sz 46348 이 끝 행을 4082 → 5270)
@@ -293,6 +320,67 @@ export function rowHeights(t: FlowTable, lines: FlowLine[][]): number[] {
     // 55875 > sz 40629 가 둘째 행을 31647 → 32167. rhwp issue9817 81734_reason.hwpx 한컴 2020 PDF: 4행 칸 17906 > sz 11856 이 끝 행을 4282 →
     // 4882 로 키워 표가 1쪽에서 갈린다. licbyl 18338043 순직자 분류기준표 한컴 PDF 2쪽: 18행 칸 91399 > sz 75584 의 끝 행 4941 → 6604)
   })), t.rows, t.spanCap && t.declared > 0 ? t.declared : Number.POSITIVE_INFINITY)
+}
+
+/**
+ * 쪽을 걸친 여러 행 칸의 저장 높이에서 쪽 바닥 빈자리를 뺀 높이 (flowTableRows 두 번째 흐름). 한컴은 칸 나눔 표에서 쪽을 걸친 여러 행 칸의 저장
+ * 높이에 쪽마다 놓인 칸 조각 높이를 적는다: 행째 다음 쪽으로 넘긴 행 앞 쪽의 끝 행은 쪽 바닥까지 늘어나 그 빈자리도 칸 높이다. 그래서 저장 높이가
+ * 행 합을 넘어도 그 빈자리만큼은 끝 행을 키우지 않는다. gaps: 첫 흐름이 행째 다음 쪽으로 넘긴 행 → 앞 쪽 바닥 빈자리. 칸이 걸친 행(첫 행 다음부터
+ * 끝 행까지)에서 넘긴 빈자리를 저장 높이에서 뺀다. 흐름이 행을 가른 쪽 나눔은 한컴이 가른 조각 높이를 어림할 수 없어 세지 않는다.
+ *  - rhwp issue6764 1613000 항공교통관제사 보고서 한컴 2020 PDF 149·150쪽: 21행 칸 66402 = 행 합 65888 + 149쪽 끝 행을 바닥까지 늘린 518, 끝 행
+ *    "3.5 활주로 침범" 1282 그대로. 같은 PDF 199·200쪽: 11행 칸 21321 이 행 합을 561 넘고 199쪽 끝 행이 555 늘어 끝 행 "3.11" 1652 그대로
+ *  - licbyl 18338043 순직자 분류기준표 한컴 PDF 1·2쪽: 18행 칸 91399 가 걸친 쪽 나눔은 행을 갈라 빈자리가 없고 끝 행 "2-1-17" 이 4941 → 6604
+ * 옛 HWP 형식 저장본(spanCap)은 보지 않는다: rhwp task2287 교육과정 지도 한컴 2022 PDF 는 같은 원리(147쪽 바닥 빈자리 1178 이 10행 칸 47708 의
+ * 넘는 몫 1188 을 담는다)를 따르지만, 흐름이 한컴과 다르게 가르는 행(캐시 갈림을 따른 행·가른 행 조각 높이)이 많아 빈자리를 빼면 쪽 수가
+ * 415 → 414, 한컴 PDF 블록 쪽 어긋남 21 → 92 로 나빠진다. 그런 저장본은 sz 상한이 넘는 몫을 통째 빼는 근사가 더 맞다
+ */
+export function pagedSpanHeights(t: FlowTable, gaps: Map<number, number>): Map<FlowCellInput, number> {
+  const out = new Map<FlowCellInput, number>()
+  if (t.spanCap) return out
+  for (const c of t.cells) {
+    const e = Math.min(c.row + c.rowSpan, t.rows) - 1
+    if (c.rowSpan <= 1 || c.row < 0 || e <= c.row) continue
+    let gap = 0
+    for (const [r, g] of gaps) if (r > c.row && r <= e) gap += g
+    if (gap > 0) out.set(c, Math.max(0, savedHeight(c) - gap))
+  }
+  return out
+}
+
+/**
+ * 표 안 캐시 문단의 줄 간격 비율(%): 두 줄 넘는 문단의 첫 두 줄 vertpos 차 / 글자 높이 가운데 가장 흔한 값. 없으면 0(줄 정보 없는 칸을 추정하지 않는다)
+ */
+function pitchRatio(t: FlowTable): number {
+  const count = new Map<number, number>()
+  for (const c of t.cells) for (const p of c.paras) {
+    const [a, b] = p.segs
+    if (!b || !(a.th > 0) || b.v <= a.v) continue
+    const r = Math.round((b.v - a.v) * 100 / a.th)
+    count.set(r, (count.get(r) ?? 0) + 1)
+  }
+  let best = 0, n = 0
+  for (const [r, m] of count) if (m > n || (m === n && r < best)) { best = r; n = m }
+  return best
+}
+
+/**
+ * 줄 정보 없는 글 칸의 내용 높이(줄 바닥 + 칸 위아래 여백) 추정: 문단마다 글자 크기로 칸 글 폭에 감은 줄 수(합성 캐시 다시 재기와 같은 simulateWrap)와
+ * 같은 표 캐시 문단의 줄 간격 비율. 글자 크기나 줄 간격 근거가 없으면 0(저장 높이만 근거)
+ * (rhwp issue2063 huge_cellbreak_table 한컴 PDF 162쪽: 줄 캐시 없는 행 "공무원 후생복지(…)계획수립" 이 칸 폭 33856 에 두 줄이라 저장 높이 1500 이 아니라
+ * 2582 로 찍혀 그 쪽부터 행이 하나씩 밀린다. 렌더는 줄을 다시 짜 162쪽, parse 는 저장 높이로 161쪽이었다)
+ */
+function uncachedExtent(c: FlowCellInput, ratio: number): number {
+  // 줄에 열 글자도 안 드는 좁은 칸은 글자 폭 몇 단위 차이로 줄 수가 크게 갈려(글꼴마다 다른 기호 폭) 재지 않는다
+  // (rhwp issue8947 36481164 HWPX 한컴 PDF 2쪽: 칸 글 폭 1178~2318 의 가린 글 "****" 를 글자 하나·둘씩 감아 행이 자라 3쪽이었다)
+  if (!(ratio > 0) || !(c.textWidth > 0) || c.paras.some(p => p.segs.length || !(p.size && p.size > 0) || c.textWidth < 10 * p.size!)) return 0
+  let h = 0, gap = 0
+  for (const p of c.paras) {
+    const size = p.size!, pitch = Math.round(size * ratio / 100)
+    const n = p.text.trim() ? Math.max(1, simulateWrap(p.text, c.textWidth, c.textWidth, size, 100, "charAll").lines) : 1
+    h += n * pitch
+    gap = pitch - size
+  }
+  return h - gap + c.marginT + c.marginB
 }
 
 /**
