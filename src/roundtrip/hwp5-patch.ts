@@ -31,7 +31,9 @@ import {
   FLAG_COMPRESSED, FLAG_ENCRYPTED, FLAG_DISTRIBUTION, FLAG_DRM, FLAG_TRACK_CHANGES,
 } from "../hwp5/record.js"
 import type { ExtractedImage, IRBlock, PatchOptions, PatchResult, PatchSkip, DiffResult } from "../types.js"
-import { boxPictures, breaksShown, buildOrigUnits, diffUnitLists, filledBoxesAsText, patchHwpx, patchInput, fallbackText, type OrigUnit } from "./patcher.js"
+import { breaksShown, diffUnitLists, patchHwpx, patchInput, fallbackText } from "./patcher.js"
+import { mergedTablesAsRead } from "./table-form.js"
+import { boxPictures, buildOrigUnits, joinSplitBoxes, type OrigUnit } from "./block-map.js"
 import { previewTextFromBlocks, PREVIEW_IMAGE_NOTE } from "./preview-text.js"
 import { fixTopLevelLastMark } from "./hwp5-cell-lines.js"
 import { dropPlacementNotes, newParaAfterObject, noteMovedParas } from "./structure-edit.js"
@@ -39,13 +41,14 @@ import { newLinks, noteTextLinks } from "./link-fields.js"
 import { anchorAfter, anchorAfterHost, topParaOf, ownPictures, newBlockText, deleteBodyPara, addBodyPara, type BodyAnchor } from "./hwp5-body-paras.js"
 import { detectFormat } from "../detect.js"
 import { splitMarkdownUnits, joinBoxLines, looseRaw, alignUnitsEx, alignImageNames, summarize, editedFromVisual, editedFromWideCols, tableShapesKnown, LAYOUT_MODE_MISMATCH, coarsePairDoubtful, COARSE_PAIR_SKIP } from "./markdown-units.js"
+import { readCharRefs } from "./char-refs.js"
 import { sameLines } from "../table/break-marks.js"
 import { EMPHASIS_NOTE } from "./table-patch.js"
 import { hwpCharBook, type HwpCharBook } from "./hwp5-char-shape.js"
 import { replaceOleStream, renameOleStream } from "./ole-surgeon.js"
 import { assertCfbLibraryInput, findCfb } from "../hwp5/cfb-read.js"
-import { takeImageSwaps } from "./image-swap.js"
-import { applyHwp5ImageSwaps } from "./image-swap-hwp5.js"
+import { renumberImages, takeImageSwaps } from "./image-swap.js"
+import { applyHwp5ImageSwaps, blankDroppedPictures } from "./image-swap-hwp5.js"
 import { acceptTrackedDeletes } from "./hwp5-track-accept.js"
 import { resolveParaMappings, resolveTableMappings } from "./hwp5-edit-map.js"
 import { type PatchCtx5, modifyUnit5 } from "./hwp5-edit-apply.js"
@@ -457,7 +460,7 @@ export async function patchHwp(
   try {
     const trimmed = parseHwp5Document(originalBuf, { layoutTables: "keep" })
     // parse() 가 바꾼 그림 확장자(BMP → PNG 등)는 원본 이름으로 — 그림 블록이 "바뀜"으로 건너뛰지 않게
-    editedMarkdown = alignImageNames(editedMarkdown, trimmed.markdown)
+    editedMarkdown = readCharRefs(alignImageNames(editedMarkdown, trimmed.markdown), trimmed.markdown)
     // 편집본 표가 모두 끝 빈 열을 자른 추출의 표 모양이면 보존 추출을 따로 파싱하지 않는다 (HWPX patcher 와 같다)
     const wide = tableShapesKnown(trimmed.markdown, editedMarkdown) ? null
       : parseHwp5Document(originalBuf, { layoutTables: "keep", keepTrailingEmptyCols: true })
@@ -519,7 +522,7 @@ export async function patchHwp(
 
   // 4) 유닛 구성 + 정렬 (HWPX 패처와 동일한 마크다운 도메인 diff)
   const origUnits = buildOrigUnits(origBlocks), boxed = boxPictures(origUnits, origBlocks)
-  const editedUnits = joinBoxLines(splitMarkdownUnits(math ? math.mask(editedMarkdown) : editedMarkdown), boxed)
+  const editedUnits = joinSplitBoxes(joinBoxLines(splitMarkdownUnits(math ? math.mask(editedMarkdown) : editedMarkdown), boxed), origUnits, origBlocks)
   // 거친 정렬(대형 문서에서 편집이 너무 많음)의 추가·삭제는 실제 편집이 아닐 수 있다 — 본문 문단 더하기·빼기를 하지 않는다
   const { pairs, coarse } = alignUnitsEx(origUnits.map(u => looseRaw(u.raw)), editedUnits.map(u => looseRaw(u.raw)))
   // 그림 경로만 바뀐 곳(#271): 편집 유닛은 원본 경로로 되돌리고 그림 데이터는 아래에서 바꾼다
@@ -534,7 +537,7 @@ export async function patchHwp(
 
   // 5) 변경 적용 (스테이징)
   const ctx: PatchCtx5 = { origBlocks, paraMap, scans, tableMap, skipped, keepLineseg: options?.keepLineseg === true, charBook }
-  const unitKeys = origUnits.map(u => (u.kind === "text" ? fallbackText(u.raw, origBlocks[u.blockIdx]).plain.replace(/\s+/g, "") : ""))
+  const unitKeys = origUnits.map(u => (u.kind === "text" && !origBlocks[u.blockIdx]?.headOnly ? fallbackText(u.raw, origBlocks[u.blockIdx]).plain.replace(/\s+/g, "") : ""))
   // 본문 문단 더하기·빼기 — 바로 앞 원문 블록(문단·표 담은 문단) 뒤가 새 문단 자리다
   let anchor: BodyAnchor | null = null, anchorBlock = -1
   const bodyEdited = new Set<SectionScan5>()
@@ -610,7 +613,7 @@ export async function patchHwp(
   }
   let anchorPast: ReturnType<typeof pastObject>
   const added: number[] = []
-  const notePast = (raw: string): void => { if (anchorPast) skipped.push({ reason: newParaAfterObject(anchorPast), after: summarize(raw), partial: true }) }
+  const notePast = (raw: string): void => { if (anchorPast) skipped.push({ reasonCode: "NEW_PARA_PLACEMENT", reason: newParaAfterObject(anchorPast), after: summarize(raw), partial: true }) }
   for (const [oi, ei] of pairs) {
     if (oi !== null && ei !== null) {
       const orig = origUnits[oi]
@@ -619,7 +622,7 @@ export async function patchHwp(
       if (looseRaw(orig.raw) === looseRaw(edited.raw) || orig.kind === "text" && edited.kind === "text" && sameLines(orig.raw, edited.raw)) continue
       // 거친 정렬은 가운데를 자리대로 짝짓는다. 종류나 글이 크게 다른 짝은 한 칸 밀린 짝일 수 있어 건너뛴다 (HWPX 와 같다)
       if (coarse && coarsePairDoubtful(orig, edited)) {
-        skipped.push({ reason: COARSE_PAIR_SKIP, before: summarize(orig.raw), after: summarize(edited.raw) })
+        skipped.push({ reasonCode: "COARSE_ALIGN", reason: COARSE_PAIR_SKIP, before: summarize(orig.raw), after: summarize(edited.raw) })
         continue
       }
       applied += modifyUnit5(oi, orig, edited, ctx, unitKeys, origUnits)
@@ -627,7 +630,7 @@ export async function patchHwp(
       const u = origUnits[oi], p = u.kind === "text" && !u.fragment ? paraMap.get(u.blockIdx)?.para : undefined
       anchor = anchorOf(u); anchorBlock = u.blockIdx; anchorPast = pastObject(u)
       if (p && !coarse && deleteBodyPara(scans[p.sectionIndex], p)) { applied++; bodyEdited.add(scans[p.sectionIndex]); continue }
-      skipped.push({ reason: "블록 삭제는 미지원 (v1), 원본 유지", before: summarize(u.raw) })
+      skipped.push({ reasonCode: "BLOCK_REMOVE_UNSUPPORTED", reason: "블록 삭제는 미지원 (v1), 원본 유지", before: summarize(u.raw) })
     } else if (ei !== null) {
       // 새 제목 "## 절" — 같은 수준 원문 제목 문단(글자 크기·문단 모양)을 본뜬다. 같은 수준 제목이 없으면 건너뜀
       const hm = editedUnits[ei].kind === "text" ? /^(#{1,6})\s+(.+)$/.exec(editedUnits[ei].raw.trim()) : null
@@ -635,7 +638,7 @@ export async function patchHwp(
         const nt = newBlockText(hm[2]), tpl = headingTemplateNear(anchorBlock, hm[1].length)
         if (nt && tpl && tpl.sectionIndex === scans.indexOf(anchor.scan)) {
           const missed = addBodyPara({ ...anchor, tpl }, nt, charBook, true)
-          if (missed) skipped.push({ reason: EMPHASIS_NOTE, after: summarize(editedUnits[ei].raw), partial: true })
+          if (missed) skipped.push({ reasonCode: "STYLE_NOT_APPLIED", reason: EMPHASIS_NOTE, after: summarize(editedUnits[ei].raw), partial: true })
           notePast(editedUnits[ei].raw)
           applied++; added.push(ei); bodyEdited.add(anchor.scan); continue
         }
@@ -646,11 +649,11 @@ export async function patchHwp(
       const tpl = text && anchor ? plainTemplateNear(anchorBlock, scans.indexOf(anchor.scan)) ?? anchor.tpl : undefined
       if (text && anchor && tpl && !headed(tpl) && anchor.scan.safe && !coarse) {
         const missed = addBodyPara({ ...anchor, tpl }, text, charBook)
-        if (missed) skipped.push({ reason: EMPHASIS_NOTE, after: summarize(editedUnits[ei].raw), partial: true })
+        if (missed) skipped.push({ reasonCode: "STYLE_NOT_APPLIED", reason: EMPHASIS_NOTE, after: summarize(editedUnits[ei].raw), partial: true })
         notePast(editedUnits[ei].raw)
         applied++; added.push(ei); bodyEdited.add(anchor.scan); continue
       }
-      skipped.push({ reason: !text ? "블록 추가는 한 줄 글 문단만 지원 (제목·목록·표·코드·수식·링크는 미지원)" : tpl && headed(tpl) ? NEW_PARA_HEADED : "블록 추가: 앞 원문 블록을 못 찾아 미지원", after: summarize(editedUnits[ei].raw) })
+      skipped.push({ reasonCode: "BLOCK_ADD_UNSUPPORTED", reason: !text ? "블록 추가는 한 줄 글 문단만 지원 (제목·목록·표·코드·수식·링크는 미지원)" : tpl && headed(tpl) ? NEW_PARA_HEADED : "블록 추가: 앞 원문 블록을 못 찾아 미지원", after: summarize(editedUnits[ei].raw) })
     }
   }
   for (const scan of bodyEdited) fixTopLevelLastMark(scan)
@@ -682,8 +685,8 @@ export async function patchHwp(
         const content = compressed ? compressWithTail(newStream) : newStream
         out = replaceOleStream(out, sectionPaths[i], content)
       }
-      // 그림 교체: BinData 스트림 내용, 형식이 바뀌면 이름(같은 길이 확장자)
-      for (const st of swapped.streams) {
+      // 그림 교체(BinData 스트림 내용, 형식이 바뀌면 이름)와 지운 행의 그림 비우기
+      for (const st of [...swapped.streams, ...blankDroppedPictures({ sections: scans, docInfo: docInfoRead, docCompressed: compressed, names: (cfb.FileIndex ?? []).map(e => e?.name ?? "") })]) {
         out = replaceOleStream(out, st.path, st.content)
         if (st.rename) out = renameOleStream(out, st.path, st.rename)
       }
@@ -727,7 +730,7 @@ export async function patchHwp(
   if (options?.verify !== false) {
     try {
       reparsed ??= parseHwp5Document(Buffer.from(data), { layoutTables: "keep", keepTrailingEmptyCols })
-      const got = joinBoxLines(splitMarkdownUnits(reparsed.markdown), boxed).map(breaksShown), want = filledBoxesAsText(editedUnits).map(breaksShown)
+      const got = mergedTablesAsRead(joinBoxLines(splitMarkdownUnits(reparsed.markdown), boxed)).map(breaksShown), want = mergedTablesAsRead(renumberImages(editedUnits, origParsed.images, reparsed.images)).map(breaksShown)
       verification = diffUnitLists(got, want)
       dropPlacementNotes(skipped, verification)
       noteMovedParas(skipped, got, want, added)

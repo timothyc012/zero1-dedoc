@@ -17,6 +17,7 @@ import MarkdownIt from "markdown-it"
 import type { IRBlock } from "../types.js"
 import { blocksToMarkdown } from "../table/builder.js"
 import { KordocError, escapeHtml } from "../utils.js"
+import { isParenNote, taskItemText } from "../shared/md-marks.js"
 
 // ─── 타입 ─────────────────────────────────────────
 
@@ -93,6 +94,14 @@ const md = new MarkdownIt({
   html: true,
   linkify: true,
   breaks: false,
+})
+
+const validateLink = md.validateLink
+md.validateLink = url => validateLink(url) && !isParenNote(md.normalizeLinkText(url))
+md.core.ruler.before("inline", "task_items", ({ tokens }) => {
+  for (let i = 2; i < tokens.length; i++) {
+    if (tokens[i].type === "inline" && tokens[i - 2].type === "list_item_open") tokens[i].content = taskItemText(tokens[i].content)
+  }
 })
 
 // Markdown can come from documents. Keep only the small HTML vocabulary emitted by
@@ -173,6 +182,11 @@ export async function launchLockedPage(puppeteer: typeof import("puppeteer-core"
     headless: true,
     timeout: 90_000,
     args: chromiumSandboxArgs(),
+  }).catch((err: Error) => {
+    // 없는 경로·뜨지 않는 실행 파일·샌드박스를 막는 Linux(우분투 23.10 부터 기본)가 모두 "문서 처리 중 오류" 로만 보였다
+    throw new KordocError(/no usable sandbox|setuid sandbox/i.test(err.message)
+      ? "이 Linux 가 Chromium 샌드박스를 막아 PDF 를 만들지 못했습니다. 사용자 네임스페이스를 허용하거나, 믿을 수 있는 문서만 다룬다면 환경 변수 KORDOC_CHROMIUM_NO_SANDBOX=1 로 샌드박스를 끄세요"
+      : "Chromium 을 띄우지 못해 PDF 를 만들지 못했습니다. 실행 파일이 이 PC 에서 뜨는지 확인하고, 다른 Chrome·Edge 를 쓰려면 PUPPETEER_EXECUTABLE_PATH(render 는 --browser)로 경로를 지정하세요")
   })
   try {
     const page = await browser.newPage()

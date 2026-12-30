@@ -64,8 +64,9 @@ describe("KORDOC_ORT_PROVIDERS", () => {
     assert.deepEqual(ortProviderCandidates("auto", "freebsd", "x64"), [["cpu"]])
   })
 
-  for (const [kind, className, sessions] of [["ocr", "OcrEngine", 2], ["formula", "FormulaPipeline", 3]] as const) {
-    for (const [env, expected] of [[undefined, ["cpu"]], ["cuda,cpu", ["cuda", "cpu"]]] as const) {
+  // 글 OCR 은 EP 를 지정하지 않으면 검출 모델만 먼저 연다. 줄 인식 모델은 줄을 나눠 읽는 워커가 연다
+  for (const [kind, className, opened] of [["ocr", "OcrEngine", [1, 2]], ["formula", "FormulaPipeline", [3, 3]]] as const) {
+    for (const [env, expected, sessions] of [[undefined, ["cpu"], opened[0]], ["cuda,cpu", ["cuda", "cpu"], opened[1]]] as const) {
       it(`${kind} sessions use ${expected.join(",")} when KORDOC_ORT_PROVIDERS=${env ?? "unset"}`, () => {
         const url = kind === "ocr" ? engineUrl : formulaUrl
         const result = child(`

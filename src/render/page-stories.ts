@@ -1,7 +1,8 @@
 /** Page decorations are separate stories: their line positions never split body pages. */
 import { findChildByLocalName } from "../hwpx/parser-shared.js"
 import { masterStories, runningStories } from "../hwpx/running-stories.js"
-import { buildPara, captionExtra, elements, findFirst, isDeletedControl, ln, num, type ParaObj } from "./para-model.js"
+import { carriedOver, endNoteStart, flowEndNotes } from "../hwp-end-notes.js"
+import { buildPara, captionExtra, columnAt, columnGeom, columnLeft, columnWidth, elements, findFirst, isDeletedControl, lineSplitNotes, ln, num, type ParaObj } from "./para-model.js"
 import { paraVertOffset } from "./object-anchor.js"
 import { docColor } from "./head-styles.js"
 
@@ -62,7 +63,7 @@ function noteRuler(line: Element | null, width: number, rules: NoteRule[]): (pag
 }
 
 /** 글 없는 문단에 단 떠 있는 위아래 배치 개체(문단 기준). at: 문단 첫 줄에서 잰 위, h: 바깥 여백과 캡션을 더한 높이. 글 있는 문단의 개체는 줄 위에 있다 */
-function floatsBelow(p: Element): Array<{ o: ParaObj; at: number; h: number; omT: number }> {
+export function floatsBelow(p: Element): Array<{ o: ParaObj; at: number; h: number; omT: number }> {
   const m = buildPara(p)
   if (!m.objs.length || m.objs.some(o => o.inline) || m.chars.some(c => c.ch !== "" && !c.nb && c.ch.trim() !== "")) return []
   return m.objs.flatMap(o => {
@@ -77,23 +78,22 @@ function floatsBelow(p: Element): Array<{ o: ParaObj; at: number; h: number; omT
 interface NoteLine { p: Element; seg: Element; i: number; v: number; vs: number; h: number }
 /** 각주 조각: 줄들과 그 조각의 위(온 각주는 0 = 하위 목록 맨 위, 넘어온 조각은 첫 줄 위). next: 다음 쪽 각주 자리로 이어진 조각.
  *  host: 각주보다 먼저 자리를 차지한 그 각주의 표(표 칸 각주면 그 표)가 쪽마다 놓인 바닥 */
-interface NotePiece { ls: NoteLine[]; v0: number; next?: NotePiece; host?: HostPages }
+interface NotePiece { ls: NoteLine[]; v0: number; next?: NotePiece; host?: HostPages; /** 다시 짜기가 줄 단위로 가르기로 한 각주(lineSplitNotes) */ cut?: boolean }
 
-/** 줄 자리 [vertpos, horzpos] 가 앞 줄에서 되돌아갔거나 앞 줄과 같다(개체 옆에 나란한 조각은 뺀다): 다음 쪽이나 단에서 이어진 줄이다 */
-export const carriedOver = (at: [number, number], prev: [number, number]): boolean => at[0] < prev[0] || (at[0] === prev[0] && at[1] <= prev[1])
+const noteSegs = (p: Element): Element[] => { const lsa = findChildByLocalName(p, "linesegarray"); return lsa ? elements(lsa).filter(e => ln(e) === "lineseg") : [] }
+/** 주석 줄 높이는 textheight 다. vertsize 에는 옛 높이가 남은 줄이 있다(저장본 212문서에서 둘이 다른 줄 1,863개의 다음 줄이 모두 textheight + 간격 아래) */
+const noteLineHeight = (seg: Element): number => num(seg, "textheight", num(seg, "vertsize"))
 
 /** 주석 줄을 쪽마다의 조각으로. 다음 쪽으로 이어진 줄은 그 쪽 각주 자리 맨 위를 0 으로 다시 세어 저장된다(한컴 PDF: rhwp
- *  1490000-201600081·1051000-201000050·labor_standards_report 등 9문서의 되돌아간 줄 32곳이 모두 다음 쪽 구분선 바로 아래, 그 쪽 각주 앞).
- *  줄 높이는 textheight 다. vertsize 에는 옛 높이가 남은 줄이 있다(저장본 212문서에서 둘이 다른 줄 1,863개의 다음 줄이 모두 textheight + 간격 아래) */
+ *  1490000-201600081·1051000-201000050·labor_standards_report 등 9문서의 되돌아간 줄 32곳이 모두 다음 쪽 구분선 바로 아래, 그 쪽 각주 앞) */
 function notePiece(sub: Element, host?: HostPages): NotePiece {
-  const first: NotePiece = { ls: [], v0: 0, host }
+  const first: NotePiece = { ls: [], v0: 0, host, cut: lineSplitNotes.has(sub) }
   let cur = first, prev: [number, number] = [Number.NEGATIVE_INFINITY, 0]
   for (const q of elements(sub)) if (ln(q) === "p") {
-    const lsa = findChildByLocalName(q, "linesegarray")
-    ;(lsa ? elements(lsa).filter(e => ln(e) === "lineseg") : []).forEach((seg, i) => {
+    noteSegs(q).forEach((seg, i) => {
       const at: [number, number] = [num(seg, "vertpos"), num(seg, "horzpos")]
       if (carriedOver(at, prev)) cur = cur.next = { ls: [], v0: 0, host }
-      const vs = num(seg, "textheight", num(seg, "vertsize"))
+      const vs = noteLineHeight(seg)
       cur.ls.push({ p: q, seg, i, v: at[0], vs, h: i ? vs : floatsBelow(q).reduce((a, f) => Math.max(a, f.at + f.h), vs) })
       prev = at
     })
@@ -122,7 +122,7 @@ export function hostedNotes(root: Element): Map<Element, Element[]> {
   return out
 }
 /** run 의 자식 하나(주석 컨트롤이나 표·글상자)에 단 주석, 문서 차례. 지운 것과 다른 주석 안에 든 것은 뺀다 */
-function notesIn(el: Element, kind: "footNote" | "endNote", out: Element[] = [], depth = 0): Element[] {
+export function notesIn(el: Element, kind: "footNote" | "endNote", out: Element[] = [], depth = 0): Element[] {
   if (ln(el) !== "ctrl") { if (depth < 65) for (const ch of elements(el)) notesIn(ch, kind, out, depth + 1); return out }
   const note = findChildByLocalName(el, kind)
   if (note && !isDeletedControl(note)) out.push(note)
@@ -254,13 +254,15 @@ function noteLinesByPage(
       const over = used + gap + h - room
       if (over <= 0 || (over <= sp.above && h > blank - bottomOf(page + 1, pc))) { take.push(pc); used += gap + h }
       else {
-        if (h <= blank) { carry.push(pc); continue }
+        // 다시 짜기가 참조 줄을 이 쪽에 두고 가르기로 한 각주는 빈 쪽에 다 들어도 드는 줄까지 이 쪽에 둔다(rhwp issue9014 footnote-30-lines 한컴 2020 PDF:
+        // 30줄 각주의 15줄이 참조 줄 아래, 나머지 15줄이 다음 쪽)
+        if (h <= blank && !pc.cut) { carry.push(pc); continue }
         j = 0
         while (j < pc.ls.length && used + gap + pc.ls[j].v + pc.ls[j].h - pc.v0 <= room) j++
         if (j === 0 && !take.length && room === blank) j = 1
         if (j > 0) { take.push({ ls: pc.ls.slice(0, j), v0: pc.v0 }); used += gap + heightOf({ ls: pc.ls.slice(0, j), v0: pc.v0 }) }
       }
-      if (j < pc.ls.length) carry.push({ ls: pc.ls.slice(j), v0: pc.ls[j].v, next: pc.next, host: pc.host })
+      if (j < pc.ls.length) carry.push({ ls: pc.ls.slice(j), v0: pc.ls[j].v, next: pc.next, host: pc.host, cut: pc.cut })
       else if (pc.next) carry.push(pc.next)
     }
     if (take.length) {
@@ -287,7 +289,7 @@ function noteLinesByPage(
  *  cols: 미주가 흐르는 단(1단이면 없음) */
 export interface EndNotes {
   paras: Array<{ p: Element; pages: number[] }>; rules: NoteRule[]; pageCount: number; start: { page: number; x: number; gap: number }
-  floats: Map<Element, { page: number; dx: number; y: number }>; cols?: { n: number; w: number; gap: number }
+  floats: Map<Element, { page: number; dx: number; y: number }>; cols?: { n: number; w: number; gap: number; xs?: number[] }
 }
 
 /**
@@ -320,60 +322,29 @@ export function endNoteLayout(root: Element, paraPages: Map<Element, number[]>, 
   const pr = findFirst(root, "endNotePr")
   const sp = pr ? findChildByLocalName(pr, "noteSpacing") : null, line = pr ? findChildByLocalName(pr, "noteLine") : null
   const above = num(sp, "aboveLine", 0), below = num(sp, "belowLine", 567), between = num(sp, "betweenNotes", 283)
-  const colPr = endColPr ?? findFirst(root, "colPr"), nCol = Math.max(1, num(colPr, "colCount", 1)), gap = nCol > 1 ? num(colPr, "sameGap", 0) : 0
-  const colW = (geom.BODY_W - gap * (nCol - 1)) / nCol
-  let page = last.page
-  let col = nCol > 1 ? Math.min(nCol - 1, Math.max(0, Math.round(num(last.seg, "horzpos") / (colW + gap)))) : 0
-  let y = num(last.seg, "vertpos") + num(last.seg, "vertsize") + above
-  // 본문이 끝난 쪽에 각주가 있으면 미주는 다음 쪽 맨 위부터이고 구분선이 없다(한컴 2020 PDF: rhwp table-cell-notes hwp·hwpx, 본문이 쪽 위 1/5 에서 끝나는데
-  // 미주 둘은 둘째 쪽 첫 줄. 각주가 없는 textbox-notes 는 본문 바로 아래)
-  const apart = footPage === page
-  if (apart) { page++; col = 0; y = 0 }
-  const start = { page, x: col * (colW + gap), gap: apart ? 0 : above + below }
+  const colPr = endColPr ?? findFirst(root, "colPr"), colG = columnGeom(colPr, geom.BODY_W), { n: nCol, w: colW, gap } = colG
+  const footed = footPage === last.page
+  const at = endNoteStart({
+    page: last.page, y: num(last.seg, "vertpos") + num(last.seg, "vertsize"),
+    col: nCol > 1 ? Math.min(nCol - 1, colG.xs ? columnAt(colG, num(last.seg, "horzpos")) : Math.max(0, Math.round(num(last.seg, "horzpos") / (colW + gap)))) : 0,
+  }, above + below, footed)
+  const start = { page: at.page, x: columnLeft(colG, at.col), gap: footed ? 0 : above + below }
   const rules: NoteRule[] = []
-  if (!apart) { noteRuler(line, colW, rules)(page, geom.ML + col * (colW + gap), geom.MT + y); y += below }
+  if (!footed) noteRuler(line, columnWidth(colG, at.col), rules)(at.page, geom.ML + start.x, geom.MT + at.y - below)
   const floats: EndNotes["floats"] = new Map()
-  /** 다음 단 맨 위로 옮긴 개체 높이: 다음 단 첫 줄은 그 아래에 놓인다 */
-  let carry = 0, far = page
-  const next = (): void => { if (++col >= nCol) { col = 0; page++ } y = carry; carry = 0 }
-  /** 문단(첫 줄 v)에 단 떠 있는 개체(floatsBelow)가 단 바닥에 안 들면 다음 단 맨 위로 옮긴다. 이 단의 뒤 줄은 개체에 밀리지 않는다
-   *  (한컴 2024 PDF 시험지 해설: 줄 70860 의 그림 11694 가 오른쪽 단 맨 위, 다음 미주는 그 아래 117pt). 표는 그릴 때 행으로 갈라 다음 단에 넘긴다 */
-  const moveFloats = (p: Element, v: number): void => {
-    for (const { o, at, h, omT } of floatsBelow(p)) {
-      if (o.tag === "tbl" || v + at + h <= geom.BODY_H || h > geom.BODY_H) continue
-      const right = col + 1 < nCol
-      far = right ? page : page + 1
-      floats.set(o.el, { page: far, dx: (right ? 1 : -col) * (colW + gap), y: geom.MT + carry + omT })
-      carry += h
-    }
-  }
-  const out: EndNotes["paras"] = []
-  notes.forEach((sub, ni) => {
-    if (ni > 0) y += between
-    // 미주 줄 vertpos 는 미주 첫 줄이 0 이고, 단을 넘긴 줄부터는 다음 단 맨 위가 0 이다. 되돌아간 줄도 앞 줄(+간격) 뒤에 놓아 보고 단 바닥을 넘으면
-    // 다음 단으로 보낸다. 저장본 31문서의 되돌아간 줄 가운데 610곳이 그렇게 놓여 저장 자리와 같고(한컴 2024 PDF 시험지 해설 14짝은 줄의 99.3% 이상이 세로
-    // 4pt 안), 남은 것은 다시 조판하지 않아 자리가 낡은 줄이라 저장 자리 0 을 새 단으로 읽으면 앞 미주에 겹치거나 단이 비었다
-    let end = y
-    const pagesOf = new Map<Element, number[]>()
-    for (const q of elements(sub)) if (ln(q) === "p") { pagesOf.set(q, []); out.push({ p: q, pages: pagesOf.get(q)! }) }
-    const first = notePiece(sub)
-    for (let pc: NotePiece | undefined = first; pc; pc = pc.next) if (pc.ls.length) {
-      const top = pc.ls[0].v
-      let base = end - top
-      // 되돌아간 자리가 0 이 아니면 단에서 갈린 표의 나머지 행이 그 단 맨 위에 있다(저장 자리 3155 = 283 + 남은 두 행 1182 + 1407 + 283. 앞 단에는 1511 이 남았다)
-      if (pc !== first && top > 0 && geom.BODY_H - end < 2 * pc.ls[0].vs) { next(); base = 0 }
-      for (const l of pc.ls) {
-        let v = base + l.v
-        if (v + l.vs > geom.BODY_H && v > 0) { next(); base += y - v; v = y }
-        l.seg.setAttribute("vertpos", String(v))
-        l.seg.setAttribute("horzpos", String(num(l.seg, "horzpos") + col * (colW + gap)))
-        pagesOf.get(l.p)!.push(page)
-        y = v + l.vs
-        end = y + num(l.seg, "spacing")
-        if (l.i === 0) moveFloats(l.p, v)
-      }
-    }
+  const paras = new Map<Element, number[]>()
+  const lines = notes.map(sub => elements(sub).filter(q => ln(q) === "p").flatMap(p => {
+    paras.set(p, [])
+    // 단 바닥을 넘는 표는 옮기지 않고 그릴 때 행으로 갈라 다음 단에 넘긴다
+    return noteSegs(p).map((seg, i) => ({ p, seg, v: num(seg, "vertpos"), h: num(seg, "horzpos"), vs: noteLineHeight(seg), sp: num(seg, "spacing"), floats: i ? undefined : floatsBelow(p).filter(f => f.o.tag !== "tbl") }))
+  }))
+  const lastPage = flowEndNotes(lines, at, nCol, geom.BODY_H, between, (l, v, page, col) => {
+    l.seg.setAttribute("vertpos", String(v))
+    l.seg.setAttribute("horzpos", String(l.h + columnLeft(colG, col)))
+    paras.get(l.p)!.push(page)
+  }, (f, y, page, to, from) => {
+    floats.set(f.o.el, { page, dx: columnLeft(colG, to) - columnLeft(colG, from), y: geom.MT + y + f.omT })
   })
-  return { paras: out, rules, pageCount: Math.max(page, far) + 1, start, floats, cols: nCol > 1 ? { n: nCol, w: colW, gap } : undefined }
+  return { paras: [...paras].map(([p, pages]) => ({ p, pages })), rules, pageCount: lastPage + 1, start, floats, cols: nCol > 1 ? colG : undefined }
 }
 

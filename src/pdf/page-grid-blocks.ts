@@ -11,8 +11,8 @@ import { extractCells, mapTextToCells, cellTextToString, normalizeUndersegmented
 import { detectClusterTables, findTwoColumnProseCutX, type ClusterItem } from "./cluster-detector.js"
 import { copyOcrTextGaps } from "../ocr/text-gaps.js"
 import { type NormItem, dominantStyle } from "./text-line.js"
-import { findRuledColumnDivider } from "./ruled-columns.js"
-import { chartBandGap, xyCutOrder } from "./xy-cut.js"
+import { drawnColumnDivider, findRuledColumnDivider, splitAtDivider } from "./ruled-columns.js"
+import { chartBandGap, columnGutter, xyCutOrder } from "./xy-cut.js"
 import { detectColumnGutter, detectPersistentColumnGutter, orderByGutter, detectPanelGutters, orderByPanels, type ColRect } from "./two-column.js"
 import { splitProseColumns, type ProseColumns } from "./prose-columns.js"
 import { shouldDemoteTable, demoteTableToText, detectListBlocks } from "./block-detect.js"
@@ -33,21 +33,23 @@ import type { RuledTable } from "./ruled-band-tables.js"
 import { panelBlocks } from "./local-regions.js"
 import { buildFrameCellBlocks, takePendingNested, recordFrameTitle, groupFrameParagraphUnits, recordFrameReadingUnit, frameLayoutBoxes, takeFrameSpanningText, frameColumnTextBands, FRAME_RECT_TOL } from "./frame-cell-blocks.js"
 import { CELL_SOFT_WRAPS } from "../table/layout-frames.js"
-import { groupFlowBoxUnits } from "./flow-boxes.js"
+import { groupFlowBoxUnits, flowArrowItems, dropFlowArrowRows } from "./flow-boxes.js"
 import { isChartTable, isGlyphBoxGrid, valueAxisBeside } from "./table-roles.js"
 import { isSideTabTable, SIDE_TAB_TABLES } from "./side-tabs.js"
 import { maxOf, minOf, pushAll } from "./large-arrays.js"
 import { mergeSideBandTables, rotatedGridBlocks } from "./page-blocks.js"
 import { isProseBesidePanel, SIDEBAR_ITEMS, attachParagraphNumbers, clusterTableBlock, chartBlock, mergeAdjacentTableBlocks } from "./page-table-blocks.js"
 import { buildNumericBandTable, extractPageBlocksFallback } from "./page-fallback.js"
+import { leftFirst, splitUnderBoxes } from "./box-order.js"
 
 /**
  * 쪽 틀 판정용 선 — 틀 안에 따로 잡힌 작은 격자(문항 안 <보기>·조건 상자)의 선은 뺀다. 상자 선이 틀 격자를 잘게 쪼개 큰 본문 칸이
- * 사라지면 틀이 표로 서서 두 단 본문이 칸마다 섞였다(3-09월 교육 통합 시험지 2쪽 "문10）…문13）" 9×5 표)
+ * 사라지면 틀이 표로 서서 두 단 본문이 칸마다 섞였다(3-09월 교육 통합 시험지 2쪽 "문10）…문13）" 9×5 표). 테두리 안을 거의 채운 표의
+ * 선도 뺀다. 넣고 보면 쪽 테두리가 제목 행과 빈 열이 붙은 표가 됐다. 90% 를 넘으면 두 줄로 그은 쪽 테두리다
  */
 function outsideInnerBoxes(grid: TableGrid, grids: TableGrid[], horizontals: LineSegment[], verticals: LineSegment[]): [LineSegment[], LineSegment[]] {
   const g = grid.bbox, area = (b: TableGrid["bbox"]) => (b.x2 - b.x1) * (b.y2 - b.y1)
-  const boxes = grids.map(o => o.bbox).filter(b => b !== g && b.x1 >= g.x1 - 2 && b.x2 <= g.x2 + 2 && b.y1 >= g.y1 - 2 && b.y2 <= g.y2 + 2 && area(b) < area(g) * 0.5)
+  const boxes = grids.map(o => o.bbox).filter(b => b !== g && b.x1 >= g.x1 - 2 && b.x2 <= g.x2 + 2 && b.y1 >= g.y1 - 2 && b.y2 <= g.y2 + 2 && area(b) < area(g) * 0.9)
   if (!boxes.length) return [horizontals, verticals]
   const outside = (l: LineSegment) => !boxes.some(b => Math.min(l.x1, l.x2) >= b.x1 - 2 && Math.max(l.x1, l.x2) <= b.x2 + 2 &&
     Math.min(l.y1, l.y2) >= b.y1 - 2 && Math.max(l.y1, l.y2) <= b.y2 + 2)
@@ -57,6 +59,18 @@ function outsideInnerBoxes(grid: TableGrid, grids: TableGrid[], horizontals: Lin
 /** OCR 숫자 표 행 펼치기의 격자 행 수 상한 — 점선 행마다 격자 행이 있는 관보 계속비 표는 26행. 전폭 긴 글 칸이 있는 격자는 12 */
 const OCR_NUMERIC_MAX_ROWS = 40
 const OCR_NUMERIC_MAX_ROWS_FRAMED = 12
+
+/** 상자 변과 세로선의 가로 오차 상한 (pt). 격자 변은 가까운 선들의 평균이라 그림자가 있는 상자는 제 테두리와 3~4pt 어긋난다 */
+const FRAME_SIDE_TOL = 5
+
+/**
+ * 한 칸 상자의 양옆 변을 세로선이 높이의 절반 넘게 덮는가. 둥근 상자의 왼쪽 변과 제목 꼬리표의 짧은 오른쪽 변(상자 높이의 4%)이 한 칸이 되면 그 폭에
+ * 드는 짧은 줄만 상자 글로 먼저 나온다(기록관리 안내서 FAQ 쪽: "☞"·"②" 가 질문보다 앞에)
+ */
+function sidesRuled(box: TableGrid["bbox"], verticals: LineSegment[]): boolean {
+  return [box.x1, box.x2].every(x => verticals.reduce((sum, v) => Math.abs(v.x1 - x) <= FRAME_SIDE_TOL
+    ? sum + Math.max(0, Math.min(v.y2, box.y2) - Math.max(v.y1, box.y1)) : sum, 0) >= (box.y2 - box.y1) / 2)
+}
 
 export function extractBlocksWithGrids(
   items: NormItem[],
@@ -115,6 +129,7 @@ export function extractBlocksWithGrids(
       p.parent.x1 >= grid.bbox.x1 - FRAME_RECT_TOL && p.parent.x2 <= grid.bbox.x2 + FRAME_RECT_TOL &&
       p.parent.y1 >= grid.bbox.y1 - FRAME_RECT_TOL && p.parent.y2 <= grid.bbox.y2 + FRAME_RECT_TOL)
     if (!grid.cells && !holdsNested && numGridRows === 1 && numGridCols >= 2) continue
+    if (!grid.cells && !holdsNested && numGridRows === 1 && numGridCols === 1 && !sidesRuled(grid.bbox, verticals)) continue
     // Full-width one-column frames are usually page layout. The compact
     // repeated-row candidate is checked again after text is mapped to cells.
     if (!grid.cells && !holdsNested && numGridCols === 1 && numGridRows >= 2 &&
@@ -142,7 +157,11 @@ export function extractBlocksWithGrids(
       if (item.x < grid.bbox.x1 - overhang || item.x + item.w > grid.bbox.x2 + overhang) continue
       // 좁은 그리드(120px 미만)에서 큰 아이템이 경계에 걸치면 제외
       // 제목 텍스트가 인접 그리드에 잡히는 것을 방지
-      if (gridW < 120 && item.x + item.w > grid.bbox.x2 - 2) continue
+      // OCR 글줄은 잉크 외곽이라 칸 안에 다 들어 있어도 오른쪽 변 2pt 안에서 끝나곤 한다: 변을 넘지 않고 상자보다 2pt 넘게 좁은 줄은 상자
+      // 글이다. 조직도 상자(폭 20pt)에 쌓인 일곱 줄 가운데 폭이 반 pt 넓은 "보상"·"사위" 두 줄만 상자에서 빠져 쪽 끝 문단으로 갔다.
+      // 상자만큼 넓은 줄(시험지 쪽 번호 "3 4" 는 테두리째 한 줄로 검출됨)은 종전대로 뺀다
+      const edge = item.x + item.w - grid.bbox.x2
+      if (gridW < 120 && edge > -2 && !(ocrPage && edge <= 0 && item.w < gridW - 2)) continue
       tableItems.push(item)
       usedItems.add(item)
     }
@@ -222,7 +241,7 @@ export function extractBlocksWithGrids(
       const soft: number[] = []
       const rawText = cellTextToString(cellItems, { box: cell.bbox, lex, soft })
       irGrid[cell.row][cell.col] = {
-        text: cleanCellText(rawText),
+        text: cleanCellText(rawText, lex),
         colSpan: cell.colSpan,
         rowSpan: cell.rowSpan,
         bbox: cellBox(cell),
@@ -272,10 +291,12 @@ export function extractBlocksWithGrids(
     const numericBody = ocrPage && numRows >= 3 && (() => {
       const ls = irGrid.slice(1).flat().flatMap(c => c.text.split("\n")).map(t => t.trim()).filter(Boolean)
       // 숫자 글줄 = 공백 뺀 글자의 85% 이상이 숫자·소수점·부호 — 이웃 열 수가 붙어 읽힌 줄("-5.4−0.9−0.5")도 숫자 줄이다
-      const numericLine = (t: string) => { const cs = t.replace(/\s+/g, ""); return cs.length > 0 && (cs.match(/[\d.,%()+\-−–—△▲▽▼]/g)?.length ?? 0) >= cs.length * 0.85 }
+      // 날짜가 붙은 글("(삭제2015.4.29.)")은 숫자가 많아도 글이다
+      const dated = (t: string) => /[가-힣].*\d{4}\.\s*\d{1,2}\.\s*\d/.test(t)
+      const numericLine = (t: string) => { const cs = t.replace(/\s+/g, ""); return !dated(t) && cs.length > 0 && (cs.match(/[\d.,%()+\-−–—△▲▽▼]/g)?.length ?? 0) >= cs.length * 0.85 }
       // 이름·값이 한 상자로 읽힌 줄("중국64,822"·"인도네 7,827시아" — 국적별 순위표처럼 이름 열과 값 열 사이 세로선이 없다)도 숫자 줄이다.
       // 이름이 짧고(한글 6자까지) 값이 천 단위 쉼표 수일 때만 — 긴 글 줄은 숫자가 섞여도 글이고, 지번("광암리528-2답일원")은 값이 아니다
-      const labelValueLine = (t: string) => { const hangul = t.match(/[가-힣]/g)?.length ?? 0; return hangul > 0 && hangul <= 6 && /\d,\d{3}/.test(t) && numericLine(t.replace(/[가-힣()]/g, "")) }
+      const labelValueLine = (t: string) => { const hangul = t.match(/[가-힣]/g)?.length ?? 0; return hangul > 0 && hangul <= 6 && !dated(t) && /\d,\d{3}/.test(t) && numericLine(t.replace(/[가-힣()]/g, "")) }
       // 글머리(○·□·"- 글", 음수 "-5.4"·빈 값 "-" 아님) 줄이 둘 넘는 칸은 칸 하나에 담긴 목록이다(세입예산 사업명세서 "○자활근로사업…" 칸) — 행으로 펼치지 않는다
       // 짧은 대시 이름표("- 산 란 계"·"- 육 용 계", 가구당 마릿수 아래 하위 행)는 목록이 아니라 행 이름이다
       const bulletLine = (t: string) => /^\s*[○◦•□■▪]/.test(t) || (/^\s*-\s*[^\d\s.,−-]/.test(t) && t.replace(/\s+/g, "").length > 7)
@@ -323,7 +344,7 @@ export function extractBlocksWithGrids(
           const o = kept.get(i)
           return row.map((rawText, c) => {
             const src = o === undefined ? undefined : irGrid[o]?.[c]
-            return { text: cleanCellText(rawText), colSpan: src?.colSpan ?? 1, rowSpan: src ? spanRows(o!, src.rowSpan) : 1, ...(src?.bbox ? { bbox: src.bbox } : {}) }
+            return { text: cleanCellText(rawText, lex), colSpan: src?.colSpan ?? 1, rowSpan: src ? spanRows(o!, src.rowSpan) : 1, ...(src?.bbox ? { bbox: src.bbox } : {}) }
           })
         })
         finalRows = finalGrid.length
@@ -402,7 +423,7 @@ export function extractBlocksWithGrids(
     if (grid.cells) { CLIP_TABLES.add(irTable); recordRowRules(irTable, grid.cells, grid.bbox, rawRules) }
     TABLE_COLXS.set(irTable, grid.colXs)
     if (grid.cells) recordFrameTitle(irTable, tableItems, pageNum)
-    if (grid.cells && finalRows === numRows) TABLE_ROWYS.set(irTable, grid.rowYs)
+    if (finalRows === numRows) TABLE_ROWYS.set(irTable, grid.rowYs)
     if (grid.continues) CONT_PARTS.set(irTable, grid.continues)
 
     // 빈 테이블(모든 셀이 빈 문자열) 스킵
@@ -524,8 +545,16 @@ export function extractBlocksWithGrids(
   // 격자(제목 상자·아래 연락처 표)가 있는 쪽의 세 단 본문: 단을 걸친 제목 무리(wideUnits)는 띠 경계로 제자리에 둔다
   const wideUnits = new Set<IRBlock[]>(), wideGroups: boolean[] = []
   let prose: ProseColumns | null = null
+  // 글 없는 클립 조각은 빼고, 문단으로 푼 닫힌 상자는 원본 영역 하나로 지면을 판정한다.
+  const frameRects = (): ColRect[] => frameLayoutBoxes(blocks.filter(b => !(b.table && EMPTY_PARTS.has(b.table)))).map(b => ({ x: b.x, y: b.y, w: b.width, h: b.height }))
+  const divider = drawnColumnDivider(horizontals, verticals, pageWidth, pageHeight, [...remaining, ...frameRects()])
+  // OCR 쪽의 처리 절차 띠: 화살표가 그림이 아니라 읽힌 글자(➔)라 띠 묶기(groupFlowBoxUnits)의 그림 증거가 없었다. 두 줄 상자가 한 줄 상자보다
+  // 위에서 시작해 먼저 읽히고 화살표 다섯은 클러스터 표의 한 행으로 묶였다(별지 서식 "신청서 작성 ➔ 접수 ➔ 검토 …" 가 "신청서작성 / 검토 / … /
+  // 접수" 로). 닫힌 같은 높이 상자 넷 이상을 빠짐없이 잇는 화살표 글자만 상자 사이 문단으로 두고 띠를 한 단위로 읽는다
+  const flowArrows: IRBlock[] = []
   if (remaining.length > 0) {
     remaining.sort((a, b) => b.y - a.y || a.x - b.x)
+    const arrowItems = new Set(ocrPage ? flowArrowItems(remaining, grids, horizontals, verticals) : [])
 
     // 클러스터 기반 테이블 감지 (XY-Cut 전에 실행 — 테이블이 쪼개지지 않도록)
     const clusterItems: ClusterItem[] = remaining.map(i => {
@@ -551,8 +580,8 @@ export function extractBlocksWithGrids(
     }
     // 두 단 본문은 쪽 전체 클러스터 표 감지 전에 가른다 — 아래 거터 경로가 단마다 표를 따로 찾는다
     // (fallback 경로의 earlyProseCut 과 같은 순서. 먼저 표로 묶이면 두 단 줄이 한 표 행으로 섞인다)
-    prose = splitProseColumns(remaining)
-    const proseColumns = prose !== null || findTwoColumnProseCutX(clusterItems) !== null ||
+    prose = divider ? null : splitProseColumns(remaining)
+    const proseColumns = divider !== null || prose !== null || findTwoColumnProseCutX(clusterItems) !== null ||
       detectPersistentColumnGutter(remaining.map(i => ({ x: i.x, y: i.y, w: i.w, h: i.h > 0 ? i.h : i.fontSize }))) !== null
     // 표 폭을 거의 다 덮는 글 문단 블록(선 상자 칸, 차트 숫자 라벨 말고)을 행 사이에 품은 후보는 한 표가 아니다 — 상자 위아래 본문 줄의 빈칸 간격이 열로
     // 묶였다(계약서 "著作权人 …" 상자를 사이에 두고 위 제목·아래 "翻译成 ____ （语言）" 본문이 6열 표로, 상자보다 앞에 나왔다)
@@ -581,19 +610,29 @@ export function extractBlocksWithGrids(
           const idx = ciToIdx.get(ci)
           if (idx !== undefined) usedClusterIndices.add(idx)
         }
-        blocks.push(clusterTableBlock(cr, remaining.filter((_, idx) => cr.usedItems.has(clusterItems[idx])), pageNum, horizontals))
+        // 띠 화살표만 든 행은 표 행이 아니다: 표 후보 판정은 종전대로 화살표까지 넣어 하고(둘레 글의 표 묶음이 달라지지 않게) 그 행만 뺀다.
+        // 화살표가 다른 글과 한 행에 섞였으면 표 글로 두고 띠 화살표에서 뺀다(두 번 나가지 않게)
+        const taken = remaining.filter((it, idx) => arrowItems.has(it) && cr.usedItems.has(clusterItems[idx]))
+        if (taken.length && !dropFlowArrowRows(cr.table, taken.length)) for (const it of taken) arrowItems.delete(it)
+        if (!cr.table.rows) continue
+        blocks.push(clusterTableBlock(cr, remaining.filter((_, idx) => cr.usedItems.has(clusterItems[idx]) && !arrowItems.has(remaining[idx])), pageNum, horizontals))
       }
       remaining = remaining.filter((_, idx) => !usedClusterIndices.has(idx))
     }
+    for (const it of arrowItems) {
+      flowArrows.push({ type: "paragraph", text: it.text.trim(), pageNumber: pageNum, bbox: { page: pageNum, x: it.x, y: it.y, width: it.w, height: it.h }, style: dominantStyle([it]) })
+    }
+    pushAll(blocks, flowArrows)
+    if (arrowItems.size) remaining = remaining.filter(i => !arrowItems.has(i))
   }
 
   // 2단 지면 감지 (#64) — 남은 텍스트 아이템과 표 블록 bbox를 합친 기하 신호.
   // 시험지처럼 텍스트가 대부분 표에 흡수된 페이지도 표 bbox만으로 판단된다.
   {
     const rects: ColRect[] = remaining.map(i => ({ x: i.x, y: i.y, w: i.w, h: i.h > 0 ? i.h : i.fontSize }))
-    // 글 없는 클립 조각은 빼고, 문단으로 푼 닫힌 상자는 원본 영역 하나로 지면을 판정한다.
-    for (const b of frameLayoutBoxes(blocks.filter(b => !(b.table && EMPTY_PARTS.has(b.table))))) rects.push({ x: b.x, y: b.y, w: b.width, h: b.height })
-    gutterX = detectColumnGutter(rects) ?? findRuledColumnDivider(
+    const frames = frameRects()
+    for (const b of frames) rects.push(b)
+    gutterX = divider?.x ?? columnGutter(remaining, frames) ?? findRuledColumnDivider(
       blocks.filter(b => b.type === "table" && b.bbox && b.table && !EMPTY_PARTS.has(b.table))
         .map(b => ({ x: b.bbox!.x, y: b.bbox!.y, w: b.bbox!.width, h: b.bbox!.height })),
       horizontals, verticals, pageWidth, pageHeight,
@@ -620,14 +659,14 @@ export function extractBlocksWithGrids(
       // XY-Cut 그룹 단위로 처리한다 — 단 전체를 한 덩어리로 넘기면 클러스터 표
       // 감지가 문항 사이를 건너뛰며 선지 행들을 거대 표로 흡수한다(granularity 보존).
       const gx = gutterX
-      const spanning = detectListBlocks(takeFrameSpanningText(remaining, gx, pageNum, lex))
+      const spanning = divider ? [] : detectListBlocks(takeFrameSpanningText(remaining, gx, pageNum, lex))
       for (const block of spanning) {
         finalTextBlocks.push(block); groupSizes.push(1)
       }
       const allY = remaining.map(i => i.y)
       const pageH = safeMax(allY) - safeMin(allY)
       const gapThreshold = Math.max(15, pageH * 0.03)
-      const sides = frameColumnTextBands(remaining, spanning, gx)
+      const sides = divider ? splitAtDivider(remaining, divider) : frameColumnTextBands(remaining, spanning, gx)
       const textBlocks: IRBlock[] = []
       for (const side of sides) {
         if (side.length === 0) continue
@@ -665,13 +704,15 @@ export function extractBlocksWithGrids(
   // 전체 → 우단 전체)를 행 단위로 재인터리브하므로, XY-Cut 그룹을 한 단위로
   // 묶어 그룹 대표 Y(최상단)로만 정렬하고 그룹 내부 순서는 보존한다.
   // 같은 1×1 상자의 문단은 함께 읽고, 확인된 처리절차 띠는 그보다 큰 단위로 둔다.
-  const units: IRBlock[][] = groupFrameParagraphUnits(groupFlowBoxUnits(blocks, grids, horizontals, verticals, verifiedRightArrows), frameParagraphUnits)
+  const units: IRBlock[][] = groupFrameParagraphUnits(groupFlowBoxUnits(blocks, grids, horizontals, verticals, verifiedRightArrows, flowArrows), frameParagraphUnits)
+  const boxes = [...units]
   let off = 0
   for (const size of groupSizes) {
     const unit = finalTextBlocks.slice(off, off + size)
     off += size
-    if (unit.length > 0) units.push(unit)
-    if (wideGroups.shift()) wideUnits.add(unit)
+    const parts = unit.length > 0 ? splitUnderBoxes(unit, boxes) : []
+    pushAll(units, parts)
+    if (wideGroups.shift()) for (const part of parts) wideUnits.add(part)
   }
   const unitTopY = (u: IRBlock[]) => {
     let top = 0
@@ -708,6 +749,10 @@ export function extractBlocksWithGrids(
       }
       // bbox 없는 유닛(방어) — 거터 걸침으로 취급해 맨 뒤 경계로 밀림
       if (!Number.isFinite(minX)) return { x: gx - 1, y: 0, w: 2, h: 0 }
+      // 그은 단 구분선 위의 머리글과 아래의 꼬리글은 어느 단에도 들지 않는다
+      if (divider && (minY + maxT > 2 * divider.top || minY + maxT < 2 * divider.bottom)) return { x: gx - 1, y: minY, w: 2, h: maxT - minY }
+      // 구분선을 2pt 안으로 넘은 글도 제 단의 글이다(단 구분선 판정과 같은 허용 폭). 선에 걸친 묶음으로 보면 다른 단의 윗부분이 먼저 나온다
+      if (divider) { if (maxR <= gx + 2) maxR = Math.min(maxR, gx); else if (minX >= gx - 2) minX = Math.max(minX, gx) }
       return { x: minX, y: minY, w: maxR - minX, h: maxT - minY }
     }
     const ordered: IRBlock[] = []
@@ -738,6 +783,7 @@ export function extractBlocksWithGrids(
     }
   }
   units.sort((a, b) => unitTopY(b) - unitTopY(a)) // PDF는 y가 위가 큼 → 내림차순
+  leftFirst(units, unitTopY)
   // A panel can start below the first line of its neighboring prose column.
   // When their vertical spans coincide, read the left column before the right one.
   for (const sidebar of proseSidebars) {

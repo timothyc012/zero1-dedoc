@@ -14,7 +14,9 @@ All you need is Node.js 20+ (macOS / Linux / Windows).
 npx -y kordoc setup
 ```
 
-Pick your installed AI client (Claude Desktop · Cursor · Claude Code · Windsurf · VS Code · Gemini CLI · Zed · Antigravity · Codex) and the settings are written for you. Restart it and the [20 document tools](#-mcp-server) are on.
+Pick your installed AI client (Claude Desktop · Cursor · Claude Code · Windsurf · VS Code · Gemini CLI · Zed · Antigravity · Codex · Rovo CLI) and the settings are written for you. Restart it and the [20 document tools](#-mcp-server) are on.
+
+For Rovo CLI, the wizard registers kordoc in `~/.rovo/mcp.json` using stdio.
 
 ### Agent skills · Claude Code plugin
 
@@ -26,7 +28,7 @@ The agent-agnostic listing is [`.agents/plugins/marketplace.json`](../.agents/pl
 ```
 
 Codex: `codex plugin marketplace add chrisryugj/kordoc`, then `codex plugin add kordoc@kordoc`.
-The plugin includes the `kordoc` skill and registers its MCP server (`npx -y kordoc mcp`).
+The Claude plugin provides the [KorDoc skill](../plugins/kordoc/README.md) only. The Codex plugin registers both the skill and a local MCP server.
 The skill turns on by itself for `.hwp`/`.hwpx` files and official-document requests.
 
 ### Library · CLI
@@ -94,20 +96,21 @@ if (result.success) {
 | `ocrDet` · `ocrDetLongSide` | `--ocr-det` · `--ocr-det-long-side` | text detection model `"mobile"` (default), `"server"` (~88MB, downloaded on first use), `"medium"` (PP-OCRv6, ~62MB, downloaded on first use; for skewed, blurred or scanned input) or a local file `{path, sha256}`; detector input long side (32–4096, default 960) |
 | `ocrRec` · `ocrRecDict` | `--ocr-rec` · `--ocr-rec-dict` (+ `--ocr-*-sha256`) | recognition model — by default the default rec reads every page and clearly handwritten pages are re-read with the handwriting rec. `"printed"` (default rec only), `"handwriting"` (Korean handwriting rec for handwritten forms, ~15MB, downloaded on first use), `"auto"` (re-reads handwritten pages with a looser threshold) or a local file `{path, sha256}` (e.g. a fine-tuned rec); dictionary from a local file. Not loaded if the SHA-256 differs |
 | `formulaOcr` | `--formula-ocr` | PDF and image formula OCR (MFD+MFR, ~155MB models) — detected formulas as `$…$` / `$$…$$` (for images the OCR text at the formula is replaced) |
-| `scriptTags` | `--script-tags` · `--no-script-tags` | superscripts/subscripts as `<sup>`/`<sub>` (so "10⁴ m²" does not flatten to "104 m2"). Default: on for HWPX · HWP · DOCX · PPTX · PPT · ODT · XLSX (vertAlign of rich-text cell runs) · XLS (super/subscript fonts of shared-string format runs), off for PDF (`true` recommended for papers and math) |
+| `scriptTags` | `--script-tags` · `--no-script-tags` | superscripts/subscripts as `<sup>`/`<sub>` (so "10⁴ m²" does not flatten to "104 m2"). Default: on for HWPX · HWP · DOCX · PPTX · PPT · ODT · XLSX (vertAlign of rich-text cell runs) · XLS (super/subscript fonts of shared-string format runs). PDF keeps only scripts whose removal would change the neighbouring number ("1,172<sup>50%</sup>" → "1,17250%", "10<sup>-3</sup>" → "10-3"); `true` is recommended for papers and math, `false` removes every tag |
 | `images` | `--no-images` | `false` skips image bytes (placeholders remain; PDF skips PNG encoding) |
 | `plain` | `--plain` | text-first Markdown without image placeholders, link URLs, underline or bold (headings, lists and table structure kept; `blocks` unchanged). `<sup>`/`<sub>` become `10^4`/`H_2O` |
+| `joinSpacedLabels` | — | join labels typed with a space after every syllable to fill a column width, in Markdown only (`성 명` → `성명`, `○ 사 업 비 : 3억원` → `○ 사업비 : 3억원`). Two places only: a table cell (or a line inside it) that is nothing but 2 to 6 spaced Hangul syllables, and such a run at the head of a line (after a bullet or number) right before a colon. One-syllable words in a sentence (`할 수`, `일 때`) and fill-in blanks (`년 월 일`, `제 호`) stay as they are. Off by default (source spacing kept), same rule for every format, `blocks` IR unchanged |
 | `htmlTables` | `--html-tables` | every table as HTML, one tag per indented line (first row `<th>`) |
 | `htmlCellLinks` | `--html-cell-links` | `[text](url)` and URLs in HTML table cells as `<a href>` (clickable in viewers). Off by default: it writes each address twice for LLM/RAG consumers |
-| `tableFormat` | `--table-format gfm` | `"gfm"`: every table as a GFM pipe table, no HTML (vertically merged values repeat on every covered row; horizontally merged values stay in the first cell). Nested tables move out after their parent, linked by `<!-- <table id="t2" parent_id="t1" /> -->` markers (for RAG indexing; not combinable with `htmlTables: true`). Any other value is rejected with `success: false` |
+| `tableFormat` | `--table-format gfm` | `"gfm"`: every table as a GFM pipe table, no HTML (vertically merged values repeat on every covered row; horizontally merged values stay in the first cell). Nested tables move out after their parent, linked by `<!-- <table id="t2" parent_id="t1" /> -->` markers (for RAG indexing; not combinable with `htmlTables: true`). When two or more leading rows consist only of header cells, the marker above the table carries the count, e.g. `header_rows="2"` (not when every row is a header row). Any other value is rejected with `success: false` |
 | `password` | `--password` | open password (HWPX · HWP3 · HWP5; not Hancom DRM) |
 | `tables` | `--no-tables` | `false` turns off PDF table detection (two-column exam sheets whose boxes read as tables and flip the order) |
-| `removeHeaderFooter` | `--no-header-footer` | remove PDF running headers/footers (default on, 3+ pages) |
+| `removeHeaderFooter` | `--no-header-footer` | remove PDF running headers/footers (default on, 3+ pages). When off, those blocks are kept and carry `running: "header"` or `"footer"` |
 | `layoutTables` | `--keep-layout-tables` | invisible-border layout tables. Default `"visual"`: as they look (frames become text, only ruled parts stay tables, cell-built fractions become equations). `"keep"`: original table structure (use it for markdown you will `patch` back). It only decides how tables already found are emitted, not what is read as a table. In a PDF, a two-column layout aligned without any lines (numbers "1)" "2)" or labels on the left, text on the right) gets the same verdict under both values. Right-hand text up to 20 characters makes a table; text over 48 characters, or 21 to 48 characters with line spacing over 24pt or 2.8 times the font size, whichever is larger, stays as lines of text. When the left side counts up from "1)", those lines become list items, and a numbered list whose gap between number and text is within 3 times the font size is a list even with short text. A list item keeps the number and the description on one line with a tab between them (in `blocks` text and Markdown alike, #387). No option emits this layout as a table block |
 | `keepTrailingEmptyCols` | `--keep-empty-cols` | keep empty trailing table columns (form input columns). For HWPX and HWP 5.x, entirely empty one-column tables (single-cell input boxes) are also emitted as HTML tables — `patch` detects from the table shapes whether the edited Markdown came from this extraction |
 | `keepEmptyParagraphs` | `--keep-empty-paragraphs` | keep empty paragraphs — source paragraph count = line count (HWPX) |
 | `includeFieldPlaceholders` | `--include-field-placeholders` | also emit unfilled click-here field guide text (HWPX · HWP5). For DOCX, the placeholder text of content controls not filled in yet (`w:showingPlcHdr`, e.g. "Click or tap here to enter text."); for ODT, the text of `text:placeholder` fields |
-| `memos` | `--memos` | append document memos (Hangul "insert memo") as a final "메모" section; the memo list is always in the result's `memos` (memo text, anchored text, paragraph, author, time, block index; HWPX · HWP5 · DOCX comments · XLSX cell notes · ODT annotations · PPTX and PPT slide comments) |
+| `memos` | `--memos` | append document memos (Hangul "insert memo") as a final "메모" section; the memo list is always in the result's `memos` (memo text, anchored text, paragraph, author, time, block index; HWPX · HWP5 · DOCX comments · XLSX cell notes and threaded comments (one per reply) · ODT annotations · PPTX and PPT slide comments) |
 | `dedupeRunningHeaders` | `--dedupe-headers` | drop running headers repeated per page in HWP5 layout tables (opt-in: may also drop per-attachment renumbering) |
 | `inlineImages` | `--inline-images` | inline images as base64 data URIs (BMP→PNG, HWP5; also in the per-page Markdown `pages` and in CLI `--format chunks` chunk text) |
 | `imageFormat` | `--image-format webp` | image format. Unset: images are normalized to what LLMs read — PNG, JPEG and WebP (accepted by all major LLM APIs: Claude, OpenAI, Gemini) keep their original bytes, others (BMP, GIF, TIFF, AVIF, HEIC, SVG) become PNG, and PDF images are PNG. Set: every image is in that format (file name, MIME and bytes agree; the format is judged from the bytes): `"png"` gives PNG, `"webp"` lossless WebP (`exact`; 200 PDF images: 25.5 → 14.8MB, encoding CPU 3.25 → 8.6s). EXIF rotation, ICC, CMYK, animated GIF and SVG are matched to what is shown. Images that cannot be converted (WMF/EMF, unreadable BMP or damaged, WebP over 16,383px) keep their original format with a warning. 2,782 documents: png 4,099 → 775MB, webp 4,099 → 504MB. Needs the optional dependency `sharp` |
@@ -119,13 +122,13 @@ if (result.success) {
 | `xlsxPercent` | `--xlsx-percent` | XLSX and XLS percent-formatted cells (built-in 9 and 10, custom formats with %) as Excel displays them, `25%` and `12.34%`. Off by default (the stored value `0.25` as is) |
 | `xlsxImages` | `--xlsx-images` | XLSX and XLS sheet pictures (xdr:pic in the XLSX drawing part, picture shapes in the XLS sheet's MsoDrawing) as image blocks and `images` after the sheet table. Pictures linked outside the package are not read (`SKIPPED_IMAGE`). Off by default (output unchanged, picture parts are not read) |
 | `pptxOrder` | `--pptx-order position` | reading order of shapes on a PPTX or PPT slide. Default `"xml"`: the order stored in the slide XML (creation order). `"position"`: by on-screen position, top to bottom and left to right, title placeholder first (groups and mc:AlternateContent stay together, placeholders without a position inherit it from the layout or master). A slide or group whose shapes overlap so they cannot be cut, or that has a shape without a position, keeps the stored order, as does `layoutTables: "keep"` (#316). PPT uses the same rules with each shape's OfficeArtClientAnchor (slide) or OfficeArtChildAnchor (inside a group): title text first, a group stays together, a table group keeps its drawing order |
-| `charts` | `--charts` | chart data as tables (caption "차트: title (kind)", first column the categories or scatter x values, then one column per series) and SmartArt as nested lists. HWP, HWPX, DOCX, PPTX, XLSX, ODT (the chart object's own data table in `Object N/content.xml`, read by the series and category cell ranges; when off, the preview image). Excel objects (OLE) in HWP/HWPX/PPT become sheet tables too (caption "엑셀 개체: sheet name"; in PPT the Workbook of the external object storage ExOleObjStg, and an object that is not a workbook or cannot be read keeps its preview picture). Off by default (output unchanged), not emitted with `layoutTables: "keep"` |
+| `charts` | `--charts` | chart data as tables (caption "차트: title (kind)", first column the categories or scatter x values, then one column per series; a scatter or bubble chart whose series have different x values, so that one aligned table would be mostly empty cells, is split into one table per set of series sharing the same x values) and SmartArt as nested lists. HWP, HWPX, DOCX, PPTX, XLSX, ODT (the chart object's own data table in `Object N/content.xml`, read by the series and category cell ranges; when off, the preview image). Excel objects (OLE) in HWP/HWPX/PPT/PPTX/DOCX become sheet tables too (caption "엑셀 개체: sheet name"; in PPT the Workbook of the external object storage ExOleObjStg, in PPTX and DOCX the .xlsx/.xls workbook in the `embeddings` folder, and an object that is not a workbook or cannot be read keeps its preview picture). Off by default (output unchanged), not emitted with `layoutTables: "keep"` |
 | `chartImages` | `--chart-images` | draw HWP 5.x and HWPX charts as images (`image_chart_page_n.png`) into `images` and an image block and Markdown image placeholder at the end of their page. The page follows the saved paragraph and table row; an OLE chart whose place cannot be confirmed because the layout page count differs is collected at the document end in a full conversion and left out when `pages` is given (`SKIPPED_IMAGE` warning). Charts redrawn from their values may differ from the original in fonts and layout. Up to 200 charts, 128MB and the first 1,000 pages per document. The document is laid out only when it holds a chart object, in a worker thread that is ended at a time limit (30 seconds plus 10 seconds per MB of input, at most 5 minutes), a memory limit (wasm 1.5GB, JS heap 512MB) or `signal` cancellation; the remaining chart images are left out with a `SKIPPED_IMAGE` warning and the body is unchanged. Where worker threads cannot be created, layout runs on the calling thread without these limits. Needs the optional peer `@rhwp/core` and the optional dependency `sharp` (without them, only a `SKIPPED_IMAGE` warning); `imageFormat` picks PNG or WebP, with `charts` on the value tables come too, and `images: false` turns it off. Off by default (output unchanged) |
 | `classifyTables` | — | classify tables as data / layout / uncertain into `IRTable.classification` |
 | `rowPages` | `--row-pages` | attach the source page range of every row to each table in the document `blocks` as `IRTable.rowPages` (length = rows, `{ start, end, source }` per row, 1-based inclusive pages, #373). Use it to cite one row of a table that spans pages. A row whose text continues onto the next page has `start < end`. `source` is the evidence: `"measured"` (PDF: the cross-page join saw the page the row piece was drawn on), `"layout"` (HWP/HWPX with layout pages: rows flowed onto pages by stored cell heights and line positions), `"inferred"` (no direct evidence, so the table start page or the row above is used: a join that could not map row positions, a row fully covered by row spans from above, HWP/HWPX tables from the page of a `PAGE_BOUNDARY_APPROXIMATE` warning on). The block `pageNumber` stays the table start page, and repeated header rows removed by the cross-page join are not rows (a header row is the page it first appears on). PDF and HWP/HWPX with `pageMode: "layout"` only, not on nested tables inside cells. `--format chunks` and MCP `parse_chunks` (`row_pages`) put it in the table chunk as `table.rowPages`. Off by default (output unchanged when off; markdown and `pages` stay the same when on) |
 | `reflowPages` | `--reflow-pages` | count the pages of HWP/HWPX sections that have no usable typesetting cache (line layout info), such as files written by programs or paragraphs whose line info is missing or all at one position, by re-flowing their lines with the kordoc renderer. When a section was re-flowed, `metadata.pageMode` is `"reflow"` and the block `pageNumber`, `pageCount`, the `pages` filter and the per-page `pages` result follow the re-counted pages. With `reflowPages: true` a `PAGE_BOUNDARY_APPROXIMATE` warning starts at the first page of the first re-flowed section (page numbers may differ from the document opened in Hangul; when the option is unset only `pageMode` tells; `rowPages` are `"inferred"` from that page). If, with the option unset, the whole document has more than 400,000 characters of text or more than 50,000 paragraphs (empty ones and those inside cells included) and table cells together (a re-flow lays out the whole document in the renderer and takes memory: +217 MB for a document with 39,000 of them, +623 MB for a 431-page one; pass `true` to re-flow anyway), if the re-flow passes 500 pages or 15 seconds, the drawn pages cannot be matched back to the paragraphs, or the document exceeded the table cell budget (`TRUNCATED_TABLE`), the result stays `"section"` and a `PAGE_BOUNDARY_APPROXIMATE` warning names the reason. Documents whose sections are all counted from the typesetting cache give the same output with any value, and the text (markdown and block text) is the same with any value (only page information differs). MCP `parse_pages` and `parse_chunks` take `reflow_pages`. On by default (unset or `true`). `false` (CLI `--no-reflow-pages`) skips the re-flow and keeps the section approximation (the default up to 4.26.3) |
 | `onProgress` | — | progress callback `(current, total)` |
-| `signal` | — | cancellation `AbortSignal`. Checked before reading, between pages (PDF, OCR), sections (HWP, HWPX) and sheets (XLS, XLSX), and after the parser finishes; once aborted, `parse()` rejects with `signal.reason` instead of returning a result. Work that is not between pages (one page of formula OCR) stops after it finishes. `parse()` only (format-specific functions ignore it) |
+| `signal` | — | cancellation `AbortSignal`. Checked before reading, between pages (PDF, OCR), sections (HWP, HWPX) and sheets (XLS, XLSX), and after the parser finishes; once aborted, `parse()` rejects with `signal.reason` instead of returning a result. Work that is not between pages (one page of formula OCR) stops after it finishes. Text OCR rejects once the pages being read together (up to three) are done. When you run OCR inside a worker thread, stop it with this signal and end the thread only after `parse()` has rejected: ending a thread in the middle of a calculation can kill the whole process. `parse()` only (format-specific functions ignore it) |
 
 ### Compare documents (redline)
 
@@ -133,6 +136,10 @@ if (result.success) {
 import { compare } from "kordoc"
 
 const diff = await compare(oldBuffer, newBuffer)   // cross-format HWP ↔ HWPX works
+// Also compares chart, SmartArt and embedded Excel values and picture bytes, only when both files have the same format (PDF pictures are left out).
+// Leave them out with { charts: false, xlsxImages: false, images: false }
+// Also compares the text of memos (comments) and hidden comments (HWP, HWPX), when both files have the same format or for HWP ↔ HWPX. A different author or time alone is not a change. Leave them out with { memos: false }. With pages, only memos on those pages are compared and hidden comments are left out
+// These come after the body as paragraphs ("[메모] memo text 「anchored text」") with source: "memo" | "hiddenComment"
 // diff.stats → { added: 3, removed: 1, modified: 5, unchanged: 42 }
 // diff.diffs → BlockDiff[] (tables include cell-level diffs)
 ```
@@ -188,7 +195,7 @@ npx kordoc fill --template gian -j values.json -o draft.hwpx
 npx kordoc fill templates:간이기안문 -f '제목=…' -o report.hwpx   # positional form works too
 ```
 
-- Click-here fields are matched by name first, then remaining keys by label — works on any HWPX form with click-here fields.
+- Click-here fields are matched by name first, then remaining keys by label — works on any HWPX or HWP 5.x form with click-here fields, in every output format (`--format`).
 - Multi-line values become in-paragraph line breaks; the original formatting is kept.
 - API: `extractClickHereFields` → `fillHwpx(buf, values)`. The MCP `fill_form` tool takes the same templates via `template`.
 
@@ -223,6 +230,7 @@ await markdownToHwpx(md, {
 })
 ```
 
+- Column alignment in a table separator row (`:-:`, `--:`) centers or right-aligns the cells; official-document mode picks alignment from the column content instead. Tables written without the outer `|` are recognized, and task items `- [ ]` and `- [x]` become `☐` and `☑`.
 - Tables follow government conventions automatically (shaded header, double bottom rule, content-proportional widths). Themes and a reference document's table format (`hwpxToProfile`) are accepted too.
 - For the report, plan, gaejosik and bangchim presets, a blockquote right after the `#` title (`> …하고자 함`) becomes the summary box (gaejosik puts it under the title box on the first body page; with `cover: false` a single leading `#` becomes that title box on page 1 and the TOC is off by default, while several `#` headings stay chapter headers). Keep it to one sentence (commas allowed) within three lines; longer or multi-sentence summaries produce a warning. For ministry, `> ▪ …` blockquotes become performance summary boxes wherever they appear.
 - In gaejosik, a numbered `### 1. Section` becomes a section band (number cell + underlined title); an unnumbered `### Title` stays a □ item. A `< Table title >` paragraph right before a table is a centred caption, `(단위: 억원)` is a small right-aligned unit line, and a `자료 : …` line right after a table is a source line (report, plan and bangchim treat captions and unit lines the same way; source lines become ※ notes).
@@ -281,10 +289,15 @@ await parse(buffer, {                   // external OCR (Claude Vision, Tesserac
 
 - An external OCR function gets the whole page for pages that need OCR, and only the cropped image region for text-free images (charts and the like) on pages whose text layer is intact. The result goes where that image sits, or inside the table cell when the image sits in one (#225).
 - Full external OCR example: [`examples/minicpm-ocr`](../examples/minicpm-ocr) — wires a self-hosted MiniCPM-OCR server (vLLM, SGLang, llama.cpp, Ollama) into `OcrProvider`. The example code owns the network call; kordoc itself never talks to the endpoint. It also ships a timing / page-level CER script.
-- Runs on local CPU with no API key (PP-OCRv5 korean ONNX — all 11,172 precomposed Hangul syllables).
-  To use a GPU, set `KORDOC_ORT_PROVIDERS=auto` (shared by the OCR, formula and PII models; default `cpu`). It tries the platform's GPU EPs in order and falls back to CPU — Windows `dml`→`webgpu`, macOS `webgpu`, Linux x64 `cuda`→`webgpu`, Linux arm64 `cuda`. To pick EPs yourself, list them comma-separated, e.g. `cuda,cpu`. Linux x64 CUDA needs `npm install onnxruntime-node --onnxruntime-node-install=cuda12`; the official Linux arm64 binary has no GPU EP. Results can differ slightly between EPs due to numerical differences.
-  To use less CPU, set the number of threads for model inference, e.g. `KORDOC_ORT_THREADS=2` (default: the number of physical cores). Useful when several processes parse at once or kordoc runs in the background. If you run it at low priority, raise the per-page time limit, e.g. `KORDOC_OCR_PAGE_TIMEOUT_SEC=300` (default: 120 s for text, 60 s for formulas; pages over the limit are skipped with a warning).
-- Only pages without a text layer or with a broken one are OCR'd, and table structure is recovered from scans.
+- Runs locally with no API key (PP-OCRv5 korean ONNX — all 11,172 precomposed Hangul syllables).
+  Text OCR spreads lines over several worker threads. On Apple Silicon Macs running Node, detection and line recognition also go to the GPU (WebGPU) by default. The GPU runs in a separate process, and any line whose reading could differ is read again on the CPU, so the text and boxes match the CPU result (confidence values may differ around the fourth decimal). If the GPU cannot be used, kordoc prints the reason to stderr and reads on the CPU. Set `KORDOC_ORT_PROVIDERS=cpu` to stay off the GPU.
+  Apple's [MLX](https://github.com/ml-explore/mlx) runs line recognition faster on the same GPU. Install it in a Python virtual environment with `pip install mlx` and point `KORDOC_MLX_PYTHON` at that interpreter's absolute path (for example `KORDOC_MLX_PYTHON=/opt/kordoc-mlx/bin/python`). Values are checked the same way as with WebGPU. If MLX cannot be used, kordoc prints the reason to stderr and reads with WebGPU.
+  To use another GPU, set `KORDOC_ORT_PROVIDERS=auto` (shared by the OCR, formula and PII models). Lines are then read by that one EP instead of the workers. It tries the platform's GPU EPs in order and falls back to CPU — Windows `dml`→`webgpu`, macOS `webgpu`, Linux x64 `cuda`→`webgpu`, Linux arm64 `cuda`. To pick EPs yourself, list them comma-separated, e.g. `cuda,cpu`. Linux x64 CUDA needs `npm install onnxruntime-node --onnxruntime-node-install=cuda12`; the official Linux arm64 binary has no GPU EP. Results can differ slightly between EPs due to numerical differences.
+  To use less CPU, set the number of threads for model inference, e.g. `KORDOC_ORT_THREADS=2` (default for text OCR: 80% of the cores; never more than 8 even if set higher, since each thread loads its own copy of the model; formula and PII models: the number of physical cores). To save memory on a Mac, also set `KORDOC_ORT_PROVIDERS=cpu`; fewer threads do not lower memory while the GPU is in use. Useful when several processes parse at once or kordoc runs in the background. If you run it at low priority, raise the per-page time limit, e.g. `KORDOC_OCR_PAGE_TIMEOUT_SEC=300` (default: 120 s for text, 60 s for formulas; pages over the limit are skipped with a warning).
+- Only pages without a text layer, with a broken one, or with another program's OCR text hidden over the scan are OCR'd, and table structure is recovered from scans.
+  Without `ocr: true` such hidden OCR text is returned as is, with a `SCAN_TEXT_LAYER` warning.
+- Red seals stamped on a scan are lightened before reading, so the text under them survives. The seal text itself is not returned (`OCR_STAMP` warning).
+  Each page in `ocrLines` lists the seal areas as `stamps` boxes; lines overlapping them may be misread.
 - Model management: `kordoc models --status` (`--export`/`--import` for air-gapped networks).
 - Text in images embedded in HWP/HWPX bodies is read only with `ocr: true`, `"force"` or a function, and is inserted as paragraphs or tables right after that image block
   (`![image](image_001.png)`; inside the same table cell for an image in a cell). The default (no `ocr`) emits the source text only, so output does not change.
@@ -369,6 +382,9 @@ To fill empty cells at the right end of a form row (`대표자 | (empty)`), extr
 Empty input boxes (single-cell tables) also appear only in this extraction, as `<table><tr><th></th></tr></table>`. Text written inside `<th>` (lines separated by `<br>`) goes into that box, and the original box stays even if you delete it from the Markdown.
 When an empty cell keeps the color of a removed hint (gray, blue) but its label is black, HWPX output writes the new text in black.
 Added table rows (`<tr>` or `|` rows) clone the format and merges of a neighbouring data row, and changed rows only rewrite the cells of the original row in the same place (several records in a form's single empty row).
+When you add or remove a row inside a vertically merged group, change that cell's `rowspan` by the same number (a new line under a three-row department needs `rowspan="4"`); if they disagree, the table is left as is and reported as `TABLE_ROW_CHANGE`.
+Rows that hold pictures or nested tables can be removed too; a picture used nowhere else in the document is dropped from the file (in HWP it is replaced with a blank one). A new row copies only the text layout of its neighbour, so new pictures or tables cannot be added this way. A row that holds a page header, footer or page number definition is kept and reported.
+Each `<br>` in a new row's cell starts a new paragraph. If the neighbouring row's cell prints a bullet or an auto number, write it too (`- new text`): it is printed once, and a line written without it is reported as `HEAD_MARKER`.
 
 New text takes its Markdown formatting: `**bold**`, `*italic*`, `~~strikethrough~~`, `<u>underline</u>`, `<sup>` and `<sub>`. `<br>` in a paragraph or cell is a line break. Text that was already there keeps its original formatting; an edit that changes only the formatting of existing text is not applied and is reported as skipped.
 You can also edit text and add or remove lines in cells that hold pictures or nested tables. The pictures and nested tables stay where they were, and an edit that moves them is reported as skipped.
@@ -384,6 +400,69 @@ To keep the original line positions in HWP 5.x, pass `--keep-lineseg` — the ne
 **Copying a template's format** — writing a new document in the look of a sample document uses the same path. Read the sample with `--keep-layout-tables`, keep the cover/approval tables, title, image lines, item markers, `**` emphasis and table notation, rewrite only the content, then run `patch sample.hwpx new.md -o new.hwpx`. `generate` re-lays the document in kordoc's own format, so the sample's logos, approval box and fonts do not carry over.
 
 Edits that could not be applied are listed in `skipped` with a reason, and the CLI exits with code 2 when there is any.
+For an HWPX original with an edit that cannot be applied in place, such as an added table column, patch also writes a rewrite (`<output>.rewrite.hwpx`) that uses the original as a template. It holds all of the edited text but not the pictures in the body and tables. What was left out or changed is listed on ⚠️ lines (`warnings` in `--json`).
+
+#### Skip reason codes
+
+Every entry in `skipped` carries a `reasonCode`. The `reason` sentence is for people and may be reworded between releases; the code stays the same, so programs should branch on the code.
+The list is exported as `PATCH_SKIP_CODES` (type `PatchSkipCode`). The same codes appear in `skipped` of CLI `patch --json`, on the `사유 코드(위 차례): …` line of the MCP `patch_document` result (same order as the skip lines above it), and as `reasonCode` on the lock reasons from the session's `capability()`.
+Entries with `partial: true` (marked "partial" below) were applied, but not exactly as edited.
+
+| Code | Meaning |
+|---|---|
+| `BLOCK_OUT_OF_RANGE` | block index is outside the document |
+| `CELL_OUT_OF_RANGE` | cell coordinates are outside the table |
+| `DUPLICATE_EDIT` | the same block, cell or paragraph was edited twice; only the first edit is applied |
+| `EDIT_FORMAT` | malformed edit (text is not a string, a table block without cell edits, an edited HTML table that cannot be read) |
+| `SOURCE_MAP_MISS` | the paragraph, block or section could not be located in the original (header, text box or caption area, text mismatch) |
+| `TABLE_MAP_MISS` | the table could not be matched to an original table (table count, coordinates or cell boundaries differ) |
+| `CELL_MAP_MISS` | the cell text could not be matched to the original cell |
+| `MERGED_CELL` | a cell covered by a merge, or no original cell at those coordinates |
+| `COARSE_ALIGN` | a block whose pairing is doubtful in a large, heavily edited document |
+| `VERIFY_MISMATCH` | the re-read text differed from the edit, so the edit was rolled back |
+| `UNSUPPORTED_BLOCK` | a kind of block that cannot be edited (image, separator, ...) or an edit that does not fit the block |
+| `CAPTION_EDIT` | table caption |
+| `BLOCK_KIND_CHANGE` | changing the kind of a block (paragraph to table and the like) |
+| `STYLE_ONLY` | the text is unchanged and only formatting or heading level was edited |
+| `STYLE_NOT_APPLIED` | the text went in, but its emphasis or sub/superscript could not be turned into a character shape (partial) |
+| `MATH_EDIT` | editing, adding or removing an equation |
+| `INLINE_OBJECT` | an edit that overlaps an equation, overlapped characters, a form object or a click-here field |
+| `CONTROL_CHAR` | new text or a paragraph containing control characters (tab, field, ...) |
+| `RANGE_TAG` | replacing a whole paragraph that carries range tags (highlight, character style) |
+| `WHITESPACE_UNSTABLE` | text that would read back as different text (such as the auto-generated shape caption "사각형입니다."). Text that differs only in spacing is written as is |
+| `FORCED_LINE_BREAK` | line boundaries of a paragraph or cell with forced line breaks cannot be kept |
+| `PARA_SPLIT` | partial edit of a fragment of one paragraph that was split into several blocks |
+| `HEAD_MARKER` | the paragraph head marker (bullet, auto number, check box) belongs to the paragraph shape; only the text is applied (partial). An edit that only checks or unchecks the box is not applied |
+| `HWP_RECORD_UNSAFE` | HWP 5.x records are not laid out as expected, so the paragraph cannot be edited safely |
+| `TEXT_SLOT_MISSING` | no paragraph or text node to put the text in (an empty cell without a paragraph and the like) |
+| `FOOTNOTE_MARK` | removing a footnote text or reference mark; the footnote stays and only the body is applied |
+| `FOOTNOTE_TEXT` | the footnote text edit could not be applied; only the body is applied |
+| `CELL_COMPLEX` | the cell holds a nested table, text box or formatted runs, so its text positions cannot be trusted |
+| `CELL_IMAGE` | changing a picture inside a cell |
+| `CELL_OBJECT_MOVE` | moving a picture or table inside a cell; it stays where it was |
+| `NESTED_TABLE` | adding or removing a nested table, or nesting too deep |
+| `CELL_LINE_CHANGE` | an edit that changes the number of lines (paragraphs) in a cell could not be applied |
+| `CELL_LINE_MERGED` | a line added to a cell was merged into its last paragraph instead of a new paragraph (partial) |
+| `CELL_LINE_LEFT_EMPTY` | the paragraph of a line removed from a cell remains as an empty paragraph (partial) |
+| `NO_EDITABLE_CELL` | a table with no editable cell (only from the capability check) |
+| `TABLE_STRUCTURE` | changing the column count, cell count or merges |
+| `TABLE_ROW_CHANGE` | adding or removing rows could not be applied |
+| `TABLE_ROW_KEPT` | a row removed from a one-column table remains as an empty row (partial) |
+| `EMPTY_TABLE` | a new table with no content |
+| `TABLE_BORDER_MISSING` | the border definition for a new table could not be created |
+| `STRUCTURE_OFF_ADD` | adding a block was skipped because of `structure: false` |
+| `STRUCTURE_OFF_REMOVE` | removing a block was skipped because of `structure: false` |
+| `BLOCK_ADD_UNSUPPORTED` | this block cannot be added (its kind, its position, no paragraph to clone) |
+| `BLOCK_REMOVE_UNSUPPORTED` | this block cannot be removed (its kind, its position, a paragraph holding objects) |
+| `OBJECT_PARA_TEXT_ONLY` | a paragraph holding an object or section definition is kept and only its text is cleared (partial) |
+| `NEW_PARA_PLACEMENT` | the new paragraph went to a different position than in the edited Markdown (partial) |
+| `NEW_HEADING_PLAIN` | no heading paragraph to clone, so the new heading went in with body formatting (partial) |
+| `IMAGE_SWAP_NOT_FOUND` | the original picture to replace could not be located |
+| `IMAGE_SWAP_SHARED` | the same picture is used in several places, so one place cannot be replaced |
+| `IMAGE_SWAP_NO_FILE` | the new picture file could not be read |
+| `IMAGE_SWAP_FORMAT` | a picture format that cannot be swapped in |
+| `IMAGE_SWAP_FAILED` | an error while replacing the picture |
+| `LINK_AS_TEXT` | a link could not be made into a hyperlink and was written as literal text (partial) |
 
 ## 💻 CLI
 
@@ -423,9 +502,9 @@ npx kordoc doc.pdf --format json --no-images        # no images (also --plain, -
 # fill forms
 npx kordoc fill form.hwpx -f '성명=홍길동,주소=서울' -o filled.hwpx
 npx kordoc fill form.hwpx -j values.json -o filled.hwpx
-npx kordoc fill form.hwpx --dry-run                                 # list fields only (incl. click-here)
+npx kordoc fill form.hwpx --dry-run                                 # list fields only (incl. click-here and blank "Name:" lines)
 npx kordoc fill form.hwpx -j fields.json --dry-run                  # cell (table, row, col) per key and array index, writes nothing
-npx kordoc fill form.hwpx -j values.json --formats '{"날짜":"yy.mm.dd"}' # per-field value format
+npx kordoc fill form.hwpx -j values.json --formats '{"날짜":"yy.mm.dd"}' # per-field value format (ddd = Korean weekday, hh:mm = the time in the value: "yyyy. m. d.(ddd) hh:mm")
 npx kordoc fill form.hwpx -j values.json --require-unique           # refuse if one key matches 2+ spots
 npx kordoc fill form.hwpx -j values.json --mask                     # don't echo filled values to stdout
 npx kordoc fill --template gian -j values.json -o draft.hwpx        # built-in draft template (--list-templates)
@@ -487,7 +566,8 @@ npx kordoc watch ./docs --webhook https://api/hook  # webhook notification
   spaces, hyphens, dots, brackets and letter case) or appears as a whole word inside one (the number in "가온시청 031-123-4567"); a hit
   that only shares some characters is masked. The same rule applies in the body, tables, headers and preview text, and the re-scan does
   not count kept text as residual. Author fields in document info and memos are masked even when listed. `kept` in the `--json` report is
-  the number of body hits left unmasked. The comparison is exported as `redactKeepMatcher(keep)`.
+  the number of body hits left unmasked. With several files, a failed file stays in the report array with `output: null`, `error`
+  and `code` (one file that fails prints `null`). The comparison is exported as `redactKeepMatcher(keep)`.
 - `redact --model` also finds names and addresses with the learned model
   [schift-io/schift-ko-pii-ax-v1](https://huggingface.co/schift-io/schift-ko-pii-ax-v1), next to the dictionary and context rules
   (it turns the name and address rules on). It catches the shapes the rules skip on purpose — bare names without context
@@ -498,11 +578,14 @@ npx kordoc watch ./docs --webhook https://api/hook  # webhook notification
   under the Schift License v2.0 (Apache 2.0 plus a revenue threshold: entities above USD 10M annual revenue need a commercial
   license for revenue-generating use; research, evaluation and non-profit use are always allowed), so it is not in the npm
   package and is downloaded only when turned on.
-- `watch -d` keeps the subfolder structure. When two documents share a name and differ only in extension (`report.hwpx`, `report.pdf`), the first one converted is saved as `report.md`, the next as `report.pdf.md`, and the log says so.
+- `watch -d` keeps the subfolder structure. When two documents share a name and differ only in extension (`report.hwpx`, `report.pdf`), the first one converted is saved as `report.md`, the next as `report.pdf.md`, and the log says so. Images of Markdown results go to `images/<result name>/`, as with `kordoc -d` (`--format json` keeps them as base64 in the JSON). `--format` takes the same values as a conversion (`markdown`, `md`, `json`, `chunks`).
 - `check-ocr-models` and `check-formula-models` download missing models — pass `--status-only` to inspect only.
+- Windows Command Prompt and PowerShell pass `*` through unexpanded, so commands that take several files (conversion, `to-hwpx`, `redact`, `pack build`) expand names such as `*.pdf` themselves. PowerShell 5.1 garbles Korean text sent through `>`; use `-o` to write a file.
+- Text files (manuscripts for `generate` and `lint`, the edited copy for `patch`, JSON and CSV for `fill -j` and `--rows`) are read as UTF-8, UTF-16 with a BOM, or CP949, so CSV saved by Excel on Korean Windows works as is.
 - `lint` parses documents (HWPX, HWP, PDF, …) and checks the body. Parsed text collapses repeated spaces and turns bold into `**`,
   so the 2-space "끝."/attachment rules and the bold-overuse rule only run on manuscripts (md/txt). `--numbers`/`--styles` are review lists and do not change the exit code.
 - `generate` strips chat-paste artefacts (invisible characters, `【…†…】` citation tags, escaped `\*\*bold\*\*`) and reports them as a warning.
+- `generate` leaves HTML comments (`<!-- … -->`) out of the body (write `\<!--` for the literal characters). Reference links (`[text][1]` with `[1]: url`) become links and their definition lines are dropped. Definitions whose target is not a link, or that nothing refers to, stay as text.
 - HWPX `patch` also checks the result at the byte/structure level (untouched entries byte-identical, replaced XML strictly well-formed, tags preserved in text-only sections) and fails instead of writing a broken file. `--no-verify` skips it together with the re-parse check (HWP 5.x patches are not covered).
 - Commands that write files (conversion `-o`/`-d`, `to-hwpx`, `render`, `render-worker`, `crop`, `tables`, `seal`, `memo`, `patch`, `fill`, `generate`, `profile`, `pack build` (samples), `redact`) refuse to write when the output is the same file as an input, including names that differ only in case, hard links and symbolic links.
 - `to-hwpx --json` also reports failures as JSON on stdout: one file gives `{"success": false, "input", "error", "code"}` and exit 2; several files or a folder put `error` and `code` on the failed entries of the summary JSON and exit 1. Conversion warnings still appear on stderr with `--json` and are listed in the JSON `warnings`.
@@ -516,7 +599,7 @@ Conversion failures emit the JSON below to stdout in every `--format` and exit 1
 { "success": false, "fileType": "hwpx", "file": "report.hwpx", "error": "…", "code": "ENCRYPTED" }
 ```
 
-- A failure is always a `success:false` object, so it never collides with success output (text or arrays). With multiple inputs each failure emits one line.
+- A failure is always a `success:false` object, so it never collides with success output (text or arrays). With multiple inputs these objects follow one another, one per failure. They are indented over several lines, so do not split the output by line.
 - Exit codes and fields are stable; `code` values are only ever added. The `error` string is for humans, not part of the contract.
 
 | `code` | Meaning |
@@ -594,8 +677,8 @@ On Windows, if Claude Desktop can't find `.cmd`, use `"command": "cmd", "args": 
 | `parse_pages` | a page range only. HWP/HWPX without a typesetting cache use pages counted by re-flowing the lines (`reflow_pages=false` keeps the section approximation) |
 | `parse_table` | the Nth table only |
 | `parse_chunks` | RAG structure chunks — heading/outline breadcrumbs + standalone table chunks. With `row_pages`, table chunks carry per-row source page ranges |
-| `compare_documents` | compare two documents (cross-format) |
-| `parse_form` | form fields as JSON. Past 200,000 characters the reply stops at a field boundary and gives `next_offset` (pass it as `field_offset` to continue) |
+| `compare_documents` | compare two documents (cross-format). A changed block shows the new text with the old text below it, a changed table lists each cell as old → new (chart values are shown as a table). Above 200,000 characters the unchanged blocks are left out |
+| `parse_form` | form fields as JSON. Click-here fields are in `clickHereFields` (name, guide text, current value). Past 200,000 characters the reply stops at a field boundary and gives `next_offset` (pass it as `field_offset` to continue) |
 | `fill_form` | fill a form (HWPX format-preserving, format/uniqueness guards, built-in `template`, values from a JSON `fields_file` — values stay out of the conversation and the reply shows only their lengths). ⚠️ lines in the reply name keys whose value was overwritten and fields left unfilled, with the reason |
 | `patch_document` | apply edited Markdown back into the original HWPX/HWP, format preserved |
 | `convert_to_hwpx` | HWP → HWPX — HWP 5.x keeps its formatting (fonts, paragraph shapes, tables, pictures, shapes, equations, headers, footnotes, charts), HWP 3.x carries text and tables only. Needs `output_path` when a same-name .hwpx already exists |
@@ -632,7 +715,7 @@ Parsing, rendering, conversion, generation and lint tools run at most two at a t
 
 To tell ZIP formats apart, call `await detectZipFormat(buffer)` when `detectFormat()` returns `hwpx`.
 
-<a id="format-specific-functions"></a>**Format-specific functions** (`parseHwpx`, `parsePdf`, …) apply parser options only. They ignore the post-processing options `parse()` applies to the result: stripping image bytes for `images: false`, `classifyTables`, `rowPages`, `plain`, `htmlTables`, `htmlCellLinks`, the per-page markdown `pages` result, and `signal`. Use `parse()` when you need the same result (per-page markdown is also available via `blocksToPages(result.blocks)`). Conflicting options (`htmlTables: true` with `tableFormat`), an unknown `tableFormat` value, and invalid OCR option values are rejected by the same rules as `parse()` (`success: false`).
+<a id="format-specific-functions"></a>**Format-specific functions** (`parseHwpx`, `parsePdf`, …) apply parser options only. They ignore the post-processing options `parse()` applies to the result: stripping image bytes for `images: false`, `classifyTables`, `rowPages`, `plain`, `joinSpacedLabels`, `htmlTables`, `htmlCellLinks`, the per-page markdown `pages` result, and `signal`. Use `parse()` when you need the same result (per-page markdown is also available via `blocksToPages(result.blocks)`). Conflicting options (`htmlTables: true` with `tableFormat`), an unknown `tableFormat` value, and invalid OCR option values are rejected by the same rules as `parse()` (`success: false`).
 
 ### Compare · forms · editing
 
@@ -664,6 +747,7 @@ To tell ZIP formats apart, call `await detectZipFormat(buffer)` when `detectForm
 | `renderHtml(blocks, options?)` | IRBlock[] → print-ready HTML (no puppeteer; raw HTML passes only allowed tags, plus CSP) |
 | `renderHwpxToSvg(buffer, options?)` | HWPX → layout-preserving SVG — multi-page, highlights, shapes; `reflow` when cache-less |
 | `renderDocument(input, { format, pages?, … })` | HWPX / HWP (5.x) → per-page svg/png/jpeg or document html/pdf assets + `RenderScene` (page-local pt bboxes, deterministic region ids) |
+| `rasterizePageSvg(pageSvg, widthPt, heightPt, { format?, maxWidthPx?, … })` | one page SVG string → png/jpeg. Passing page SVG straight to sharp (librsvg) misplaces text: librsvg ignores `x` lists and `textLength` |
 | `extractRenderedRegions(input, { types?, pages?, … })` | crop table/image/paragraph/shape regions from page images at true scale |
 | `extractTables(input, { policy?, … })` | table classification (data / org-chart-like / uncertain) + render-region join + policy-based crops |
 
@@ -685,7 +769,7 @@ To tell ZIP formats apart, call `await detectZipFormat(buffer)` when `detectForm
 import type {
   ParseResult, ParseSuccess, ParseFailure, FileType,
   IRBlock, IRBlockType, IRTable, IRCell, CellContext, RowPageRange,
-  DocumentMetadata, ParseOptions, ErrorCode, OutlineItem,
+  DocumentMetadata, ParseOptions, ErrorCode, OutlineItem, InvisibleText,
   DiffResult, BlockDiff, CellDiff, DiffChangeType,
   FormField, FormResult, FormFieldType, FormFieldSchema, FormSchemaResult,
   FillResult, HwpxFillResult, FillOutputFormat, FillFormOutput,
@@ -714,10 +798,10 @@ import type {
 | **HWPML 2.x** (XML-based HWP) | XML DOM | HeadingType-based headings, merged cells, DoS guards |
 | **PDF** | hayro (wasm) | ruled, clip-based and borderless tables, XY-Cut reading order, two-column pages, headings, footnotes/endnotes, math-font recovery, OCR, underline/links, image extraction, text-quality signals |
 | **XLSX** (Excel) | ZIP + XML DOM | shared strings, merged cells, multiple sheets, formula display, cell hyperlinks and `HYPERLINK` formulas with a literal address (→ `[text](url)`), date cells to ISO, large-sheet streaming, sheet pictures with `xlsxImages` (pictures in the drawing part → image blocks and `images` after the sheet table, in drawing order with shape text; a picture part shared by several pictures is read once under one name; extensionless parts are identified by bytes; SVGs with scripts become .bin; with `imageAlt`, the description from xdr:cNvPr descr) |
-| **XLS** (Excel 97–2003) | OLE2 + BIFF8 | Workbook stream, SST shared strings, cell/sheet extraction, cell hyperlinks and `HYPERLINK` formulas with a literal address (external targets → `[text](url)`, same as XLSX), sheet pictures with `xlsxImages` (the MsoDrawingGroup picture store plus picture shapes in the sheet's MsoDrawing → image blocks and `images` after the sheet table and text boxes, in drawing order; PNG/JPEG/EMF/WMF/PICT/TIFF, DIB as BMP; decoding and byte limits as for PPT pictures; with `imageAlt`, the description from the shape property table) |
-| **DOCX** (Word) | ZIP + XML DOM | style-based headings, numbering (real number labels), footnotes and endnotes, hyperlinks (also inside notes), image extraction |
-| **ODT** (OpenDocument Text) | ZIP + XML DOM | Paragraphs, headings, superscripts/subscripts, nested lists, links, merged and repeated table cells, and metadata. Headers and footers (style:header and style:footer of the page styles in styles.xml, first-page and left-page variants included) come once before and after the body like DOCX (only page styles in use; hidden variants, page number fields and pictures are left out). Reads text box and custom shape content in anchor order and extracts footnote and endnote text. Image frames yield the in-package picture (or a picture embedded as office:binary-data) of their first rendition as an image block (`images`: PNG, JPEG, GIF, BMP, WMF, EMF, TIFF, SVG, WebP; extensionless parts are identified by manifest media type or bytes; SVGs with scripts become .bin; pictures outside the package or at external URLs are not read; pictures inside footnotes and comments are not emitted; with `imageAlt`, the frame's svg:desc or svg:title); chart objects become tables with `charts`; formula objects (MathML) become LaTeX (inline `$…$` in the paragraph, `$$…$$` for `display="block"` when the paragraph has no other text). Page ranges and encrypted documents are unsupported. |
-| **PPTX** (PowerPoint) | ZIP + XML DOM | presentation order (sldIdLst), one slide = one page, shapes in stored order (on-screen reading order with `pptxOrder: "position"`: top to bottom, left to right, title first), section names and title placeholders as headings, two-level body bullet lists (bullets and numbering inherited from the shape, layout and master text styles), merged tables, speaker notes (as quotes), equations (OMML → LaTeX, inline `$…$`, display `$$…$$`), image extraction, hidden slides skipped. Chart/SmartArt text: warning only |
+| **XLS** (Excel 97–2003) | OLE2 + BIFF8 | Workbook stream, SST shared strings, cell/sheet extraction, cell hyperlinks and `HYPERLINK` formulas with a literal address (external targets → `[text](url)`, same as XLSX), sheet pictures with `xlsxImages` (the MsoDrawingGroup picture store plus picture shapes in the sheet's MsoDrawing → image blocks and `images` after the sheet table and text boxes, in drawing order; PNG/JPEG/EMF/WMF/PICT/TIFF, DIB as BMP; decoding and byte limits as for PPT pictures; with `imageAlt`, the description from the shape property table), summary information (title, author, keywords, dates) |
+| **DOCX** (Word) | ZIP + XML DOM | style-based headings, numbering (real number labels), footnotes and endnotes, hyperlinks (also inside notes), legacy form fields (check boxes → ☒/☐, drop-downs → the selected entry), image extraction |
+| **ODT** (OpenDocument Text) | ZIP + XML DOM | Paragraphs, headings (with their chapter number, "1.1 Purpose", when text:outline-style in styles.xml defines one), superscripts/subscripts, nested lists (check box bullets keep `☐`/`☑`/`☒`), links, merged and repeated table cells, and metadata. Headers and footers (style:header and style:footer of the page styles in styles.xml, first-page and left-page variants included) come once before and after the body like DOCX (only page styles in use; hidden variants, page number fields and pictures are left out). Reads text box and custom shape content in anchor order and extracts footnote and endnote text. Image frames yield the in-package picture (or a picture embedded as office:binary-data) of their first rendition as an image block (`images`: PNG, JPEG, GIF, BMP, WMF, EMF, TIFF, SVG, WebP; extensionless parts are identified by manifest media type or bytes; SVGs with scripts become .bin; pictures outside the package or at external URLs are not read; pictures inside footnotes and comments are not emitted; with `imageAlt`, the frame's svg:desc or svg:title); chart objects become tables with `charts`; formula objects (MathML) become LaTeX (inline `$…$` in the paragraph, `$$…$$` for `display="block"` when the paragraph has no other text). Form controls become text where they sit (check boxes `☐`/`☑` and radio buttons `○`/`●` with their labels, the text of input fields, the selected list items). Page ranges and encrypted documents are unsupported. |
+| **PPTX** (PowerPoint) | ZIP + XML DOM | presentation order (sldIdLst), one slide = one page, shapes in stored order (on-screen reading order with `pptxOrder: "position"`: top to bottom, left to right, title first), section names and title placeholders as headings, two-level body bullet lists (bullets and numbering inherited from the shape, layout and master text styles), merged tables, speaker notes (as quotes), equations (OMML → LaTeX, inline `$…$`, display `$$…$$`), image extraction (embedded OLE objects as their preview picture, Excel objects as sheet tables with `charts`), hidden slides skipped. Chart/SmartArt text: warning only |
 | **PPT** (PowerPoint 97-2003) | OLE2 + records ([MS-PPT]) | live records only via the user-edit chain and persist directory, one slide = one page, shapes in drawing order (on-screen order like PPTX with `pptxOrder: "position"`), title placeholder headings, bulleted paragraphs as lists (paragraph levels → nested lists; bullets a paragraph leaves unset are inherited per text type from the main master, then the document defaults), auto-numbered paragraphs as numbered lists (scheme and start number from the PP9 extension → markers such as `a)`, `(1)`, `①`, `A.`), other text-box paragraphs, WordArt text (as paragraphs), superscripts/subscripts, Excel objects (OLE; sheet tables instead of the preview picture with `charts`), text hyperlinks (text ranges whose click opens an external address → `[text](address)` as for PPTX; jumps to slides stay plain text), tables (group shapes whose tableProperties has fIsTable → a grid built from the cell rectangles, larger rectangles as merged cells, border lines dropped), picture shapes as images in drawing order (`images`, PNG/JPEG/EMF/WMF/PICT/TIFF from the Pictures stream, DIB as BMP; QR, blank-image and format conversion work as for PPTX; with `imageAlt`, the description from the shape property table), speaker notes (quote), slide comments (`memos`; as with legacy PPTX comments, the anchor is the slide title), hidden slides skipped, slide number/date/footer placeholders dropped (a slide number field inside text becomes the slide number), summary information (title, author, dates). Master numbering styles and encrypted files are not covered yet |
 | **Images** (PNG/JPG/WebP/TIFF/GIF/BMP/AVIF/HEIC/PCX) | sharp + built-in OCR (BMP and PCX via the built-in decoder, HEIC via `npm install libheif-js`) | screenshots, scans, faxes and phone photos as direct input, multi-page TIFF and DCX page by page, tables recovered from raster rules. JPEG 2000, PSD etc. are rejected with the format name |
 
@@ -726,6 +810,7 @@ import type {
 ## 🔒 Security
 
 - Guards against ZIP and decompression bombs, XXE, path traversal and SSRF — details in [SECURITY.md](../SECURITY.md).
+- **Invisible text notice**: white text on a white ground (every color channel at 248 or above) and text under 3pt stay in the output (Markdown unchanged) and are reported as facts. The block that holds the text carries `invisibleText: [{ text, chars, reason }]` (`text` first 80 characters, `chars` without spaces, `reason` `"color"`, `"size"`, `"mode"` or `"hidden"`; text inside a table cell is marked on the table block; up to 200 places per document), and every place of four characters or more adds one `INVISIBLE_TEXT` to `warnings` (up to 20; the message has `1/3곳`, the reason, the character count and the first 40 characters; shorter places get a single line when they add up to 20 characters or more). Hidden text with no visible text in between counts as one place. Covers HWPX, HWP 5.x, DOCX (body, headers, footers and notes; color and size set directly on the run), PDF and Excel (XLSX and XLS). In Excel, text in hidden sheets, rows and columns (`"hidden"`), white text in cells without a fill, text under 3pt and cells whose number format draws nothing (`;;;`, `"mode"`) are checked. Adjacent cells count as one place and `cells` holds the sheet address (cells `"B3:D9"`, hidden rows `"5:20"`, hidden columns `"C:D"`, none for a hidden sheet; `page` is the sheet number). White text in cells that conditional formatting or a table style may fill, or on a sheet with a background picture, is not reported, and conditional formats that turn text white are not evaluated. In PDF, text under 3pt, text that is never painted (text rendering mode 3 or fully transparent, `"mode"`) and white text are checked. A PDF does not record cell or paragraph backgrounds, so a line of white text counts as visible when at least four of nine evenly spaced points on it sit on something other than white (a fill, image, pattern or thick line). The white layer of shadowed or outlined titles, text drawn off the page and the white parts of check boxes and radio buttons are left out. The OCR text layer laid over a scanned page image is not hidden text and is not reported. Text counts as visible when the closest fill behind it, among paragraph, cell, table, text box and page background, is not white. Meant for apps that hand documents to an AI and need to catch instructions a person cannot see: kordoc does not judge, so harmless text such as an agency name typed in white next to a logo is reported too. White text over an ungrouped picture or shape placed behind it, over a master page or over an HWPX or HWP highlighter mark is also reported (telling would take page layout); DOCX text color inherited from styles is not checked. Hidden comments, DOCX hidden text (`w:vanish`) and hidden PPTX slides are still left out of the output and reported as `HIDDEN_TEXT_FILTERED`.
 - **Air-gapped networks**: `KORDOC_OFFLINE=1` blocks all outbound traffic, and `KORDOC_ROOT=<dir>` confines MCP file access to that directory. Offline install bundles and moving models: [docs/offline-deployment-en.md](offline-deployment-en.md).
 
 ---

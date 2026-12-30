@@ -6,6 +6,8 @@ import { KordocError } from "../utils.js"
 import { TOC_LEADER } from "../toc-entry.js"
 import type { Edges } from "../table/layout-frames.js"
 import { crc32 } from "./to-hwpx/zip-out.js"
+import type { Ground, InvisibleReason } from "../invisible-text.js"
+import { charShapeInvisibility, fillGround } from "./invisible.js"
 
 // ─── 레코드 태그 상수 ────────────────────────────────
 
@@ -220,6 +222,10 @@ export interface HwpParaShape {
   numberingId: number
   /** 문단 위 간격 저장값(i32@16, HWPUNIT 의 2배. 홀수는 글자 단위 몫). 쪽 프리패스가 문단 기준 표의 자리를 잰다(hwp5/parser.ts spaceBefore) */
   spaceBefore: number
+  /** 문단 테두리/배경 ID (u16@32, 1-based, 0 = 없음): 보이지 않는 글 판정이 문단 배경을 본다 (hwp5/invisible.ts) */
+  borderFillId: number
+  /** 체크형 글머리표가 켜져 있다 (속성2 u32@42 비트 7) */
+  checked?: boolean
 }
 
 /** DocInfo BIN_DATA 항목 — binDataId(1-based 레코드 순서) → BinData 스토리지 매핑 */
@@ -246,6 +252,8 @@ export interface HwpNumbering {
 export interface HwpBullet {
   /** 글머리표 문자 (PUA 가능 — 출력 시 mapPuaText로 정규화됨), U+FFFF=이미지 글머리표 */
   char: string
+  /** 체크형(머리 정보 속성 u32@0 비트 5)의 켜진 글자. 기록 끝 WCHAR 이고 없으면 "". 체크형이 아니면 undefined (to-hwpx/header.ts bullet 과 같은 해독) */
+  checkedChar?: string
 }
 
 /** DocInfo에서 추출한 글자 모양 (CHAR_SHAPE) */
@@ -258,6 +266,8 @@ export interface HwpCharShape {
    * 검증 완료: 공식 스펙 + pyhwp/hwp.js 등 오픈소스 파서와 일치 (v1.7)
    */
   attrFlags: number
+  /** 보이지 않는 글 후보(3pt 미만·음영 없는 흰 글자). 글 뒤의 바탕은 문단을 읽을 때 본다 (hwp5/invisible.ts) */
+  invisible?: InvisibleReason
 }
 
 /** DocInfo에서 추출한 스타일 */
@@ -286,6 +296,8 @@ export interface HwpDocInfo {
   bullets: HwpBullet[]
   /** BORDER_FILL 의 보이는 변 (1-based borderFillId → borderEdges[id-1]) — 보이지 않는 틀 표 풀기 (v4.17.0) */
   borderEdges: Edges[]
+  /** BORDER_FILL 이 칠하는 바탕 (1-based borderFillId → fills[id-1]). 흰 글자 후보가 있는 문서만: 없으면 바탕을 보지 않는다 (hwp5/invisible.ts) */
+  fills?: Array<Ground | undefined>
   /** 문서 속성(DOCUMENT_PROPERTIES)의 구역 개수: 구역 수 상한을 넘은 문서의 실제 구역 수 알림용 */
   sectionCount?: number
 }
@@ -316,6 +328,7 @@ export function parseDocInfo(records: HwpRecord[]): HwpDocInfo {
   const numberings: HwpNumbering[] = []
   const bullets: HwpBullet[] = []
   const borderEdges: Edges[] = []
+  const fills: Array<Ground | undefined> = []
   let sectionCount: number | undefined
 
   for (const rec of records) {
@@ -330,6 +343,7 @@ export function parseDocInfo(records: HwpRecord[]): HwpDocInfo {
         return rec.data.length >= o + 6 && rec.data[o] !== 0 && (rec.data.readUInt32LE(o + 2) & 0xffffff) !== 0xffffff
       }
       borderEdges.push({ l: seen(0), r: seen(1), t: seen(2), b: seen(3) })
+      fills.push(fillGround(rec.data))
     }
 
     // PARA_SHAPE — 문단 모양 (rhwp doc_info.rs parse_para_shape)
@@ -341,7 +355,8 @@ export function parseDocInfo(records: HwpRecord[]): HwpDocInfo {
       const paraLevel = (attr1 >>> 25) & 0x07
       const numberingId = rec.data.length >= 32 ? rec.data.readUInt16LE(30) : 0
       const spaceBefore = rec.data.length >= 20 ? rec.data.readInt32LE(16) : 0
-      paraShapes.push({ headType, paraLevel, numberingId, spaceBefore })
+      const checked = rec.data.length >= 46 && (rec.data.readUInt32LE(42) & 0x80) !== 0
+      paraShapes.push({ headType, paraLevel, numberingId, spaceBefore, borderFillId: rec.data.length >= 34 ? rec.data.readUInt16LE(32) : 0, ...(checked ? { checked } : {}) })
     }
 
     // BIN_DATA — binDataId(레코드 순서 1-based) → 스토리지 ID(16진)/확장자 매핑
@@ -402,7 +417,9 @@ export function parseDocInfo(records: HwpRecord[]): HwpDocInfo {
     // 머리 정보(12B) 다음 WCHAR가 글머리표 문자
     if (rec.tagId === TAG_BULLET && rec.data.length >= 14) {
       const code = rec.data.readUInt16LE(12)
-      bullets.push({ char: code > 0 ? String.fromCharCode(code) : "•" })
+      const picture = rec.data.length >= 18 && rec.data.readInt32LE(14) !== 0
+      const on = rec.data.length >= 24 ? rec.data.readUInt16LE(rec.data.length - 2) : 0
+      bullets.push({ char: code > 0 ? String.fromCharCode(code) : "•", ...((rec.data.readUInt32LE(0) & 0x20) !== 0 && !picture ? { checkedChar: on > 0x20 ? String.fromCharCode(on) : "" } : {}) })
     }
 
     if (rec.tagId === TAG_DOC_CHAR_SHAPE && rec.data.length >= 18) {
@@ -417,7 +434,8 @@ export function parseDocInfo(records: HwpRecord[]): HwpDocInfo {
       if (rec.data.length >= 50) {
         const fontSize = rec.data.readUInt32LE(42)  // 단위: 0.1pt
         const attrFlags = rec.data.readUInt32LE(46)
-        charShapes.push({ fontSize, attrFlags })
+        const invisible = charShapeInvisibility(rec.data, fills)
+        charShapes.push(invisible ? { fontSize, attrFlags, invisible } : { fontSize, attrFlags })
       } else {
         // 짧은 레코드 — 스타일 정보 없음
         charShapes.push({ fontSize: 0, attrFlags: 0 })
@@ -461,7 +479,8 @@ export function parseDocInfo(records: HwpRecord[]): HwpDocInfo {
     }
   }
 
-  return { charShapes, paraShapes, styles, binData, numberings, bullets, borderEdges, ...(sectionCount !== undefined ? { sectionCount } : {}) }
+  const faint = charShapes.some(c => c.invisible === "color")
+  return { charShapes, paraShapes, styles, binData, numberings, bullets, borderEdges, ...(faint ? { fills } : {}), ...(sectionCount !== undefined ? { sectionCount } : {}) }
 }
 
 // ─── UTF-16LE 텍스트 추출 (21가지 제어문자 처리) ─────

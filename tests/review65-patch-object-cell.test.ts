@@ -15,6 +15,10 @@ const keepMd = async (b: Uint8Array): Promise<string> => {
   return r.success ? r.markdown : ""
 }
 
+/** 본문 XML 에 든 그 개체의 수 */
+const tagCount = async (b: Uint8Array, tag: string): Promise<number> =>
+  (await (await JSZip.loadAsync(b)).file("Contents/section0.xml")!.async("text")).split(`<hp:${tag}`).length - 1
+
 /** 표의 "자리" 글을 개체 XML 로 바꾼 HWPX */
 async function withObject(md: string, inner: string): Promise<Uint8Array> {
   const z = await JSZip.loadAsync(await markdownToHwpx(md))
@@ -51,34 +55,38 @@ describe("개체 글만 든 표 칸은 고치지 않고 알린다 (65차)", () =
     it(`HWP 수식 칸: ${name}`, async () => assertSkipped(await hwpxToHwp(await withObject(md, EQ)), "$0.9979$", "$0.5$", patchHwp))
   }
 
-  it("HwpxSession: 잠근 칸으로 알리고 편집하면 건너뛴다", async () => {
+  it("HwpxSession: 상자를 바꾼 편집은 건너뛰고, 상자 뒤에 더한 글은 넣는다", async () => {
     const s = await HwpxSession.open(await withObject(GFM, box("안전대책")))
     const bi = s.blocks.findIndex(b => b.type === "table")
-    assert.equal(s.capability(bi).cells![1][1].editable, false)
+    assert.equal(s.capability(bi).cells![1][1].editable, true)
     assert.equal(s.capability(bi).cells![1][0].editable, true)
     const r = await s.patchBlocks([{ blockIndex: bi, cells: [{ row: 1, col: 1, text: "☑ 안전대책" }] }])
     assert.equal(r.applied, 0)
     assert.equal(r.skipped.length, 1)
+    assert.match(r.skipped[0].reason, /양식 개체/)
     assert.equal(s.blocks[bi].table!.cells[1][1].text, "☐ 안전대책")
+    const added = await s.patchBlocks([{ blockIndex: bi, cells: [{ row: 1, col: 1, text: "☐ 안전대책 (해당 없음)" }] }])
+    assert.deepEqual(added.skipped, [])
+    assert.equal(s.blocks[bi].table!.cells[1][1].text, "☐ 안전대책 (해당 없음)")
   })
 
-  it("선택 상자가 든 행을 본떠 새 행을 넣지 않는다 (새 행에 옛 상자가 함께 복제됐다)", async () => {
+  it("선택 상자가 든 행을 본뜬 새 행에 옛 상자를 복제하지 않는다", async () => {
     const doc = await withObject(GFM, box("안전대책"))
     const md = await keepMd(doc)
-    const r = await patchHwpx(doc, md.replace("| 점검 | ☐ 안전대책 |", "| 점검 | ☐ 안전대책 |\n| 보완 | 없음 |"))
-    assert.ok(r.success, r.error)
-    assert.equal(r.applied, 0, await keepMd(r.data!))
-    assert.ok(r.skipped.some(s => /개체/.test(s.reason)), JSON.stringify(r.skipped))
+    const want = md.replace("| 점검 | ☐ 안전대책 |", "| 점검 | ☐ 안전대책 |\n| 보완 | 없음 |")
+    const r = await patchHwpx(doc, want)
+    assert.deepEqual([r.applied, r.skipped, await keepMd(r.data!)], [1, [], want])
+    assert.equal(await tagCount(r.data!, "checkBtn"), 1)
   })
 
-  it("덧말이 든 행도 본뜨지 않는다 (새 행에 본말·덧말이 함께 복제됐다)", async () => {
+  it("덧말이 든 행을 본뜬 새 행에 본말·덧말을 복제하지 않는다", async () => {
     const doc = await withObject(GFM, `<hp:dutmal posType="TOP" szRatio="0" option="0" styleIDRef="0" align="CENTER"><hp:mainText>본말</hp:mainText><hp:subText>덧말</hp:subText></hp:dutmal>`)
     const md = await keepMd(doc)
     assert.ok(md.includes("| 점검 | 본말 덧말 |"), md)
-    const r = await patchHwpx(doc, md.replace("| 점검 | 본말 덧말 |", "| 점검 | 본말 덧말 |\n| 보완 | 없음 |"))
-    assert.ok(r.success, r.error)
-    assert.equal(r.applied, 0, await keepMd(r.data!))
-    assert.ok(r.skipped.some(s => /개체/.test(s.reason)), JSON.stringify(r.skipped))
+    const want = md.replace("| 점검 | 본말 덧말 |", "| 점검 | 본말 덧말 |\n| 보완 | 없음 |")
+    const r = await patchHwpx(doc, want)
+    assert.deepEqual([r.applied, r.skipped, await keepMd(r.data!)], [1, [], want])
+    assert.equal(await tagCount(r.data!, "dutmal"), 1)
   })
 
   it("글과 빈칸만 든 이웃 칸은 전처럼 고친다", async () => {

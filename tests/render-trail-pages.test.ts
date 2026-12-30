@@ -29,9 +29,13 @@ describe("render: 문서 끝 쪽 나누기 빈 문단", () => {
     // rhwp issue8688 심결 보고서·issue8480 한컴 PDF: 끝 쪽 목차(본문 80%) 아래 빈 문단, 그 뒤 쪽 나누기 빈 문단 → 쪽 번호만 든 빈 끝 쪽
     const withBlank = await renderHwpxPages(await docWith(para(60000, "끝") + para(61600) + para(0, "", `pageBreak="1"`)))
     assert.equal(withBlank.pageSvgs.size, 2)
-    // 빈 문단 없이 내용 바로 뒤 쪽 나누기 빈 문단은 종전대로(앞 쪽이 40% 를 넘게 찼으면 찍지 않는다: 법령 서식)
-    const direct = await renderHwpxPages(await docWith(para(60000, "끝") + para(0, "", `pageBreak="1"`)))
+    // 빈 문단 없이 표 바로 뒤 쪽 나누기 빈 문단은 종전대로(앞 쪽이 40% 를 넘게 찼으면 찍지 않는다: 법령 서식)
+    const tbl = `<hp:tbl rowCnt="1" colCnt="1"><hp:sz width="20000" height="1000"/><hp:pos treatAsChar="1"/><hp:outMargin left="0" right="0" top="0" bottom="0"/><hp:tr><hp:tc><hp:subList><hp:p paraPrIDRef="0"><hp:run charPrIDRef="0"><hp:t>칸</hp:t></hp:run>${seg(0, 800)}</hp:p></hp:subList><hp:cellAddr colAddr="0" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="20000" height="1000"/></hp:tc></hp:tr></hp:tbl>`
+    const direct = await renderHwpxPages(await docWith(para(60000, "", "", tbl) + para(0, "", `pageBreak="1"`)))
     assert.equal(direct.pageSvgs.size, 1)
+    // 글 문단 바로 뒤 쪽 나누기 빈 문단은 빈 문단이 사이에 없어도 찍는다(rhwp 80250_regulatory_analysis·docs1198 fund-forms 한컴 2024 PDF)
+    const text = await renderHwpxPages(await docWith(para(60000, "끝") + para(0, "", `pageBreak="1"`)))
+    assert.equal(text.pageSvgs.size, 2)
   })
 })
 
@@ -75,7 +79,7 @@ describe("render: 쪽 테두리·배경 보이기", () => {
 })
 
 /** 한 칸 열 표, 행마다 칸 저장 높이 rowHs[r]·칸 글 줄 수 lines[r](줄 1600 간격), 문단 기준 위아래 배치. sz 높이는 declared(없으면 행 합) */
-const floatTable = (id: string, rowHs: number[], opts: { lines?: number[]; declared?: number; vertOffset?: number; caption?: string; captionLine?: number; pageBreak?: string } = {}) => {
+const floatTable = (id: string, rowHs: number[], opts: { lines?: number[]; declared?: number; vertOffset?: number; caption?: string; captionSide?: string; captionLine?: number; pageBreak?: string } = {}) => {
   const tr = rowHs.map((h, r) => {
     const segs = Array.from({ length: opts.lines?.[r] ?? 1 }, (_, k) => `<hp:lineseg textpos="${k * 4}" vertpos="${k * 1600}" vertsize="1000" textheight="1000" baseline="850" spacing="600" horzpos="0" horzsize="38980" flags="393216"/>`).join("")
     return `<hp:tr><hp:tc borderFillIDRef="1"><hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"><hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0"><hp:t>${id}행${r}</hp:t></hp:run><hp:linesegarray>${segs}</hp:linesegarray></hp:p></hp:subList><hp:cellAddr colAddr="0" rowAddr="${r}"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="40000" height="${h}"/><hp:cellMargin left="510" right="510" top="141" bottom="141"/></hp:tc></hp:tr>`
@@ -84,7 +88,7 @@ const floatTable = (id: string, rowHs: number[], opts: { lines?: number[]; decla
     `<hp:sz width="40000" widthRelTo="ABSOLUTE" height="${opts.declared ?? rowHs.reduce((a, b) => a + b, 0)}" heightRelTo="ABSOLUTE" protect="0"/>` +
     `<hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="${opts.vertOffset ?? 0}" horzOffset="0"/>` +
     `<hp:outMargin left="141" right="141" top="141" bottom="141"/>` +
-    (opts.caption ? `<hp:caption side="TOP" fullSz="0" width="40000" gap="1500" lastWidth="40000"><hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"><hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0"><hp:t>${opts.caption}</hp:t></hp:run><hp:linesegarray><hp:lineseg textpos="0" vertpos="0" vertsize="${opts.captionLine ?? 1000}" textheight="${opts.captionLine ?? 1000}" baseline="850" spacing="600" horzpos="0" horzsize="40000" flags="393216"/></hp:linesegarray></hp:p></hp:subList></hp:caption>` : "") +
+    (opts.caption ? `<hp:caption side="${opts.captionSide ?? "TOP"}" fullSz="0" width="40000" gap="1500" lastWidth="40000"><hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP"><hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0"><hp:t>${opts.caption}</hp:t></hp:run><hp:linesegarray><hp:lineseg textpos="0" vertpos="0" vertsize="${opts.captionLine ?? 1000}" textheight="${opts.captionLine ?? 1000}" baseline="850" spacing="600" horzpos="0" horzsize="40000" flags="393216"/></hp:linesegarray></hp:p></hp:subList></hp:caption>` : "") +
     `<hp:inMargin left="510" right="510" top="141" bottom="141"/>${tr}</hp:tbl>`
 }
 
@@ -161,7 +165,7 @@ describe("render: 쌓여 다음 쪽 맨 위로 간 위 캡션 표", () => {
   })
 })
 
-describe("render: 위 캡션 표에 밀린 글 없는 문단 줄", () => {
+describe("render: 캡션 표에 밀린 글 없는 문단 줄", () => {
   it("줄이 바깥 위 + 위 캡션(줄 + 간격) + 표 + 바깥 아래만큼 밀려 저장됐으면 표는 줄 위(문단 위)에 그린다", async () => {
     // rhwp issue9833 농업 직업교육 보고서 한컴 2020 PDF 291쪽: 쪽 나누기 빈 문단 줄 37636 = 바깥 위 141 + 위 캡션 3100 + 표 34254 + 바깥 아래 141,
     // 표는 쪽 맨 위. 캡션 몫을 빼고 보면 줄 아래에 표를 그려 다음 쪽으로 넘쳤고 그 뒤 쪽이 하나씩 밀렸다
@@ -174,6 +178,23 @@ describe("render: 위 캡션 표에 밀린 글 없는 문단 줄", () => {
     // 본문 위 113.39pt(위 여백 8504 + 머리말 2835) + 바깥 위 1.41pt + 캡션 기준선
     assert.ok(yOf(p2, "T캡션") < 130, `캡션 y=${yOf(p2, "T캡션")}`)
     assert.ok(yOf(p2, "뒤문단") > yOf(p2, "T행2"), "뒤 문단은 표 아래")
+  })
+
+  it("아래 캡션 몫까지 밀려 저장된 줄도 표는 앞 문단 바로 아래, 뒤 문단은 캡션 아래다", async () => {
+    // rhwp issue9817 성남 교통계획 한컴 2020 PDF 9쪽: 빈 문단 줄 65916 = 앞 문단 끝 42480 + 문단 기준 아래 225 + 바깥 위 141 + 표 21079 + 아래 캡션 1850 +
+    // 바깥 아래 141. 표를 줄 아래에 그려 다음 쪽으로 넘쳤다. 캡션 몫을 더하지 않은 줄(제자리 줄)은 종전처럼 줄 아래에 그린다
+    const t = floatTable("T", [8000, 8000], { caption: "T캡션", captionSide: "BOTTOM", vertOffset: 225 })
+    const at = async (line: number) => {
+      const anchor = `<hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0">${t}</hp:run>${seg(line)}</hp:p>`
+      const r = await renderHwpxPages(await docWith(para(30000, "앞문단") + anchor + para(line + 1600, "뒤문단")))
+      const svg = r.pageSvgs.get(1)!
+      const yOf = (s: string) => Number(new RegExp(`y="([\\d.]+)"[^>]*>${s}<`).exec(svg)?.[1])
+      return ["앞문단", "T행0", "T행1", "T캡션", "뒤문단"].map(yOf)
+    }
+    const line = 31600 + 225 + 141 + 16000 + 2500 + 141
+    const [prev, r0, r1, cap, next] = await at(line)
+    assert.ok(r0 - prev > 10 && r0 - prev < 30, `앞 문단 ${prev} 표 첫 행 ${r0}`)
+    assert.ok(cap > r1 && next > cap, `둘째 행 ${r1} 캡션 ${cap} 뒤 문단 ${next}`)
   })
 
   it("쪽 계산도 표를 줄 위(문단 위)에 둔다 — 캡션 몫만큼 내려 놓으면 아래 여백까지 넘어 표가 다음 쪽으로 이어진다고 보았다", async () => {
@@ -278,26 +299,28 @@ describe("render: 망가진 조판 캐시 판정과 떠 있는 표", () => {
   it("vertpos 0 문단이 잇달아도 쪽 높이 떠 있는 표를 품었으면 망가진 캐시가 아니다", async () => {
     // rhwp mafra-local-agri-rd-rfp-2027 한컴 2020 PDF 29쪽: 문단마다 쪽 높이(69732) 과제 표 하나, 줄은 모두 vertpos 0. 떠 있는 표 높이를 빼고 세어
     // 망가진 캐시로 보고 구역을 다시 짜 표 행을 쪽마다 한 번 더 갈라 43쪽이었다
-    const { staleTopCache } = await import("../src/render/section-prep.js")
+    const { staleTop } = await import("../src/hwp-stale-cache.js")
+    const { storedTops } = await import("../src/hwpx/page-dom.js")
     const { createXmlParser } = await import("../src/hwpx/parser-shared.js")
     const tbl = (wrap: string) => `<hp:tbl textWrap="${wrap}"><hp:sz width="40000" height="69732"/><hp:pos treatAsChar="0" vertRelTo="PARA" vertOffset="0"/></hp:tbl>`
     const p = (inner: string, pb = "0") => `<hp:p pageBreak="${pb}"><hp:run>${inner}</hp:run><hp:linesegarray><hp:lineseg vertpos="0" vertsize="1500" spacing="196"/></hp:linesegarray></hp:p>`
     const root = (body: string) => createXmlParser().parseFromString(`<hs:sec xmlns:hs="s" xmlns:hp="p">${body}</hs:sec>`, "text/xml").documentElement as unknown as Element
-    assert.equal(staleTopCache(root(p(tbl("TOP_AND_BOTTOM"), "1") + p("") + p(tbl("SQUARE")) + p(tbl("SQUARE"))), 70016), false)
+    assert.equal(staleTop(storedTops(root(p(tbl("TOP_AND_BOTTOM"), "1") + p("") + p(tbl("SQUARE")) + p(tbl("SQUARE")))), 70016), false)
     // 글만 든 문단이 잇달아 모두 0 이면 종전대로 망가진 캐시
-    assert.equal(staleTopCache(root(p("") + p("") + p("") + p("")), 70016), true)
+    assert.equal(staleTop(storedTops(root(p("") + p("") + p("") + p(""))), 70016), true)
   })
 })
 
 describe("render: 망가진 조판 캐시 판정과 글 있는 앵커 문단", () => {
   it("글 있는 문단의 떠 있는 표는 세지 않는다 — 줄이 표에 밀려야 하니 0 에 남은 글 줄들은 망가진 캐시", async () => {
     // rhwp issue2439 page_local_float_exclusion(한컴 2020 PDF 2쪽): 글 문단 다섯이 모두 vertpos 0, 둘째 문단에 63000 표. 표를 세면 캐시를 믿어 4쪽
-    const { staleTopCache } = await import("../src/render/section-prep.js")
+    const { staleTop } = await import("../src/hwp-stale-cache.js")
+    const { storedTops } = await import("../src/hwpx/page-dom.js")
     const { createXmlParser } = await import("../src/hwpx/parser-shared.js")
     const tbl = `<hp:tbl textWrap="TOP_AND_BOTTOM"><hp:sz width="22000" height="63000"/><hp:pos treatAsChar="0" vertRelTo="PARA" vertOffset="100"/></hp:tbl>`
     const p = (inner: string, text: string) => `<hp:p pageBreak="0"><hp:run>${inner}<hp:t>${text}</hp:t></hp:run><hp:linesegarray><hp:lineseg vertpos="0" vertsize="1400" spacing="600"/></hp:linesegarray></hp:p>`
     const root = createXmlParser().parseFromString(`<hs:sec xmlns:hs="s" xmlns:hp="p">${p("", "앞") + p(tbl, "앵커") + p("", "뒤") + p("", "")}</hs:sec>`, "text/xml").documentElement as unknown as Element
-    assert.equal(staleTopCache(root, 65762), true)
+    assert.equal(staleTop(storedTops(root), 65762), true)
   })
 })
 

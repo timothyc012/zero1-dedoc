@@ -9,7 +9,7 @@ import { escapeItemHead, gfmCellMarkdown, escapeGfm, escapeBlockStart, sanitizeP
  * 왕복 채널 run-span → 강조 마커 재방출. 마커는 텍스트에 밀착해야 유효하므로
  * span 가장자리 공백은 마커 밖으로 옮긴다. 코드 span 내부는 이스케이프 없이 원문.
  */
-function spansToMarkdown(spans: IRSpan[], inCell = false): string {
+function spansToMarkdown(spans: IRSpan[], inCell = false, label = false): string {
   let out = ""
   for (const s of spans) {
     if (s.placeholder) continue // 미기입 누름틀 안내문 — 인쇄되지 않는 글 (IR 글에는 남는다)
@@ -22,7 +22,7 @@ function spansToMarkdown(spans: IRSpan[], inCell = false): string {
     if (s.strike && !s.code) marker = `~~${marker}` // 닫힘은 아래 close 에서 역순 조합 (~~**…**~~)
     const uWrap = !!s.underline && !s.code // 밑줄은 태그 쌍이라 역순 조합 불가 — 별도 최외곽 래핑
     if (!marker && !uWrap) {
-      out += escapeGfm(text, inCell)
+      out += escapeGfm(text, inCell, label)
       continue
     }
     // 앞뒤 빈칸은 trim 이 걷는 글자(정규식 \s 와 같다). 종전 /^(\s*)([\s\S]*?)(\s*)$/ 는 가운데 긴 빈칸에서 제곱으로 되짚었다
@@ -42,7 +42,7 @@ function spansToMarkdown(spans: IRSpan[], inCell = false): string {
       close = pad + "`".repeat(run + 1)
     }
     if (uWrap) { open = "<u>" + open; close = close + "</u>" } // <u>~~**…**~~</u>
-    out += lead + open + (s.code ? core : escapeGfm(core, inCell)) + close + tail
+    out += lead + open + (s.code ? core : escapeGfm(core, inCell, label)) + close + tail
   }
   return out
 }
@@ -84,6 +84,12 @@ function listToMarkdown(block: IRBlock, options: MarkdownOptions | undefined, in
     }
   }
   return lines
+}
+
+/** 앞 쪽에서 이어진 목록 (PDF 쪽별 사영이 표시): 제 글은 앞 쪽에 실렸으므로 하위 항목만 들여쓰기 없이 낸다 */
+const CONTINUED_LISTS = new WeakSet<IRBlock>()
+export function markContinuedList(block: IRBlock): void {
+  CONTINUED_LISTS.add(block)
 }
 
 /** blocksToMarkdown 렌더 옵션 */
@@ -195,13 +201,16 @@ export function blocksToMarkdown(blocks: IRBlock[], options?: MarkdownOptions): 
       // 각주는 문단과 같은 " (주: …)" — 목록 경로가 footnoteText 를 버려 각주 글이 사라졌다
       const noteTable = noteTableMarkdown(block, gfm)
       const own = prefix ? "" : /^(?:\d+\.|-)\s+/.exec(listText)?.[0] ?? ""
-      lines.push(`${prefix}${own}${escapeBlockStart(escapeItemHead(escapeGfm(listText.slice(own.length) + (block.footnoteText && !noteTable ? ` (주: ${block.footnoteText})` : ""))))}${noteTable}`)
+      const continued = CONTINUED_LISTS.has(block)
+      if (!continued) lines.push(`${prefix}${own}${escapeBlockStart(escapeItemHead(escapeGfm(listText.slice(own.length) + (block.footnoteText && !noteTable ? ` (주: ${block.footnoteText})` : ""))))}${noteTable}`)
       if (block.children) {
+        // 하위 항목은 이 항목의 글이 시작하는 칸에 맞춘다(CommonMark §5.2). "1. " 아래 두 칸이면 하위 항목이 아니라 새 목록이 된다
+        const childIndent = continued ? "" : " ".repeat((prefix || own).length)
         for (const child of block.children) {
           // 제 번호 표지가 있으면(PPTX 자동 번호 "(1)"·"a)") 표지 목록과 같은 경로로. listType 만 보면 모두 "1." 이 됐다.
           // 제 하위 목록이 있는 항목(PPTX·PPT 3단 이상 글머리)도 그 경로로: 아래 한 줄 경로는 하위 목록을 내지 않는다
           if (child.type === "list" && (child.listMarker !== undefined || child.children?.length)) {
-            for (const line of listToMarkdown(child, options, "  ")) lines.push(line)
+            for (const line of listToMarkdown(child, options, childIndent)) lines.push(line)
             continue
           }
           const childPrefix = child.listType === "ordered" ? "1." : "-"
@@ -209,7 +218,7 @@ export function blocksToMarkdown(blocks: IRBlock[], options?: MarkdownOptions): 
           // 2단 항목도 1단 항목과 같은 PUA 정리. 종전엔 이 경로만 건너뛰어 글꼴 기호 코드가 그대로 실렸다
           const ct = sanitizePua(child.text || ""), own = /^(\d{1,3}\.|-)\s+/.exec(ct)
           const mine = own && (child.listType === "ordered") === (own[1] !== "-")
-          lines.push(mine ? `  ${own![0]}${escapeBlockStart(escapeItemHead(escapeGfm(ct.slice(own![0].length))))}` : `  ${childPrefix} ${escapeBlockStart(escapeItemHead(escapeGfm(ct)))}`)
+          lines.push(mine ? `${childIndent}${own![0]}${escapeBlockStart(escapeItemHead(escapeGfm(ct.slice(own![0].length))))}` : `${childIndent}${childPrefix} ${escapeBlockStart(escapeItemHead(escapeGfm(ct)))}`)
         }
       }
       continue
@@ -249,7 +258,7 @@ export function blocksToMarkdown(blocks: IRBlock[], options?: MarkdownOptions): 
       if (block.spans?.length) {
         // 링크 라벨이 될 글의 [·] 는 문자 참조로 (escapeLinkLabel): 코드 span 안 괄호는 링크를 닫지 못해 그대로
         const href = block.href ? sanitizeHref(block.href) : null
-        let rendered = spansToMarkdown(href ? block.spans.map(s => s.code ? s : { ...s, text: escapeLinkLabel(s.text ?? "") }) : block.spans)
+        let rendered = href ? spansToMarkdown(block.spans.map(s => s.code ? s : { ...s, text: escapeLinkLabel(s.text ?? "") }), false, true) : spansToMarkdown(block.spans)
         if (href) rendered = `[${rendered}](${href})`
         if (block.footnoteText) rendered += noteTable || escapeGfm(` (주: ${block.footnoteText})`)
         lines.push(block.quote ? "> " + escapeBlockStart(rendered) : listHead(escapeBlockStart(rendered)), "")
@@ -527,20 +536,48 @@ export function cellToMarkdown(cell: IRCell, separator: string): string {
 /**
  * tableFormat "gfm" 표 — 파이프 표 뒤에 셀 안 표를 전위 깊이 우선으로 꺼내 둔다. 셀에는 자식 표 자리에
  * `<!-- <table parent_id child_id /> -->`, 자식 표 바로 윗줄에 `<!-- <table id parent_id /> -->`.
+ * 자식 표가 있는 루트 표는 바로 윗줄에 부모 없는 id 표지 — 셀 표지의 parent_id 가 가리키는 표가 어느 것인지 드러낸다.
+ * 머리 행(leadingHeaderRows)이 두 줄 이상 그려지면 그 표의 표지에 `header_rows` 로 그 수를 적는다 — GFM 머리는 한 줄이라
+ * 둘째 줄부터는 본문 행으로 그려진다. 맨 위부터 그려진 행 수다(구분선은 세지 않는다).
  * 맨 줄의 HTML 태그는 CommonMark HTML 블록을 열어 뒤 표를 원문으로 남기고, 셀 안 태그는 HTML 파서가 진짜 표로 열어 — 주석으로 감싼다
  */
-function tableToGfm(table: IRTable): string {
+function tableToGfm(table: IRTable, parentId?: string): string {
   if (table.rows === 0 || table.cols === 0) return ""
   const nested: { table: IRTable; md: string }[] = []
   const markerless = new Map<IRCell, string>()
+  const shown = { headerRows: 0 }
   // 세로 병합 칸은 덮인 행마다 같은 값을 채운다 — 행 단위로 잘린 청크도 각 행이 자기 값을 갖게. 표지는 시작 칸에만
-  const md = pipeTable(table, cell => gfmCellText(cell, table.markdownId!, nested, markerless), (cell, text) => markerless.get(cell) ?? text)
+  const md = pipeTable(table, cell => gfmCellText(cell, table.markdownId!, nested, markerless), (cell, text) => markerless.get(cell) ?? text, shown)
   if (!md) return ""
-  const out = [md]
-  for (const child of nested) {
-    out.push("", ...captionToMarkdown(child.table, true), `<!-- <table id="${child.table.markdownId}" parent_id="${table.markdownId}" /> -->`, child.md)
-  }
+  const headerRows = shown.headerRows > 1 ? ` header_rows="${shown.headerRows}"` : ""
+  const out = parentId || headerRows || hasNestedTables(table)
+    ? [`<!-- <table id="${table.markdownId}"${parentId ? ` parent_id="${parentId}"` : ""}${headerRows} /> -->`, md]
+    : [md]
+  for (const child of nested) out.push("", ...captionToMarkdown(child.table, true), child.md)
   return out.join("\n")
+}
+
+/**
+ * 표 맨 위부터 이어진 머리 행 수 — 행의 모든 자리가 머리 칸(`IRCell.isHeader`)이거나 머리 칸이 걸친 자리인 행만 센다.
+ * 머리 칸과 보통 칸이 섞인 행(행 이름 열), 머리 칸이 위에서 걸쳐 내려왔을 뿐인 행은 세지 않는다 — 본문 행을 머리 행이라 알리지 않게.
+ * 쪽마다 되풀이할 행을 세는 headerRowCount(hwp-table-page)와 쓰임이 다르다: 거기는 걸친 칸을 자를 수 없어 그런 행까지 넣는다.
+ * 모든 행이 머리 칸이면 둘 다 0 이다: 표 전체를 제목 칸으로 지정한 문서(31행 업무 위임표)라 머리와 본문이 나뉘지 않는다
+ */
+function leadingHeaderRows(table: IRTable): number {
+  const { cells, rows, cols } = table
+  // 열마다 위 머리 칸이 걸쳐 내려온 끝(그 행은 넣지 않는다). 보통 칸을 만나면 바로 끝나니 걸친 칸은 늘 머리 칸이다
+  const until = new Array<number>(cols).fill(0)
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      if (until[c] > r) continue
+      const cell = cells[r]?.[c]
+      if (!cell?.isHeader) return r
+      const end = r + Math.max(1, cell.rowSpan || 1), span = Math.max(1, cell.colSpan || 1)
+      for (let dc = 0; dc < span && c + dc < cols; dc++) until[c + dc] = end
+      c += span - 1
+    }
+  }
+  return 0
 }
 
 /** gfm 셀 글 — 셀 안 표는 표지로 바꾸고 nested 에 모은다(셀 안 순서). 구분선은 뺀다. 표지와 글 사이는 공백, 문단 사이는 <br>.
@@ -557,7 +594,7 @@ function gfmCellText(cell: IRCell, parentId: string, nested: { table: IRTable; m
     let part: string
     const marker = b.type === "table" && !!b.table
     if (marker) {
-      const md = tableToGfm(b.table!)
+      const md = tableToGfm(b.table!, parentId)
       if (!md) continue
       nested.push({ table: b.table!, md })
       part = `<!-- <table parent_id="${parentId}" child_id="${b.table!.markdownId}" /> -->`
@@ -590,10 +627,9 @@ function tableToMarkdown(table: IRTable, gfm = false): string {
   const { cells, rows: numRows, cols: numCols } = table
 
   // tableFormat "gfm": 아래에서 HTML 로 가는 표(구조 콘텐츠·renderAsTable·병합)도 파이프 표로.
-  // 자식 표가 있는 루트 표는 바로 윗줄에 부모 없는 id 표지 — 셀 표지의 parent_id 가 가리키는 표가 어느 것인지 드러낸다
-  if (gfm && (hasStructuredCellContent(table) || table.renderAsTable || hasMergedCells(table))) {
-    const md = tableToGfm(table)
-    return md && hasNestedTables(table) ? `<!-- <table id="${table.markdownId}" /> -->\n${md}` : md
+  // 머리 행이 두 줄 이상인 여러 열 표도 이 길로 — 표지를 다는 곳이 여기 하나다(병합·구조 콘텐츠가 없으면 파이프 표는 아래와 같다)
+  if (gfm && (hasStructuredCellContent(table) || table.renderAsTable || hasMergedCells(table) || (numCols > 1 && leadingHeaderRows(table) > 1))) {
+    return tableToGfm(table)
   }
 
   // 구조 콘텐츠(중첩표·구분선)는 항상 HTML (#76 — hasNestedTables 일반화). GFM 은 셀 안 표를 담을 수
@@ -643,9 +679,11 @@ function tableToMarkdown(table: IRTable, gfm = false): string {
 }
 
 /** 파이프 표 — 병합 칸은 시작 칸에만 값, 덮인 칸은 빈 칸. rowSpanFill 을 주면 세로 병합의 덮인 행(시작 열)에
- *  그 값을 넣는다(시작 칸 글을 받아 채울 글을 낸다). 가로로 덮인 칸은 그대로 빈 칸 */
-function pipeTable(table: IRTable, cellText: (cell: IRCell) => string, rowSpanFill?: (cell: IRCell, text: string) => string): string {
+ *  그 값을 넣는다(시작 칸 글을 받아 채울 글을 낸다). 가로로 덮인 칸은 그대로 빈 칸.
+ *  shown 을 주면 그려진 행 가운데 머리 행(leadingHeaderRows) 수를 적어 준다 */
+function pipeTable(table: IRTable, cellText: (cell: IRCell) => string, rowSpanFill?: (cell: IRCell, text: string) => string, shown?: { headerRows: number }): string {
   const { cells, rows: numRows, cols: numCols } = table
+  const headerRows = shown ? leadingHeaderRows(table) : 0
 
   // 병합 셀: 행/열 병합된 셀은 빈 칸으로
   const display: string[][] = Array.from({ length: numRows }, () => Array(numCols).fill(""))
@@ -686,6 +724,7 @@ function pipeTable(table: IRTable, cellText: (cell: IRCell) => string, rowSpanFi
     const row = display[r]
     // 앵커 셀이 전부 빈 텍스트인 진짜 빈 행은 문서 구조 — 보존해야 왕복이 성립한다
     if (row.every(cell => cell === "") && row.some((_, c) => skip.has(`${r},${c}`))) continue
+    if (r < headerRows) shown!.headerRows++
     uniqueRows.push(row)
   }
 

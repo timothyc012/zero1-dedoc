@@ -15,12 +15,49 @@ it("반복 표 바로 아래 주석은 footer 영역에 들어가도 보존한�
     assert.deepEqual(removeHeaderFooterBlocks(repeated(label), heights, []), [])
   }
 })
-it("표와 떨어진 주석 모양 footer는 종전처럼 제거한다", () => {
-  assert.deepEqual(removeHeaderFooterBlocks(repeated("자료: 통계청", 40), heights, []), [1, 3, 5])
+it("표 주석 아래에 번호로 이어진 주석도 쪽마다 남긴다", () => {
+  // 가계동향조사 부표: 쪽마다 "주1) …" 아래에 같은 "2) …"·"3) …" 이 있다. 주1) 만 남고 둘은 바닥글로 지워졌다
+  const line = (page: number, text: string, y: number, x = 56): IRBlock => ({ type: "paragraph", text, pageNumber: page, bbox: { page, x, y, width: 250, height: 9 } })
+  const page = (p: number, first = "주1) 2019a: 소득부문", y2 = 72): IRBlock[] => [
+    { type: "table", pageNumber: p, bbox: { page: p, x: 46, y: 95, width: 501, height: 645 } },
+    line(p, first, 84, 47), line(p, "2) 비농림어가 대상", y2), line(p, "3) 연간 단위로 조사", y2 - 12),
+  ]
+  const run = (make: (p: number) => IRBlock[]) => removeHeaderFooterBlocks([1, 2, 3, 4].flatMap(make), new Map([1, 2, 3, 4].map(p => [p, 842] as [number, number])), [])
+  assert.deepEqual(run(p => page(p)), [])
+  assert.deepEqual(run(p => page(p, "1) 소득부문")), [])
+  assert.deepEqual(run(p => page(p, "※ p는 잠정치임").slice(0, 2)), [])
+  // 앞 번호의 주석이 바로 위에 없으면 표의 주석이 아니다
+  assert.deepEqual(run(p => page(p, "본문 끝 줄")).filter(i => i % 4 > 1).length, 6)
+  assert.deepEqual(run(p => page(p, "주1) 2019a: 소득부문", 40)).filter(i => i % 4 > 1).length, 6)
 })
-it("표 옆의 반복 footer와 주석 표지 없는 running footer는 제거한다", () => {
-  assert.deepEqual(removeHeaderFooterBlocks(repeated("자료: 통계청", 1, 550), heights, []), [1, 3, 5])
-  assert.deepEqual(removeHeaderFooterBlocks(repeated("가계동향조사 보고서"), heights, []), [1, 3, 5])
+it("표와 떨어진 주석 모양 footer는 마지막 쪽에만 남긴다", () => {
+  assert.deepEqual(removeHeaderFooterBlocks(repeated("자료: 통계청", 40), heights, []), [1, 3])
+})
+it("표 옆의 반복 footer와 주석 표지 없는 running footer는 마지막 쪽에만 남긴다", () => {
+  assert.deepEqual(removeHeaderFooterBlocks(repeated("자료: 통계청", 1, 550), heights, []), [1, 3])
+  assert.deepEqual(removeHeaderFooterBlocks(repeated("가계동향조사 보고서"), heights, []), [1, 3])
+})
+it("표마다 제목 아래에 적은 단위 줄은 쪽마다 반복되어도 보존한다", () => {
+  // 가계동향조사 부표: 쪽마다 다른 표가 같은 자리에 "(단위: %)" 를 적는다
+  const line = (page: number, text: string, y: number, height: number): IRBlock => ({ type: "paragraph", text, pageNumber: page, bbox: { page, x: 200, y, width: 200, height } })
+  const blocks = [1, 2, 3, 4].flatMap(page => [line(page, `1.${"가나다라"[page - 1]} 구성비 추이`, 780, 13), line(page, "(단위: %)", 758, 9)])
+  const hs = new Map([1, 2, 3, 4].map(p => [p, 842] as [number, number]))
+  assert.deepEqual(removeHeaderFooterBlocks(blocks, hs, []), [])
+})
+it("한 표가 쪽마다 다시 찍은 단위 줄은 첫 쪽에만 남긴다", () => {
+  // 예산서: 회계마다 단위가 다르고(천원·백만원), 표가 넘어간 쪽 맨 위에 같은 줄을 다시 찍는다
+  const line = (page: number, text: string): IRBlock => ({ type: "paragraph", text, pageNumber: page, bbox: { page, x: 57, y: 775, width: 482, height: 9 } })
+  const texts = ["일반회계\t[단위 : 천원, %]", "일반회계\t[단위 : 천원, %]", "일반회계\t[단위 : 천원, %]", "보호기금\t[단위 : 백만원, %]", "보호기금\t[단위 : 백만원, %]", "보호기금\t[단위 : 백만원, %]"]
+  const blocks = texts.map((text, i) => line(i + 1, text))
+  const hs = new Map(texts.map((_, i) => [i + 1, 842] as [number, number]))
+  assert.deepEqual(removeHeaderFooterBlocks(blocks, hs, []), [1, 2, 4, 5])
+  // 첫 쪽에서만 단위가 회계 이름과 떨어진 블록이어도 이어진 쪽의 줄은 지운다(남으면 쪽을 넘는 표가 갈린다)
+  assert.deepEqual(removeHeaderFooterBlocks([line(1, "[단위 : 천원, %]"), ...blocks.slice(1, 3), line(4, texts[0])], hs, []), [1, 2, 3])
+  // 고른 쪽만 읽으면 고른 쪽 가운데 첫 쪽에 남긴다(앞쪽은 반복 판정에만 쓴다)
+  assert.deepEqual(removeHeaderFooterBlocks(blocks.slice(1, 3), hs, [], undefined, false, [blocks[0]]), [1])
+  // 첫 쪽의 단위 줄이 제목 아래(머리 띠 밖)에 있어도 이어진 쪽 맨 위의 같은 줄은 모두 지운다
+  const unit = (page: number, y: number): IRBlock => ({ type: "paragraph", text: "[단위 : 천원, %]", pageNumber: page, bbox: { page, x: 57, y, width: 482, height: 9 } })
+  assert.deepEqual(removeHeaderFooterBlocks([unit(1, 600), unit(2, 775), unit(3, 775), unit(4, 775)], hs, []), [1, 2, 3])
 })
 it("드문드문 되풀이되는 절 제목(서식마다 첫 쪽)은 러닝 헤더가 아니다", () => {
   // 규제영향분석서: "Ⅰ. 규제의 필요성" 이 156쪽 중 10쪽(약 15쪽 간격) 머리 띠에 — 원본 서식의 제목이다
@@ -28,9 +65,9 @@ it("드문드문 되풀이되는 절 제목(서식마다 첫 쪽)은 러닝 헤�
   const blocks: IRBlock[] = pages.map(page => ({ type: "paragraph", text: "Ⅰ. 규제의 필요성", pageNumber: page, bbox: { page, x: 60, y: 780, width: 200, height: 14 } }))
   const hs = new Map(pages.map(p => [p, 830] as [number, number]))
   assert.deepEqual(removeHeaderFooterBlocks(blocks, hs, []), [])
-  // 매 쪽 되풀이는 종전대로 머리글
+  // 매 쪽 되풀이는 머리글이라 첫 쪽에만 남긴다
   const every = [1, 2, 3, 4].map(page => ({ type: "paragraph" as const, text: "행정업무운영 편람", pageNumber: page, bbox: { page, x: 60, y: 780, width: 200, height: 14 } }))
-  assert.deepEqual(removeHeaderFooterBlocks(every, new Map([1, 2, 3, 4].map(p => [p, 830] as [number, number])), []), [0, 1, 2, 3])
+  assert.deepEqual(removeHeaderFooterBlocks(every, new Map([1, 2, 3, 4].map(p => [p, 830] as [number, number])), []), [1, 2, 3])
 })
 it("서로 다른 Formular 번호는 드문드문 등장하는 양식 제목으로 남긴다", () => {
   const pages = [2, 8, 14]

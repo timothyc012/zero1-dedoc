@@ -28,6 +28,7 @@ import { hwp5ProbeSize, hwp5RenderedPages } from "./page-reflow-fallback.js"
 import type { PageProbe } from "../render/page-probe.js"
 import { indexHwp5Tables } from "./table-ids.js"
 import { parseSection, createHwp5DocState } from "./body.js"
+import { fillMemoTexts } from "./body-ctrl.js"
 import { oleHoldsChart, oleObjectBlocks } from "./ole-chart.js"
 import { MAX_SHEET_TEXT, type SheetTextBudget } from "../xlsx/sheet-blocks.js"
 import { clearSectionOleReferences, hwp5OleAnchorPages, hwp5OleControls, suppressDeletedChartReferences } from "./chart-render-source.js"
@@ -35,6 +36,8 @@ import { clearSectionOleReferences, hwp5OleAnchorPages, hwp5OleControls, suppres
 export { parseSection, createHwp5DocState, hasRealStrike, hasRealUnderline, type Hwp5DocState } from "./body.js"
 
 import { locateMemoBlocks } from "../memo-notes.js"
+import { reportInvisible } from "../invisible-text.js"
+import { hiddenComments, type HiddenCommentOptions } from "../shared/hidden-comments.js"
 import { extractHwp5Metadata } from "./summary-info.js"
 import { detectHwp5Headings } from "./headings.js"
 export { summaryInfoMetadata } from "./summary-info.js"
@@ -294,7 +297,7 @@ export function readHwp5BinData(c: Hwp5Container, releaseRaw = false, budget?: B
 
 /** budget 은 그림 인라인(inlineImages)이 쓰는 문서 그림 화소 예산(parse 가 문서마다 하나).
  *  probe: reflowPages 로 렌더러가 그린 쪽(parseHwp 가 섹션 근사 결과를 보고 다시 읽을 때) */
-export function parseHwp5Document(buffer: Buffer, options?: ParseOptions, budget?: PixelBudget, probe?: PageProbe): InternalParseResult {
+export function parseHwp5Document(buffer: Buffer, options?: ParseOptions & HiddenCommentOptions, budget?: PixelBudget, probe?: PageProbe): InternalParseResult {
   const c = openHwp5Container(buffer, options)
   const { cfb, lenientCfb, compressed, encrypted, findStream, warnings } = c
 
@@ -368,6 +371,8 @@ export function parseHwp5Document(buffer: Buffer, options?: ParseOptions, budget
   doc.keepTrailingEmptyCols = options?.keepTrailingEmptyCols
   doc.includeFieldPlaceholders = options?.includeFieldPlaceholders
   doc.imageAlt = options?.imageAlt
+  const hiddenSink = options?.[hiddenComments]
+  if (hiddenSink) doc.hiddenComments = new Map()
   doc.trackChanges = (c.header.flags & FLAG_TRACK_CHANGES) !== 0
   // OLE 개체(차트·엑셀): BinData 는 개체를 처음 만날 때 한 번만 읽는다
   const oleData = new Map<number, Buffer | undefined>()
@@ -451,6 +456,9 @@ export function parseHwp5Document(buffer: Buffer, options?: ParseOptions, budget
       pageBase += detect.pages
     }
   }
+  // 문서의 메모 글은 모두 마지막 구역 끝에 있다(HWP 5.0 명세 3.3): 제 구역 목록에 없는 앞 구역 메모를 거기서 채운다
+  const lastSection = sectionRecords.at(-1)
+  if (doc.unlistedMemos.length && lastSection) fillMemoTexts(lastSection, doc.unlistedMemos)
   if (uncertainFrom != null) warnings.push(tablePageWarning(uncertainFrom))
   if (cacheGapFrom != null) warnings.push(tableCacheWarning(cacheGapFrom))
   if (unsizedFrom != null) warnings.push(tableUnsizedWarning(unsizedFrom))
@@ -524,6 +532,8 @@ export function parseHwp5Document(buffer: Buffer, options?: ParseOptions, budget
     }
   }
   const memos = doc.memos.length ? locateMemoBlocks(flatBlocks, doc.memos, warnings) : undefined
+  if (hiddenSink) hiddenSink.texts = [...doc.hiddenComments!.values()]
+  reportInvisible(doc.invisible.log, flatBlocks, warnings, { pages: pageFilter ?? undefined })
   let chartSource: ReturnType<typeof prepareChartRenderSource> | undefined
   if (renderCharts) {
     if (sectionCap && sections.length === MAX_SECTIONS) {

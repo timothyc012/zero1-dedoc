@@ -7,7 +7,7 @@
  * 발표자 노트 → 인용(quote) 문단. 구역(p14:sectionLst) 이름 → 그 구역 첫 슬라이드 앞 1단 제목(슬라이드가 든 구역이 둘 이상일 때만). 쪽 번호·날짜·바닥글 개체 틀은 내용이 아니라 버린다.
  */
 
-import JSZip from "jszip"
+import type JSZip from "jszip"
 import { DOMParser, warnInto } from "../xml/dom.js"
 import type {
   CellContext, IRBlock, DocumentMetadata, InternalParseResult,
@@ -34,12 +34,15 @@ import { locateMemoBlocks, memoBudget } from "../memo-notes.js"
 import { blockTextLength, spendText, textBudget, xmlTextLength, type TextBudget } from "../text-budget.js"
 import { REL_COMMENTS, REL_COMMENT_AUTHORS, commentAuthors, slideComments } from "./comments.js"
 import { nameTable } from "../shared/name-table.js"
+import { openOoxml } from "../shared/ooxml-package.js"
+import { applyCoreProperties } from "../shared/core-props.js"
+import { excelObjectBlocks, excelObjects, isExcelObject, type ExcelObjects } from "../shared/excel-object.js"
 
 /** ZIP 압축 해제 누적 최대 크기 (100MB) — ZIP bomb 방지 (DOCX 와 같은 값) */
 const MAX_DECOMPRESS_SIZE = unzipLimitBytes(100 * 1024 * 1024)
 /** 그림·개체 파트 — images:false 면 풀지 않으니 ZIP 상한에서도 뺀다 (DOCX #108 과 같은 규약) */
 const MEDIA_PART_RE = /^ppt\/(?:media|embeddings)\//
-/** 그림이 아닌 미디어·OLE 임베드 — 파서가 어느 때도 풀지 않는다(ZIP 상한에서 늘 뺀다) */
+/** 그림이 아닌 미디어·OLE 임베드 — 파서가 그림·XML 로 풀지 않는다(ZIP 상한에서 늘 뺀다). 엑셀 개체는 제 상한(excel-object.ts) 안에서만 푼다 */
 const NEVER_READ_RE = /^ppt\/(?:embeddings\/.*|media\/.+\.(?:mp4|m4v|mov|avi|wmv|mpe?g|mkv|webm|mp3|wav|m4a|wma|aac|ogg|flac|mid|bin))$/i
 /** ZIP 엔트리 상한 — 슬라이드마다 slide·rels·notes·notes rels 네 파트에 그림이 붙어
  *  HWPX·DOCX 기본(500)으로는 200장 남짓한 보통 발표 자료도 막힌다 */
@@ -134,7 +137,17 @@ async function readRels(zip: JSZip, part: string, warnings?: ParseWarning[]): Pr
   const dir = slash >= 0 ? part.slice(0, slash) : ""
   const file = zip.file(`${dir ? dir + "/" : ""}_rels/${part.slice(slash + 1)}.rels`)
   if (!file) return { rels, links }
-  const doc = parseXml(await readZipEntry(file, "text"), warnings, file.name)
+  const xml = await readZipEntry(file, "xml")
+  let doc: Document
+  try {
+    doc = parseXml(xml, warnings, file.name)
+  } catch (err) {
+    // 비었거나 XML 이 아닌 관계 파일 하나로 문서 전체가 실패했다: 링크·그림만 빼고 글은 낸다(DOCX 와 같다).
+    // 발표 순서를 정하는 관계는 그대로 실패로 알린다 — 없으면 모든 장이 빠진 빈 결과가 성공으로 나간다
+    if (part === "ppt/presentation.xml") throw err
+    warnings?.push({ code: "PARTIAL_PARSE", message: `PPTX 관계(${file.name}) 읽기 실패, 링크·그림 생략: ${err instanceof Error ? err.message : String(err)}` })
+    return { rels, links }
+  }
   for (const rel of childrenByLocalName(doc.documentElement, "Relationship")) {
     const id = getAttr(rel, "Id")
     const target = getAttr(rel, "Target")
@@ -160,7 +173,7 @@ async function slideParts(zip: JSZip, warnings: ParseWarning[]): Promise<{ parts
   let sectionById = new Map<string, number>()
   const presFile = zip.file("ppt/presentation.xml")
   if (presFile) {
-    const pres = parseXml(await readZipEntry(presFile, "text"), warnings, "ppt/presentation.xml")
+    const pres = parseXml(await readZipEntry(presFile, "xml"), warnings, "ppt/presentation.xml")
     const { rels } = await readRels(zip, "ppt/presentation.xml", warnings)
     const list = findChildByLocalName(pres.documentElement, "sldIdLst")
     // OPC 파트 이름은 대소문자를 가리지 않는다: 관계에는 slide1.xml, ZIP 에는 Slide1.xml 로 적은 파일이 빈 결과로 나왔다
@@ -402,7 +415,8 @@ function parseTable(tbl: Element, page: number, keepEmptyCols?: boolean, links?:
   const cellRows: CellContext[][] = rows.map((tr, r) => {
     const cells: CellContext[] = []
     childrenByLocalName(tr, "tc").forEach((tc, c) => {
-      if (getAttr(tc, "hMerge") === "1" || getAttr(tc, "vMerge") === "1") return
+      // XML boolean 은 1 과 true 를 모두 허용한다. "true" 를 놓치면 병합에 가려진 칸 글이 원점 칸에 붙는다
+      if (/^(?:1|true)$/.test(getAttr(tc, "hMerge") ?? "") || /^(?:1|true)$/.test(getAttr(tc, "vMerge") ?? "")) return
       const txBody = findChildByLocalName(tc, "txBody")
       const text = txBody ? cellParagraphText(bodyParagraphs(txBody, links)) : ""
       cells.push({
@@ -446,13 +460,44 @@ interface SlideContext {
   content?: Map<Element, boolean>
   /** 읽은 차트·SmartArt 파트 → 블록 (문서 하나) */
   graphics: Map<string, IRBlock[]>
+  /** 끼운 엑셀 개체를 표로 낼 때(charts 옵션, layoutTables "keep" 아님)만 */
+  excel?: ExcelObjects
   /** 문서 하나의 본문 글자 예산: 슬라이드·노트 글은 읽기 전에 원문으로, 차트·SmartArt 글은 낼 때 센다 */
   text: TextBudget
   /** 문서 하나의 표 칸 예산(HWP·HWPX 와 같은 claimTableCells): 표·차트 표가 함께 쓴다 */
   tableBudget?: TableCellBudget
 }
 
-async function pictureBlock(pic: Element, ctx: SlideContext): Promise<IRBlock | null> {
+/**
+ * 개체(OLE) 틀의 p:oleObj 들(ECMA-376 1부 §19.3.2.4). PowerPoint 는 mc:Choice(VML 을 읽는 앱용)에는 그림 없는 p:oleObj 를, mc:Fallback 에
+ * 그림 든 p:oleObj 를 둔다: 갈래가 같은 개체라 필요한 것이 있는 첫 갈래를 쓴다
+ */
+function objectBranches(data: Element): Element[] {
+  const branches = childrenByLocalName(data, "AlternateContent").flatMap(elementChildren)
+  return [data, ...branches].map(parent => findChildByLocalName(parent, "oleObj")).filter(ole => ole !== null)
+}
+
+/** 개체 틀의 미리보기 그림(p:oleObj > p:pic). 없으면 null */
+function objectPicture(data: Element): Element | null {
+  for (const ole of objectBranches(data)) {
+    const pic = findChildByLocalName(ole, "pic")
+    if (pic) return pic
+  }
+  return null
+}
+
+/** 끼운 엑셀 개체의 통합 문서 파트. charts 를 켰을 때만, 엑셀 개체가 아니거나 바깥 파일 링크(External 관계)면 undefined */
+function excelPart(data: Element, ctx: SlideContext): string | undefined {
+  if (!ctx.excel) return undefined
+  for (const ole of objectBranches(data)) {
+    const part = ctx.rels.get(getRelId(ole) ?? "")?.target
+    if (part && isExcelObject(getAttr(ole, "progId"), part)) return part
+  }
+  return undefined
+}
+
+/** frame 은 그림을 품은 개체 틀: 설명(imageAlt)이 그림이 아니라 틀에 적힌다 */
+async function pictureBlock(pic: Element, ctx: SlideContext, frame?: Element): Promise<IRBlock | null> {
   const blip = findPath(pic, "blipFill", "blip")
   const embed = blip ? blipEmbedId(blip) : null
   const rel = embed ? ctx.rels.get(embed) : undefined
@@ -485,7 +530,8 @@ async function pictureBlock(pic: Element, ctx: SlideContext): Promise<IRBlock | 
     ctx.imageNames.set(rel.target, filename)
   }
   // 그림 설명(imageAlt) — p:nvPicPr > p:cNvPr@descr. 자동 생성·경로·파일 이름·숫자만인 설명은 cleanImageAlt 가 뺀다
-  const descr = ctx.options?.imageAlt ? cleanImageAlt(getAttr(findPath(pic, "nvPicPr", "cNvPr") ?? pic, "descr")) : null
+  const described = (frame && findPath(frame, "nvGraphicFramePr", "cNvPr")) ?? findPath(pic, "nvPicPr", "cNvPr") ?? pic
+  const descr = ctx.options?.imageAlt ? cleanImageAlt(getAttr(described, "descr")) : null
   return { type: "image", text: filename, pageNumber: ctx.page, ...(descr ? { alt: escapeLiteralTags(escapeLiteralDollar(descr)) } : {}) }
 }
 
@@ -576,8 +622,15 @@ function groupChildrenInVisualOrder(group: Element, toSlide: PointTransform, ctx
   }).map(item => item.shape)
 }
 
-/** 그래픽 틀의 차트(c:chart r:id → 차트 파트)·SmartArt(dgm:relIds r:dm → 데이터 파트) → 표·목록 블록. 못 읽으면 빈 배열 */
+/** 그래픽 틀의 끼운 엑셀 개체(p:oleObj r:id → 통합 문서 파트)·차트(c:chart r:id → 차트 파트)·SmartArt(dgm:relIds r:dm → 데이터 파트) → 표·목록 블록. 못 읽으면 빈 배열 */
 async function graphicDataBlocks(data: Element, uri: string, ctx: SlideContext): Promise<IRBlock[]> {
+  const excel = excelPart(data, ctx)
+  if (excel) {
+    // 낼 때마다 본문 글자 예산에 센다: 큰 시트 하나를 개체 수천 개가 가리켜도 결과 글이 개체 수만큼 불지 않게
+    const sheets = await excelObjectBlocks(ctx.excel!, excel, ctx.warnings, `PPTX ${ctx.page}쪽`, ctx.page)
+    for (const b of sheets) spendText(ctx.text, blockTextLength(b))
+    return sheets.map(b => onPage(b, ctx.page))
+  }
   const isChart = /chart/i.test(uri), isDiagram = /diagram/i.test(uri)
   // charts 옵션을 켰을 때만. 원본 표 구조 모드(layoutTables "keep")는 내지 않는다 — 표 서수가 원본 표와 어긋난다
   if ((!isChart && !isDiagram) || !ctx.options?.charts || ctx.options.layoutTables === "keep") return []
@@ -595,7 +648,7 @@ async function graphicDataBlocks(data: Element, uri: string, ctx: SlideContext):
   }
   let blocks: IRBlock[] = []
   try {
-    const xml = await readZipEntry(file, "text")
+    const xml = await readZipEntry(file, "xml")
     if (isDiagram) blocks = smartArtBlocks(xml, ctx.page)
     else {
       const chart = parseChartXml(xml, ctx.warnings)
@@ -683,7 +736,7 @@ async function inheritedPlaceholders(
     let hit = cache.get(part)
     if (!hit) {
       const file = xmlPart(zip, part, warnings)
-      const root = file ? parseXml(await readZipEntry(file, "text"), warnings, part).documentElement : null
+      const root = file ? parseXml(await readZipEntry(file, "xml"), warnings, part).documentElement : null
       hit = {
         entries: placeholderEntries(root),
         rels: file ? (await readRels(zip, part, warnings)).rels : new Map(),
@@ -781,7 +834,7 @@ function contentOf(el: Element, ctx: SlideContext, depth: number): boolean {
     case "graphicFrame": {
       const data = findPath(el, "graphic", "graphicData")
       if (!data) return false
-      if (findChildByLocalName(data, "tbl")) return true
+      if (findChildByLocalName(data, "tbl") || objectPicture(data) || excelPart(data, ctx)) return true
       const uri = getAttr(data, "uri") ?? ""
       return !!ctx.options?.charts && ctx.options.layoutTables !== "keep" && /chart|diagram/i.test(uri)
     }
@@ -903,6 +956,10 @@ async function walkShapes(tree: Element, ctx: SlideContext, out: IRBlock[], dept
           else {
             const kind = /chart/i.test(uri) ? "차트" : /diagram/i.test(uri) ? "SmartArt" : "개체"
             ctx.warnings.push({ page: ctx.page, code: "UNSUPPORTED_ELEMENT", message: `PPTX ${kind}의 글은 읽지 않습니다 (${ctx.page}쪽${ctx.options?.charts ? "" : ", charts 옵션으로 표·목록"})` })
+            // 개체의 글은 읽지 못해도 화면에 보이는 미리보기 그림은 낸다(DOCX·PPT·ODT 개체와 같다). 종전엔 그림도 빠졌다
+            const preview = objectPicture(data)
+            const picture = preview && await pictureBlock(preview, ctx, el)
+            if (picture) out.push(picture)
           }
         }
         break
@@ -958,6 +1015,12 @@ export function notesBody(paras: Para[]): string {
   return list ? `발표자 노트:\n\n${out}` : `발표자 노트: ${out}`
 }
 
+/** mc:AlternateContent 의 Choice 쪽 자식. Choice 가 겹쳐 감싸도 한 단만 본다 */
+const choiceChildren = (el: Element): Element[] => {
+  const choice = findChildByLocalName(el, "Choice")
+  return choice ? elementChildren(choice) : []
+}
+
 /** 발표자 노트 — 노트 슬라이드의 본문 개체 틀 글. 문단·글머리는 notesBody 꼴로 (종전엔 공백 하나로 이어 붙였다) */
 async function notesText(zip: JSZip, rels: Map<string, Rel>, warnings: ParseWarning[], page: number, readNotes: Map<string, number>, text: TextBudget): Promise<string> {
   const rel = [...rels.values()].find(r => r.type.endsWith(REL_NOTES))
@@ -970,14 +1033,19 @@ async function notesText(zip: JSZip, rels: Map<string, Rel>, warnings: ParseWarn
     return ""
   }
   readNotes.set(file.name, page)
-  const tree = findPath(parseXml(await readZipEntry(file, "text"), warnings, file.name).documentElement, "cSld", "spTree")
+  const tree = findPath(parseXml(await readZipEntry(file, "xml"), warnings, file.name).documentElement, "cSld", "spTree")
   if (tree) spendText(text, xmlTextLength(tree))
+  const { links } = tree ? await readRels(zip, file.name, warnings) : { links: undefined }
   const paras: Para[] = []
-  for (const sp of tree ? childrenByLocalName(tree, "sp") : []) {
+  // 새 기능(수식 a14:m 등)이 든 도형은 mc:AlternateContent 로 감싸 저장한다: 슬라이드와 같이 Choice 쪽을 읽는다. 종전엔 노트가 통째로 빠졌다
+  const shapes = tree ? elementChildren(tree).flatMap(el => localName(el) === "AlternateContent" ? choiceChildren(el) : [el]) : []
+  for (const sp of shapes) {
+    if (localName(sp) !== "sp") continue
     const ph = placeholderType(sp)
     const txBody = findChildByLocalName(sp, "txBody")
     // 펼침 인자로 넘기지 않는다: 노트 문단 20만 개가 호출 스택을 넘겨 문서 전체가 실패했다
-    if (txBody && !(ph && SKIP_PLACEHOLDERS.has(ph))) for (const p of bodyParagraphs(txBody)) paras.push(p)
+    // (Zero1) 본문 자리표시자만이 아니라 노트 쪽의 글상자도 읽는다 — 쪽 번호·날짜·슬라이드 그림 자리만 뺀다
+    if (txBody && !(ph && SKIP_PLACEHOLDERS.has(ph))) for (const p of bodyParagraphs(txBody, links)) paras.push(p)
   }
   if (tree) depthCutWarning(tree, `PPTX ${file.name}`, warnings)
   return notesBody(paras)
@@ -993,11 +1061,11 @@ export async function parsePptxDocument(
   // QR(qrCodes)은 images: false 여도 그림을 읽는다 — 바이트는 parse() 가 뗀다
   precheckZipSize(buffer, MAX_DECOMPRESS_SIZE, MAX_ZIP_ENTRIES, { re: MEDIA_PART_RE, skip: options?.images === false && !options?.qrCodes, never: NEVER_READ_RE })
 
-  const zip = await JSZip.loadAsync(buffer)
+  const warnings: ParseWarning[] = []
+  const zip = await openOoxml(buffer, "pptx", warnings)
   if (!zip.file("ppt/presentation.xml")) {
     throw new KordocError("유효하지 않은 PPTX 파일: ppt/presentation.xml이 없습니다")
   }
-  const warnings: ParseWarning[] = []
   const blocks: IRBlock[] = []
   const imageNames = new Map<string, string>()
   const images: ExtractedImage[] = []
@@ -1009,6 +1077,7 @@ export async function parsePptxDocument(
   const orderBudget = { left: ORDER_BUDGET }
   const tableBudget = newTableCellBudget()
   const graphics = new Map<string, IRBlock[]>()
+  const excel = options?.charts && options.layoutTables !== "keep" ? excelObjects(zip, tableBudget) : undefined
   const text = textBudget("PPTX")
   let lastSection: number | undefined // 제목을 이미 낸 구역 — 구역 첫 슬라이드가 쪽 범위 밖이거나 숨겨졌으면 그 구역에서 처음 나오는 슬라이드 앞에 낸다
   // 쪽 범위(-p·pages) — 슬라이드 1장 = 1쪽. 종전엔 범위를 무시하고 모든 슬라이드를 냈다
@@ -1036,7 +1105,7 @@ export async function parsePptxDocument(
       continue
     }
     readSlides.set(part, page)
-    const root = parseXml(await readZipEntry(zip.file(part)!, "text"), warnings, part).documentElement
+    const root = parseXml(await readZipEntry(zip.file(part)!, "xml"), warnings, part).documentElement
     // 숨긴 슬라이드는 쪽 번호를 유지하고 글만 뺀다. XML boolean은 0과 false 모두 허용한다.
     const show = root.getAttribute("show")?.trim()
     if (show === "0" || show === "false") {
@@ -1055,7 +1124,7 @@ export async function parsePptxDocument(
       spendText(text, xmlTextLength(tree))
       const styles = await inheritedPlaceholders(zip, rels, layoutCache, warnings)
       const inherited = byPosition ? styles : undefined
-      await walkShapes(tree, { zip, rels, page, warnings, options, imageNames, images, links, inherited, styles, orderBudget, graphics, text, tableBudget }, blocks)
+      await walkShapes(tree, { zip, rels, page, warnings, options, imageNames, images, links, inherited, styles, orderBudget, graphics, excel, text, tableBudget }, blocks)
       depthCutWarning(root, `PPTX ${part}`, warnings)
     }
     const notes = await notesText(zip, rels, warnings, page, readNotes, text)
@@ -1071,7 +1140,7 @@ export async function parsePptxDocument(
         const docs: Document[] = []
         for (const rel of commentRels) {
           const file = xmlPart(zip, rel.target, warnings)
-          if (file) docs.push(parseXml(await readZipEntry(file, "text"), warnings, rel.target))
+          if (file) docs.push(parseXml(await readZipEntry(file, "xml"), warnings, rel.target))
         }
         const found = slideComments(docs, root, authors)
         // 블록 순번은 이 슬라이드 블록 안에서: 못 찾으면 슬라이드 첫 블록. 메모 수·글 상한은 문서 하나로 센다
@@ -1092,18 +1161,8 @@ export async function parsePptxDocument(
   const coreFile = zip.file("docProps/core.xml")
   if (coreFile) {
     try {
-      const coreDoc = parseXml(await readZipEntry(coreFile, "text"), warnings, "docProps/core.xml")
-      const getFirst = (tag: string) => {
-        const els = coreDoc.getElementsByTagName(tag)
-        return els.length > 0 ? (els[0].textContent ?? "").trim() || undefined : undefined
-      }
-      metadata.title = getFirst("dc:title") || getFirst("dcterms:title")
-      metadata.author = getFirst("dc:creator")
-      metadata.description = getFirst("dc:description")
-      const created = getFirst("dcterms:created")
-      if (created) metadata.createdAt = created
-      const modified = getFirst("dcterms:modified")
-      if (modified) metadata.modifiedAt = modified
+      const coreDoc = parseXml(await readZipEntry(coreFile, "xml"), warnings, "docProps/core.xml")
+      applyCoreProperties(coreDoc, metadata)
     } catch (err) {
       warnings.push({
         code: "PARTIAL_PARSE",
@@ -1136,7 +1195,7 @@ async function readCommentAuthors(zip: JSZip, warnings: ParseWarning[]): Promise
   for (const rel of rels.values()) {
     if (!REL_COMMENT_AUTHORS.some(t => rel.type.endsWith(t))) continue
     const file = xmlPart(zip, rel.target, warnings)
-    if (file) docs.push(parseXml(await readZipEntry(file, "text"), warnings, rel.target))
+    if (file) docs.push(parseXml(await readZipEntry(file, "xml"), warnings, rel.target))
   }
   return commentAuthors(docs)
 }

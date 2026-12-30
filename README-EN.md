@@ -20,13 +20,13 @@ kordoc lets AI read and write Korean government documents. It converts HWP 3.x/5
 
 <sub>Actual output for one statute annex given as HWP, HWPX, PDF and a scanned image. All four read the merged cells (`rowspan`, `colspan`) into the same table structure. OCR turns on automatically for images.</sub>
 
-- 📊 **0.965 overall on the public PDF benchmark**: opendataloader-bench, 200 documents, higher than the 12 parsers on the public leaderboard (as recorded on 2026-09-29; measured on 4.24.50). [Measurement details](docs/benchmarks/opendataloader-bench-en.md#pdf--markdown--opendataloader-bench)
+- 📊 **0.966 overall on the public PDF benchmark**: opendataloader-bench, 200 documents, higher than the 12 parsers on the public leaderboard (as recorded on 2026-09-29; measured on 4.26.11). [Measurement details](docs/benchmarks/opendataloader-bench-en.md#pdf--markdown--opendataloader-bench)
 - 🇰🇷 **100% Korean document table structure match**: all **10,344 visible tables** from 2,424 original HWPX documents. [Validation](#validation)
-- 🧩 **Published in the Claude plugin directory**: **1,700+ installs** (as of 2026-11-14). Also listed on the official MCP Registry.
+- 🧩 **Listed in the official ChatGPT and Claude plugin directories**: in ChatGPT, install kordoc from the Plugins menu ([how to use it](#chatgpt-plugin)). **1,700+ installs** from the Claude directory (as of 2026-11-14). Also listed on the official MCP Registry.
 
 If this saves you time, a GitHub ⭐ helps others find it.
 
-Videos (Korean): [public benchmark run](https://youtu.be/9kRbwiTRQLs) (2026-09-27 cut, 1 min 31 sec) · [batch form filling demo](https://youtu.be/Q13GmgDcIw0)
+Videos (Korean): [public benchmark run](https://www.youtube.com/watch?v=9kRbwiTRQLs&list=PLRyhBXMKL7q0) (2026-09-27 cut, 1 min 31 sec) · [batch form filling demo](https://www.youtube.com/watch?v=Q13GmgDcIw0&list=PLRyhBXMKL7q0)
 
 **Contents**: [Install](#install) · [Quick start](#quick-start) · [Features](#features) · [Validation](#validation) · [Recent updates](#recent-updates) · [FAQ](#faq) · [Documentation and security](#documentation-and-security)
 
@@ -44,9 +44,10 @@ Run the CLI without installing it globally: `npx kordoc`. PDF text is read by a 
 
 | Where | How |
 | --- | --- |
-| Claude Desktop, Claude Code, Cursor, Codex and others | `npx -y kordoc@latest setup` finds installed clients and registers the MCP server |
+| Standalone MCP installation | [Client setup guide](docs/usage-en.md) |
 | VS Code, Cursor | Use the buttons below |
 | Agent skills marketplace | [Below](#agent-skills) — agents that read `.agents/plugins`, plus Codex and Claude Code |
+| ChatGPT apps | Find kordoc in the [plugin directory](https://chatgpt.com/plugins) and install it ([how to use it](#chatgpt-plugin)) |
 | Claude apps | Find kordoc in the plugin directory and install it |
 | Other MCP clients | Official MCP Registry [`io.github.chrisryugj/kordoc`](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.chrisryugj/kordoc) or [manual setup](docs/usage-en.md) |
 
@@ -54,11 +55,28 @@ Run the CLI without installing it globally: `npx kordoc`. PDF text is read by a 
 
 Restart the client to use **23 tools** for parsing, comparison, generation, review, rendering and more. If registration fails, see [manual MCP setup and installation troubleshooting](docs/usage-en.md).
 
+### ChatGPT plugin
+
+kordoc is listed in the ChatGPT plugin directory. Attach a file and ask in plain language; no commands are needed.
+
+1. Open **Plugins** in the ChatGPT sidebar (web, desktop or mobile), or go to [chatgpt.com/plugins](https://chatgpt.com/plugins).
+2. Search for **kordoc**, select it and choose **Install plugin**.
+3. Attach a file, type `@kordoc`, pick the plugin and say what you need. You can also pick it from **+** or **Plugins** in the message box.
+
+| Task | Example request |
+| --- | --- |
+| Read a Korean file | `@kordoc Convert this HWP file to Markdown` |
+| Write an official document | `@kordoc Turn this draft into an HWPX report` |
+| Fill in a form | `@kordoc Fill in the blanks of this application form. Applicant: Hong Gildong, date: 2026-12-25` |
+| Change wording | `@kordoc Replace "접수 마감" with "신청 마감" in this document and keep the formatting` |
+
+The plugin runs the kordoc CLI in ChatGPT's code environment (Node.js 20+; the first run downloads the package from npm). Documents are processed there and are not sent to the developer. Whether you can install it depends on your plan, region and workspace settings ([OpenAI help](https://help.openai.com/en/articles/20001256-plugins-in-chatgpt)).
+
 ### Agent skills
 
 The Codex listing is [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json).
 
-Codex includes the skill and local MCP server. The [Claude directory](https://claude.ai/customize/plugins/id/23a6b941-e118-4efc-8a7a-1e226272277a) and Claude Code ship the skill. To add the optional MCP server, run `npx -y kordoc@latest setup` in your terminal.
+Codex includes the skill and local MCP server. The [Claude directory](https://claude.ai/customize/plugins/id/23a6b941-e118-4efc-8a7a-1e226272277a%40anthropic-plugin-directory) and Claude Code ship the skill. See the [Claude skill guide](plugins/kordoc/README.md) for requirements and examples.
 
 ```sh
 codex plugin marketplace add chrisryugj/kordoc
@@ -124,37 +142,38 @@ Extract Markdown for format-preserving patches with `--keep-layout-tables`. Unsu
 
 ## Validation
 
-Results use fixed corpora and reference criteria. Measured on: default 4.22.14 (2026-10-19) · render layout and statute annexes 4.24.24 (2026-10-30) · HWP → HWPX conversion 4.24.29 (2026-10-31) · OCR 4.24.32 (2026-11-01) · PDF tables 4.24.35 (2026-11-01) · PDF text and opendataloader-bench defaults and OCR on 4.24.50 (2026-11-07) · KoOCR-Bench 4.24.68.
+Results use fixed corpora and reference criteria. Measured with the 4.26.29 code (2026-12-29). The HWPX render layout row dates from 4.26.11 (2026-12-24) and the 80 documents checked side by side in Hangul from 4.24.29 (2026-10-31).
 
 | Target | Population | Result |
 | --- | --- | --- |
 | HWPX | 2,424 documents · 10,344 tables | Table structure match **10,344/10,344 · 100%** |
 | HWP 5.x ↔ HWPX | 1,130 pairs · 4,314 tables | Paired-document table structure match **100%** |
-| HWP 5.x → HWPX conversion | 264 pairs saved by Hangul (232 compared attribute by attribute) | Attribute match **99.21%** · exact **69/232** · text **264/264** · 80 documents checked side by side in Hangul |
-| PDF text | 744 pairs | Character recall **99.887%** · precision **99.685%** · reading order **99.398%** · word-boundary F1 **99.131%** |
-| PDF tables | 708 pairs · 2,331 tables | Detection **99.83%** · structure match **98.24%** · cell F1 **0.9919** |
-| HWPX reflow | 25,187 multiline paragraphs (12 folders) | All line starts match **24,941/25,187 · 99.02%** |
+| HWP 5.x → HWPX conversion | 264 pairs saved by Hangul (232 compared attribute by attribute) | Attribute match **99.21%** · exact **70/232** · text **264/264** · 80 documents checked side by side in Hangul |
+| PDF text | 745 pairs | Character recall **99.902%** · precision **99.691%** · reading order **99.537%** · word-boundary F1 **99.374%** |
+| PDF tables | 709 pairs · 2,334 tables | Detection **99.79%** · structure match **98.71%** · cell F1 **0.9941** |
+| HWPX reflow | 25,187 multiline paragraphs (12 folders) | All line starts match **24,971/25,187 · 99.14%** |
 | Nested PDF tables (text layer) | 29 documents · 101 tables | Structure and cell content **101/101 · 100%** |
 | Statute annexes | 272 documents · 346 tables | HWP **346/346**, PDF **343/346 · 99.13%** |
-| All PDFs | 1,729 scored out of 1,911 documents | Text coverage **99.80%** |
-| OCR | 53 documents · 102 pages · 65 tables | CER **0.0237** · character recall **99.33%** · table structure **33/65** |
-| KoOCR-Bench v2.0c (external) | public 877 pages (tables, text, handwriting, order) | total **0.906** by default · tables **0.916** · handwriting **0.921** · order **0.914** · heading recall 0.930 |
-| opendataloader-bench | 200 PDF documents | Overall **0.965** with defaults · **0.967** with `ocr: true` · 0.939 with OCR off (4.22.14) |
-| HWPX render layout | 1,565 Hancom PDF pairs (1,508 with matching page counts) · 111,480 text runs · 4,300 images | Text position (±1.5pt) **106,904 · 95.9%** · image position (±2pt) **4,213 · 98.0%** |
+| All PDFs | 1,729 scored out of 1,911 documents | Text coverage **99.82%** |
+| OCR | 53 documents · 102 pages · 65 tables | CER **0.0184** · character recall **99.49%** · table structure **34/65** |
+| KoOCR-Bench v2.0c (external) | public 877 pages (tables, text, handwriting, order) | total **0.911** by default · tables **0.922** · text **0.868** · handwriting **0.922** · order **0.922** · heading recall 0.930 |
+| opendataloader-bench | 200 PDF documents | Overall **0.966** with defaults · **0.967** with `ocr: true` · 0.940 with OCR off |
+| HWPX render layout | 1,565 Hancom PDF pairs (1,519 with matching page counts) · 128,486 text runs · 5,227 images | Text position (±1.5pt) **123,814 · 96.4%** · image position (±2pt) **5,108 · 97.7%** |
 
 Table structure, cell content and visual fidelity are separate metrics. The nested-table 100% applies only to these 101 tables, not all PDF parsing or page layout. See [benchmark details](docs/benchmarks-en.md) for scope, exclusions, per-option scores and reproduction.
 
 ## Recent updates
 
-Latest release: **[4.26.9](https://github.com/chrisryugj/kordoc/releases/tag/v4.26.9)** · 2026-12-23
+Latest release: **[4.26.30](https://github.com/chrisryugj/kordoc/releases/tag/v4.26.30)** · 2026-12-29
 
 | Version | What changed | Measured change |
 | --- | --- | --- |
-| 4.26.9 | **`patch` now edits text in paragraphs and cells that contain equations.** Before, one equation in a paragraph blocked every edit to the text around it. In HWP 5.x files, paragraphs with overlapped characters (circled numbers) or highlighted ranges can be edited too. HWP files whose sections were merged by tracked changes no longer return their text several times, and floating tables no longer overlap the table or text before them in rendered pages. Memory no longer grows with the page count when a large picture appears on every page | Edits applied on lines with equations: HWPX (24 documents) 7 → **184**, HWP (29 documents) 19 → **336**; words within 1pt of the Hancom PDF 88.10 → **88.74%**; documents with the same page count 4,562 → **4,566** |
-| 4.26.8 | **Rendered HWP and HWPX pages are now much closer to the PDFs saved by Hancom Office.** Equations are typeset with fractions, scripts and matrices, and EMF pictures, notes inside table cells, check boxes and buttons are drawn. Tables that cross a page break at the same line as in Hancom, and characters use the real widths of each font. Text of push buttons and combo boxes no longer goes missing, and guide text of unfilled click-here fields is no longer returned as a value. Links newly typed in `patch` edits become HWPX hyperlinks, and cells after a tracked deleted DOCX cell keep their column | Words within 1pt of the Hancom PDF 75.94 → **88.10%** (4,656 documents), documents with the same page count 4,509 → **4,562**, equation characters within 0.1em (median per document) 36 → **100%** |
-| 4.26.7 | **Text watermarks in PDFs are separated from the body and tables and returned as the first paragraph of their page.** Diagonal marks such as "CONFIDENTIAL" used to split table rows or land in the middle of sentences. Watermarks burned into scans can be lightened with the opt-in options `ocrWatermark` and `pageImages: "watermark-reduced"`. PDFs with thousands of pages whose paragraphs run on from page to page no longer run out of memory | Government PDFs with an added diagonal mark whose result is otherwise unchanged 67 → **149** of 150; peak memory for a 1,500-page PDF 2,474MB → **303MB** |
-| 4.26.6 | **`patch` now writes new text with its Markdown formatting.** Bold words typed into cells with line breaks, headers and empty cells used to go in as plain text, and new plain text used to take over the bold or superscript of the text before it. You can now edit text in table cells that hold pictures and add rows containing text such as `9~10월` or `x<y`. `generate` and `patch` no longer remove the asterisks of masked numbers and names such as `010-****-1234` or `홍**`. On Windows, setting `KORDOC_ROOT` no longer makes every MCP save fail | Bold words silently written as plain text 44 → **0** of 2,214 edits; tables accepting such a row 0 → **2,072** of 2,410; failing tests on Windows 37 → **0** |
-| 4.25.87 | **Upgrade if you use redaction.** Resident numbers, accounts and names that stayed in rosters with a title row or merged cells, in numbers broken across lines inside a cell, in JPEG previews and in document history are now masked, and pages that could not be read are reported as unscanned. PDF no longer joins two amounts from neighbouring cells or drops attachment labels, receipt numbers and number-only lines, HWPX generation keeps leading months, days, years and "(주)", and a damaged HWP that loses body text now warns | 883 number-only lines restored across the corpus PDFs, PNG render failures on HWPX with large pictures 21 of 133 → **0**, engine memory after parsing one PDF 25 times 1,038 → **71 MB** |
+| 4.26.30 | **Markdown to HWPX no longer prints the markers of bold text and links that span two lines, email autolinks or task boxes, and table column alignment is applied** (contributed). Text in parentheses, as in "[추진계획](안)", no longer disappears | Literal `**` left in the body of 1,872 manuscripts, 1,379 → **273** |
+| 4.26.29 | **Scanned text such as "(Ⅱ-1-①)" no longer loses its closing parenthesis, a regression in 4.26.28.** Use this version instead of 4.26.28 for scans | Parentheses next to circled numbers read correctly on 42 pages, 85 → **99** (of 125) |
+| 4.26.28 | **Body lines under a seal stamp no longer go missing in scans, and security notices or print stamps repeated on every page no longer stay in the text.** Headers and footers can also be kept and only marked. Cells named with a parenthetical, such as "성명(법인명)", can now be filled in Markdown and HWPX output too (contributed) | Cells filled by their name without the parenthetical, in 1,944 forms, 369 → **1,172** (of 1,274 names) |
+| 4.26.27 | **Scanned comparison tables and job descriptions come out as tables instead of loose lines, column by column.** Cells with underlined text are no longer split at every line. HWP files with several sections keep the memo text of earlier sections (contributed), and the setup wizard offers Rovo CLI (contributed) | Cells identical to the text layer on 340 pages read as images 4,191 → **4,653** (of 6,120) |
+| 4.26.26 | **HWPX files made from Markdown no longer print link titles, the asterisks around bold links, HTML comments or quote marks as text.** Reference links become links (contributed). Document comparison reports changes in memos (contributed), and more sideways scans are recognized | Links kept from 1,872 Markdown files 4,714 → **5,154**, sideways pages missed 20.4 → **3.7%** |
+| 4.26.25 | **Scanned documents keep the spaces between words, and red seals and side index tabs no longer mix into the body.** Tables on slightly tilted pages keep their header row and merged cells, and PDFs with a hidden OCR layer are read again from the page image with `ocr: true`. Links in PPTX speaker notes are kept (contributed) | Word spacing F1 0.893 → **0.969**, stray fragment lines in five scanned agreements 417 → **30** |
 
 See the [changelog](CHANGELOG.md) for earlier releases and details.
 
@@ -163,11 +182,11 @@ See the [changelog](CHANGELOG.md) for earlier releases and details.
 **How do I convert an HWP or HWPX file to Markdown?**
 Run `npx kordoc document.hwp -o document.md`. It reads the file directly, without Hancom Office. Convert many files at once with `npx kordoc *.hwpx -d ./output`.
 
-**How do I let Claude, Cursor or another AI agent read Korean documents?**
-Run `npx -y kordoc@latest setup` to register the MCP server. The agent can then read, compare and fill HWP, PDF and Excel files from a file path.
+**How do I let ChatGPT, Claude, Cursor or another AI agent read Korean documents?**
+In ChatGPT, [install kordoc](#chatgpt-plugin) from the plugin directory. Use the [KorDoc skill](plugins/kordoc/README.md) in Claude. For Cursor, use the install button above.
 
 **Does it work on an air-gapped network?**
-Yes. `KORDOC_OFFLINE=1` blocks all outbound traffic, and OCR runs on the local CPU with no API key. [Offline deployment](docs/offline-deployment-en.md)
+Yes. `KORDOC_OFFLINE=1` blocks all outbound traffic, and OCR runs on that computer with no API key. [Offline deployment](docs/offline-deployment-en.md)
 
 **Can I use it for RAG indexing?**
 `--format chunks` emits structure chunks with heading breadcrumbs plus standalone table chunks. Use `--table-format gfm` (API: `tableFormat: "gfm"`) for tables without HTML. From Python or Java, use the [Python SDK](sdk/python/README.md) or [Java SDK](sdk/java/README.md).

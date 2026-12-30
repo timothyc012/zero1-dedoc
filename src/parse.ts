@@ -1,5 +1,6 @@
 import { stripScriptTags } from "./script-tags.js"
 import { toPlainMarkdown } from "./plain-markdown.js"
+import { joinSpacedLabels } from "./spaced-labels.js"
 import { parsePageRange, pageRangeError } from "./page-range.js"
 import { toHtmlTables } from "./html-tables.js"
 import { htmlCellLinks } from "./html-cell-links.js"
@@ -15,6 +16,7 @@ import { parseXlsxDocument } from "./xlsx/parser.js"
 import { parseXlsDocument } from "./xls/parser.js"
 import { parsePptDocument } from "./ppt/parser.js"
 import { parseDocxDocument } from "./docx/parser.js"
+import { splitPagedBlocks } from "./docx/page-breaks.js"
 import { OdtCorruptError, parseOdtDocument } from "./odt/parser.js"
 import { parsePptxDocument } from "./pptx/parser.js"
 import { parseHwpmlDocument } from "./hwpml/parser.js"
@@ -59,16 +61,31 @@ export async function parseWithoutPages(input: string | ArrayBuffer | Buffer, op
   return parseWith(input, options, false)
 }
 
+function requestOptions(options: ParseOptions, inputPath?: string): ParseOptions {
+  const { pages, onProgress, filePath, ...rest } = options
+  const opts: ParseOptions = {
+    ...rest,
+    filePath: filePath || inputPath,
+    pages: Array.isArray(pages) ? [...pages] : pages,
+    onProgress: onProgress?.bind(options),
+  }
+  // 클래스 getter는 비공개 필드를 읽을 수 있도록 원래 객체에서 호출한다.
+  for (let source = options; source && source !== Object.prototype; source = Object.getPrototypeOf(source)) {
+    for (const key of Object.getOwnPropertyNames(source)) {
+      if (key in opts) continue
+      Object.defineProperty(opts, key, { get: () => Reflect.get(options, key) })
+    }
+  }
+  return opts
+}
+
 async function parseWith(input: string | ArrayBuffer | Buffer, options: ParseOptions | undefined, withPages: boolean): Promise<ParseResult> {
   // 취소 신호: 읽기 전, 파서 안 쪽·구역·시트 사이(abortable), 파서가 끝난 뒤에 본다
   options?.signal?.throwIfAborted()
-  let buffer: ArrayBuffer
-  // 파일 경로 입력 시 filePath를 options에 자동 설정 (DRM COM fallback에 필요)
-  const opts = typeof input === "string" && !options?.filePath
-    ? { ...options, filePath: input }
-    : options
+  const opts = requestOptions(options ?? {}, typeof input === "string" ? input : undefined)
   const optionError = rejectedOptions(opts)
   if (optionError) return { success: false, fileType: "unknown", error: optionError }
+  let buffer: ArrayBuffer
   if (typeof input === "string") {
     try {
       // 일반 파일만, 500MB 상한(CLI·MCP·워커와 같은 공용 함수). /dev/zero·FIFO 를 끝없이 읽었다
@@ -77,7 +94,7 @@ async function parseWith(input: string | ArrayBuffer | Buffer, options: ParseOpt
     } catch (err) {
       const msg = err instanceof Error && "code" in err && (err as NodeJS.ErrnoException).code === "ENOENT"
         ? `파일을 찾을 수 없습니다: ${input}`
-        : err instanceof KordocError ? `파일 읽기 실패: ${input} (${err.message})` : `파일 읽기 실패: ${input}`
+        : `파일 읽기 실패: ${input} (${sanitizeError(err)})`
       return { success: false, fileType: "unknown", error: msg, code: classifyError(err) }
     }
   } else if (Buffer.isBuffer(input)) {
@@ -106,13 +123,26 @@ async function parseWith(input: string | ArrayBuffer | Buffer, options: ParseOpt
     else if ((result.fileType === "hwp" || result.fileType === "hwpx") && (result.metadata?.pageMode === "layout" || result.metadata?.pageMode === "reflow")) attachRowPages(result.blocks, "layout", result.warnings)
   }
   let out = result
-  // 문서 쪽과 겹치지 않는 쪽 범위("abc"·"99") — 빈 결과를 조용히 성공으로 내던 것을 경고로 알린다
-  if (result.success && opts?.pages && result.pageCount && parsePageRange(opts.pages, result.pageCount).size === 0) {
+  const selectedPages = result.success && opts.pages && result.pageCount
+    ? parsePageRange(opts.pages, result.pageCount)
+    : undefined
+  if (result.success && selectedPages?.size === 0) {
     out = { ...result, warnings: [...(result.warnings ?? []), { code: "PARTIAL_PARSE", message: `요청한 쪽 범위(${opts.pages})가 문서 쪽(1~${result.pageCount})과 겹치지 않습니다` }] }
   }
   if (withPages && out.success && !out.pages) {
     const hwpPageMode = format === "hwp" || format === "hwpx" ? out.metadata?.pageMode : undefined
-    const pages = projectPages(out.blocks, opts, hwpPageMode)
+    // DOCX(zip 이라 format 은 "hwpx")는 쪽을 넘는 문단도 쪽마다 가른다. 표는 projectPages 가 HWP·HWPX 와 같이 가른다
+    let pages: ParseSuccess["pages"]
+    try {
+      const split = out.fileType === "docx" ? splitPagedBlocks(out.blocks, out.warnings ?? [], bs => finishMarkdown(blocksToMarkdown(bs, { tableFormat: opts.tableFormat }), opts)) : undefined
+      pages = projectPages(split?.blocks ?? out.blocks, opts, hwpPageMode, selectedPages)
+      if (split && pages) out = { ...out, warnings: split.warnings.length ? split.warnings : undefined }
+    } catch (err) {
+      if (out.fileType !== "docx") throw err
+      // 가르기가 실패해도 문서 변환은 살린다: 문단·표를 시작 쪽에 둔 채 쪽을 낸다
+      pages = projectPages(out.blocks, opts, undefined, selectedPages)
+      out = { ...out, warnings: [...(out.warnings ?? []), { code: "PAGE_BOUNDARY_APPROXIMATE", message: "DOCX 쪽을 넘는 표나 문단을 가르지 못해 시작 쪽에 표시했습니다. 이어지는 쪽도 원본에서 확인하세요." }] }
+    }
     if (pages) out = { ...out, pages }
   }
   if (out.success && out.fileType === "hwp" && opts?.inlineImages && out.images?.length && out.pages) {
@@ -123,19 +153,20 @@ async function parseWith(input: string | ArrayBuffer | Buffer, options: ParseOpt
       out = { ...out, warnings: [...(out.warnings ?? []), { code: "SKIPPED_IMAGE", message: "쪽별 마크다운에 그림을 넣지 못해 원본 파일 참조를 유지했습니다" }] }
     }
   }
-  // plain: 그림 자리 표시·링크 URL·밑줄/굵게 표기를 걷은 글 위주 Markdown (블록 IR 은 그대로)
-  if (out.success && opts?.plain) {
-    out = { ...out, markdown: toPlainMarkdown(out.markdown), ...(out.pages ? { pages: out.pages.map(p => ({ ...p, markdown: toPlainMarkdown(p.markdown) })) } : {}) }
-  }
-  // htmlTables: 모든 표를 태그마다 한 줄씩 들여쓴 HTML 로 (파이프 표 포함)
-  if (out.success && opts?.htmlTables) {
-    out = { ...out, markdown: toHtmlTables(out.markdown), ...(out.pages ? { pages: out.pages.map(p => ({ ...p, markdown: toHtmlTables(p.markdown) })) } : {}) }
-  }
-  // htmlCellLinks: HTML 표 셀의 링크를 <a href> 로 (htmlTables 로 HTML 이 된 표 포함)
-  if (out.success && opts?.htmlCellLinks) {
-    out = { ...out, markdown: htmlCellLinks(out.markdown), ...(out.pages ? { pages: out.pages.map(p => ({ ...p, markdown: htmlCellLinks(p.markdown) })) } : {}) }
-  }
+  if (out.success) out = { ...out, markdown: finishMarkdown(out.markdown, opts), ...(out.pages ? { pages: out.pages.map(p => ({ ...p, markdown: finishMarkdown(p.markdown, opts) })) } : {}) }
   return out
+}
+
+/** 마크다운에 거는 후처리 옵션. 문서와 쪽마다 같은 순서로 건다 (블록 IR 은 그대로) */
+function finishMarkdown(md: string, opts: ParseOptions): string {
+  // plain: 그림 자리 표시·링크 URL·밑줄/굵게 표기를 걷은 글 위주 Markdown
+  if (opts.plain) md = toPlainMarkdown(md)
+  // joinSpacedLabels: 폭을 맞추려고 띄어 친 이름표("성 명"·"○ 사 업 비 :")를 붙인다 (모든 형식이 같은 함수)
+  if (opts.joinSpacedLabels) md = joinSpacedLabels(md)
+  // htmlTables: 모든 표를 태그마다 한 줄씩 들여쓴 HTML 로 (파이프 표 포함)
+  if (opts.htmlTables) md = toHtmlTables(md)
+  // htmlCellLinks: HTML 표 셀의 링크를 <a href> 로 (htmlTables 로 HTML 이 된 표 포함)
+  return opts.htmlCellLinks ? htmlCellLinks(md) : md
 }
 
 /** 함께 쓸 수 없거나 값이 틀린 옵션: parse() 와 형식별 함수(parseHwpx 등)가 같은 규칙으로 거절한다 */
@@ -180,6 +211,7 @@ function dropImageBytes(blocks: IRBlock[] | undefined, depth = 0): void {
 /** HWP·XLS·PPT 스트림이 없는 OLE2 문서의 오류 문구 */
 const OTHER_OLE2: Partial<Record<ReturnType<typeof inspectOle2Format>, string>> = {
   doc: "Word 97-2003 문서(.doc)는 지원하지 않습니다. Word 등에서 .docx 로 저장한 뒤 다시 시도하세요.",
+  "encrypted-ooxml": "암호로 보호된 Office 문서(DOCX·XLSX·PPTX)입니다. 원래 프로그램에서 암호를 풀어 저장한 뒤 다시 시도하세요.",
   "other-ole2": "HWP 5.x·XLS·PowerPoint 스트림이 없는 OLE2 복합 문서라 지원하지 않습니다. 한컴오피스 등에서 HWP·HWPX·PDF 로 저장한 뒤 다시 시도하세요.",
 }
 
@@ -198,6 +230,9 @@ async function dispatch(
       if (zipFormat === "unsupported-odf") {
         return { success: false, fileType: "unknown", error: "지원하지 않는 OpenDocument 문서 형식입니다.", code: "UNSUPPORTED_FORMAT" }
       }
+      if (zipFormat === "unsupported-ooxml") {
+        return { success: false, fileType: "unknown", error: "지원하지 않는 Office 문서 형식입니다(XLSB 등). DOCX·XLSX·PPTX 로 저장한 뒤 다시 시도하세요.", code: "UNSUPPORTED_FORMAT" }
+      }
       // unknown은 손상 ZIP·비표준 섹션 경로의 HWPX 복구를 위해 기존 파서로 전달
       return parseHwpx(buffer, opts)
     }
@@ -208,7 +243,7 @@ async function dispatch(
       if (ole2Format === "xls") return parseXls(buffer, opts)
       if (ole2Format === "ppt") return parsePpt(buffer, opts)
       const other = OTHER_OLE2[ole2Format]
-      if (other) return { success: false, fileType: "unknown", error: other, code: "UNSUPPORTED_FORMAT" }
+      if (other) return { success: false, fileType: "unknown", error: other, code: ole2Format === "encrypted-ooxml" ? "ENCRYPTED" : "UNSUPPORTED_FORMAT" }
       return parseHwp(buffer, opts)
     }
     case "hwp3":
@@ -282,10 +317,15 @@ function blocksMarkdown(blocks: IRBlock[], options: ParseOptions | undefined, im
   try { return inlineImagesIntoMarkdown(md, images, { compress: true, budget }) } catch { return md /* 파서 경로와 같이 원본 참조로 둔다 */ }
 }
 
-/** 쪽별 마크다운(#68): HWP·HWPX 조판 쪽에서는 표를 행이 놓인 쪽마다 갈라 싣는다(#369). */
-function projectPages(blocks: IRBlock[], options: ParseOptions | undefined, hwpPageMode: DocumentMetadata["pageMode"]) {
+/** 쪽별 마크다운(#68): HWP·HWPX·DOCX 조판 쪽에서는 표를 행이 놓인 쪽마다 갈라 싣는다(#369). */
+function projectPages(
+  blocks: IRBlock[],
+  options: ParseOptions | undefined,
+  hwpPageMode: DocumentMetadata["pageMode"],
+  selectedPages?: ReadonlySet<number>,
+) {
   const paged = hwpPageMode === "layout" || hwpPageMode === "reflow" ? splitRowPagedTables(blocks) : blocks
-  return blocksToPages(paged, bs => blocksToMarkdown(bs, { tableFormat: options?.tableFormat }))
+  return blocksToPages(paged, bs => blocksToMarkdown(bs, { tableFormat: options?.tableFormat }), selectedPages)
 }
 
 async function withHwpImages(
@@ -560,8 +600,9 @@ export async function parsePdf(buffer: ArrayBuffer, options?: ParseOptions): Pro
   }
   try {
     const { markdown, blocks, metadata, outline, warnings, isImageBased, pageQuality, qualitySummary, images, pages, ocrLines, pageImages } = await parsePdfDocument(buffer, options)
-    // 첨자 표기 — PDF 는 기하 추정이라 기본 끔(scriptTags: true 로 켠다)
-    return scriptsOff({ success: true, fileType: "pdf", markdown, blocks, metadata, outline, warnings, isImageBased, pageQuality, qualitySummary, images, pages, pageCount: metadata?.pageCount, ...(ocrLines ? { ocrLines } : {}), ...(pageImages ? { pageImages } : {}) }, options?.scriptTags !== true)
+    // 첨자 표기: PDF 는 기하 추정이라 기본 끔(scriptTags: true 로 켠다). 끈 채로도 걷으면 옆의 수가 다른 값이 되는 첨자는 남긴다
+    const parsed: ParseSuccess = { success: true, fileType: "pdf", markdown, blocks, metadata, outline, warnings, isImageBased, pageQuality, qualitySummary, images, pages, pageCount: metadata?.pageCount, ...(ocrLines ? { ocrLines } : {}), ...(pageImages ? { pageImages } : {}) }
+    return options?.scriptTags === true ? parsed : stripScriptTags(parsed, options?.scriptTags === undefined)
   } catch (err) {
     const isImageBased = err instanceof Error && "isImageBased" in err ? true : undefined
     return { success: false, fileType: "pdf", error: sanitizeError(err), code: classifyError(err), isImageBased }

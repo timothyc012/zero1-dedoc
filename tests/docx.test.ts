@@ -290,6 +290,38 @@ describe("DOCX 파서", () => {
     assert.ok(result.markdown.includes("|"))
   })
 
+  it("머리 행 반복(w:tblHeader) 행의 칸은 머리 칸이다", async () => {
+    // 셋째 행은 표시를 껐고, 넷째 행은 첫 행부터 이어지지 않아 Word 가 되풀이하지 않는다
+    const row = (cells: string[], trPr = ""): string =>
+      `<w:tr>${trPr}${cells.map(text => `<w:tc><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`).join("")}</w:tr>`
+    const repeat = "<w:trPr><w:tblHeader/></w:trPr>"
+    const buffer = await createDocx(`<w:tbl>
+      ${row(["구분", "값"], repeat)}
+      ${row(["단위", "원"], repeat)}
+      ${row(["가", "1"], '<w:trPr><w:tblHeader w:val="0"/></w:trPr>')}
+      ${row(["나", "2"], repeat)}
+    </w:tbl>`)
+    const result = await parse(buffer, { tableFormat: "gfm" })
+    assert.equal(result.success, true)
+    if (!result.success) return
+    const table = result.blocks.find(b => b.type === "table")!.table!
+    assert.deepEqual(table.cells.map(cells => cells.map(cell => !!cell.isHeader)), [[true, true], [true, true], [false, false], [false, false]])
+    assert.ok(result.markdown.includes('<!-- <table id="t1" header_rows="2" /> -->\n| 구분 | 값 |'), result.markdown)
+  })
+
+  it("머리 행의 칸이 다음 행까지 세로 병합돼도 표시한 행만 머리 행이다", async () => {
+    const tc = (text: string, pr = ""): string => `<w:tc>${pr ? `<w:tcPr>${pr}</w:tcPr>` : ""}<w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`
+    const buffer = await createDocx(`<w:tbl>
+      <w:tr><w:trPr><w:tblHeader/></w:trPr>${tc("구분", '<w:vMerge w:val="restart"/>')}${tc("값")}</w:tr>
+      <w:tr>${tc("", "<w:vMerge/>")}${tc("1")}</w:tr>
+      <w:tr>${tc("나")}${tc("2")}</w:tr>
+    </w:tbl>`)
+    const result = await parse(buffer, { tableFormat: "gfm" })
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.equal(result.markdown.includes("header_rows"), false, result.markdown)
+  })
+
   it("테이블 셀 병합 (gridSpan)", async () => {
     const buffer = await createDocx(`
       <w:tbl>
@@ -575,6 +607,31 @@ describe("DOCX 하이퍼링크 (손실 수정)", () => {
     assert.equal(result.success, true)
     if (!result.success) return
     assert.ok(result.markdown.includes("[필드링크](https://example.com/field)"), `markdown: ${result.markdown}`)
+  })
+
+  it("필드코드 HYPERLINK 의 따옴표 없는 주소·책갈피 → [text](url)", async () => {
+    const shown = async (instr: string) => {
+      const code = instr.replace(/&/g, "&amp;").replace(/"/g, "&quot;")
+      const run = (xml: string) => `<w:r>${xml}</w:r>`
+      const complex = run(`<w:fldChar w:fldCharType="begin"/>`) + run(`<w:instrText xml:space="preserve"> ${code} </w:instrText>`)
+        + run(`<w:fldChar w:fldCharType="separate"/>`) + run("<w:t>링크</w:t>") + run(`<w:fldChar w:fldCharType="end"/>`)
+      const simple = `<w:fldSimple w:instr=" ${code} ">${run("<w:t>링크</w:t>")}</w:fldSimple>`
+      const result = await parse(await createDocx(`<w:p>${complex}</w:p><w:p>${simple}</w:p>`))
+      assert.ok(result.success)
+      const [a, b] = result.markdown.trim().split("\n\n")
+      assert.equal(a, b, instr)
+      return a
+    }
+    assert.equal(await shown(`HYPERLINK http://www.example.com/`), "[링크](http://www.example.com/)")
+    assert.equal(await shown(`HYPERLINK https://example.com/a?b=1&c=2 \\o "도움말 글"`), "[링크](https://example.com/a?b=1&c=2)")
+    // 종전엔 바깥 주소를 잃고 이 문서 안 책갈피(#sec)로 가는 링크가 됐다
+    assert.equal(await shown(`HYPERLINK https://example.com/page \\l "sec"`), "[링크](https://example.com/page#sec)")
+    assert.equal(await shown(`HYPERLINK "https://example.com/page" \\l sec`), "[링크](https://example.com/page#sec)")
+    assert.equal(await shown(`HYPERLINK \\l _Toc1 \\h`), "[링크](#_Toc1)")
+    // 스위치와 따옴표 안 글은 주소·책갈피가 아니다
+    assert.equal(await shown(`HYPERLINK \\t _blank`), "링크")
+    assert.equal(await shown(`HYPERLINK "https://example.com/" \\o "앞 \\l 뒤"`), "[링크](https://example.com/)")
+    assert.equal(await shown(`HYPERLINK javascript:alert(1)`), "링크")
   })
 
   it("내부 앵커 하이퍼링크(w:anchor) → [text](#anchor)", async () => {

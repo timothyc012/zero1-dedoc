@@ -21,10 +21,10 @@
 
 // 본문 마크다운만 쓴다: 쪽별 마크다운은 짓지 않는다 (markdown 은 parse 와 같다)
 import { parseWithoutPages as parse } from "./parse.js"
-import { detectFormat, detectZipFormat, detectOle2Format } from "./detect.js"
+import { detectPreciseFormat } from "./detect.js"
 import { redactMarkdown, normalizeForDetect, mdMarkerRanges, DEFAULT_REDACT_RULES, type RedactHit, type RedactOptions, type RedactRule } from "./redact.js"
 import { sharedPiiModel, type PiiModel, type PiiModelOptions } from "./redact-model.js"
-import { literalsFromMarkdown, findLiterals, type Literal, type ScrubCtx, type RedactFileHit } from "./redact-scrub.js"
+import { literalsFromMarkdown, addLiterals, type Literal, type ScrubCtx, type RedactFileHit } from "./redact-scrub.js"
 import { crossCellPii, brokenPii } from "./redact-cells.js"
 import { markdownTableRows } from "./redact-table.js"
 import { scrubHwpx, type KnownEntryText } from "./redact-hwpx.js"
@@ -88,14 +88,6 @@ function withModelRules(rules: readonly RedactRule[], on: boolean): readonly Red
   return out
 }
 
-/** 세분화 포맷 판정 — ZIP·OLE 내부 구조까지 (PPTX·XLS 를 hwpx·hwp 로 오인하지 않게) */
-async function preciseFormat(buffer: ArrayBuffer): Promise<string> {
-  let format: string = detectFormat(buffer)
-  if (format === "hwpx") { const z = await detectZipFormat(buffer); if (z !== "unknown") format = z }
-  else if (format === "hwp") { const o = detectOle2Format(buffer); if (o !== "unknown") format = o }
-  return format
-}
-
 /**
  * 문서 한 건을 마스킹한다. HWPX/HWP 는 원본 서식 그대로 같은 길이 글자 치환한 파일 바이트를,
  * 그 외 포맷은 마스킹된 마크다운만 돌려준다 (원본 파일은 수정하지 않음 — warnings 에 명시).
@@ -106,7 +98,7 @@ export async function redactDocument(input: ArrayBuffer | Uint8Array, options?: 
   const model = await resolveModel(options?.model)
   const rules = withModelRules(options?.rules ?? DEFAULT_REDACT_RULES, !!model)
   const maskChar = options?.maskChar ?? "●"
-  const format = await preciseFormat(buffer)
+  const format = await detectPreciseFormat(buffer)
 
   const parsed = await parse(buffer, { reflowPages: false, ...(options?.filePath ? { filePath: options.filePath } : {}) })
   // KordocError 라야 MCP·CLI 가 까닭(암호 HWP·HWP3 안내 등)을 그대로 보인다(일반 Error 는 "문서 처리 중 오류" 로 뭉개졌다)
@@ -119,15 +111,16 @@ export async function redactDocument(input: ArrayBuffer | Uint8Array, options?: 
   const keep = redactKeepMatcher(options?.keep)
   const md = redactMarkdown(parsed.markdown, { rules, maskChar, modelSpans, keep: options?.keep })
   const mdCtx: ScrubCtx = { rules, maskChar, literals: literalsFromMarkdown(parsed.markdown, md.hits), ...(keep ? { keep, keepList: options!.keep } : {}) }
-  const lit = maskLiterals(md.text, mdCtx)
-  const split = maskSplitRows(lit.text, mdCtx)
-  const extra = splitLiterals(lit.text, split.hits, mdCtx.literals)
-  let ctx: ScrubCtx = extra.length ? { ...mdCtx, literals: [...mdCtx.literals, ...extra] } : mdCtx
-  const more = extra.length ? maskLiterals(split.text, { ...mdCtx, literals: extra }) : { text: split.text, hits: [] }
-  const base = {
-    format, markdown: more.text, markdownHits: [...md.hits, ...lit.hits, ...split.hits, ...more.hits].sort((a, b) => a.index - b.index),
-    ...(keep ? { kept: md.kept ?? 0 } : {}),
+  const body = (c: ScrubCtx) => {
+    const lit = maskLiterals(parsed.markdown, md.hits, c)
+    const split = maskSplitRows(lit.text, c)
+    const extra = splitLiterals(lit.text, split.hits, c.literals)
+    const more = maskLiterals(split.text, [], { ...c, literals: extra })
+    return { extra, markdown: more.text, markdownHits: [...lit.hits, ...split.hits, ...more.hits].sort((a, b) => a.index - b.index) }
   }
+  const { extra, ...first } = body(mdCtx)
+  let ctx: ScrubCtx = extra.length ? { ...mdCtx, literals: [...mdCtx.literals, ...extra] } : mdCtx
+  const base = { format, ...first, ...(keep ? { kept: md.kept ?? 0 } : {}) }
 
   if (format === "hwpx" || format === "hwp") {
     // HWPX 는 가리기가 결과 XML 글을 적어 두고 재검사가 그 글을 쓴다 (같은 엔트리를 다시 풀고 읽지 않게)
@@ -136,25 +129,18 @@ export async function redactDocument(input: ArrayBuffer | Uint8Array, options?: 
     const found = new Map<string, Literal>()
     ctx = { ...ctx, found } // 가리기·재검사가 같은 맥락을 쓴다 (짧은 글 탐지 기억이 맥락마다 따로라서)
     let r = await scrub(bytes, "mask")
-    // 파일 안에서만 찾은 값(머리말·미리보기 글처럼 이름표가 그 자리에만 있는 번호)도 리터럴로 더해 다시 본다: 미리보기만 가리고 같은
-    // 값이 든 본문 칸은 그대로 두면서 잔존 0 으로 끝나던 것
+    // 파일 안에서만 찾은 값(머리말·미리보기 글처럼 이름표가 그 자리에만 있는 번호, 문단 안에서 줄이 갈린 주소)도 리터럴로 더해 원본부터 다시 가린다:
+    // 미리보기만 가리고 같은 값이 든 본문 칸은 그대로 두면서 잔존 0 으로 끝나던 것. 한 번 가린 글에서는 그 값의 앞부분이 이미 가려져 나머지를 못 찾는다
     const known = new Set(ctx.literals.map((l) => l.norm))
     const fresh = [...found.values()].filter((l) => !known.has(l.norm))
-    if (fresh.length > 0) ctx = { ...ctx, literals: [...ctx.literals, ...fresh] }
+    if (fresh.length > 0) {
+      ctx = { ...ctx, literals: [...ctx.literals, ...fresh] }
+      r = await scrub(bytes, "mask")
+      const { markdown, markdownHits } = body({ ...mdCtx, literals: [...mdCtx.literals, ...fresh] })
+      Object.assign(base, { markdown, markdownHits })
+    }
     // 마스킹 결과를 같은 탐지기로 다시 훑는다 — 손대지 못한 파트가 있으면 여기서 드러난다
-    let check = await scrub(r.data, "check")
-    if (fresh.length > 0 && check.hits.length > 0) {
-      const again = await scrub(r.data, "mask")
-      if (again.hits.length > 0) {
-        r = { ...again, hits: [...r.hits, ...again.hits], warnings: [...new Set([...r.warnings, ...again.warnings])], unscanned: [...new Set([...r.unscanned, ...again.unscanned])] }
-        check = await scrub(r.data, "check")
-      }
-    }
-    const spread = maskLiterals(base.markdown, { ...ctx, literals: fresh })
-    if (spread.hits.length > 0) {
-      base.markdown = spread.text
-      base.markdownHits = [...base.markdownHits, ...spread.hits].sort((a, b) => a.index - b.index)
-    }
+    const check = await scrub(r.data, "check")
     const residual = [...check.hits]
     const unscanned = [...r.unscanned]
     // 파서 경로 교차 검증 — 결과 파일을 다시 읽은 본문. 바뀐 게 없으면 원본 본문 그대로라 다시 읽지
@@ -187,7 +173,7 @@ export async function redactDocument(input: ArrayBuffer | Uint8Array, options?: 
   const read = parserGaps(parsed.warnings ?? [], format)
   warnings.push(...read.warnings)
   if (format === "pdf") warnings.push("PDF 를 공개하려면 PDF 편집기의 가림(redaction) 기능으로 텍스트를 실제로 지우거나, 마스킹된 마크다운으로 새 문서를 만드세요.")
-  return { ...base, changed: false, fileHits: [], residual: markdownLeftovers(more.text, ctx), unscanned: read.unscanned, warnings }
+  return { ...base, changed: false, fileHits: [], residual: markdownLeftovers(base.markdown, ctx), unscanned: read.unscanned, warnings }
 }
 
 /** 글을 빠뜨리지 않는 파서 알림 (그림 추출 안 함, 같은 파트 다시 안 읽음, 격자 밖 글을 합침 등) */
@@ -203,11 +189,11 @@ function parserGaps(list: readonly ParseWarning[], format: string): { unscanned:
   for (const w of list) {
     const gap = w.code === "NEEDS_OCR" || w.code === "OCR_FAILED" || w.code === "UNSUPPORTED_ELEMENT"
       || ((w.code === "PARTIAL_PARSE" || w.code === "TRUNCATED_TABLE") && !NO_TEXT_LOST_RE.test(w.message))
-    if (!gap && w.code !== "SKIPPED_IMAGE" && w.code !== "HIDDEN_TEXT_FILTERED" && w.code !== "PARTIAL_PARSE" && w.code !== "MALFORMED_XML") continue
+    if (!gap && w.code !== "SKIPPED_IMAGE" && w.code !== "HIDDEN_TEXT_FILTERED" && w.code !== "PARTIAL_PARSE" && w.code !== "MALFORMED_XML" && w.code !== "SCAN_TEXT_LAYER") continue
     if (w.code === "NEEDS_OCR") ocr = true
     // 다시 파싱하라는 안내(ocr: true·charts)는 가리기에 없는 옵션이라 뺀다
     const text = w.code === "NEEDS_OCR" ? `글자를 읽지 못한 쪽: ${w.message.split(/: (?:OCR|텍스트 레이어)/)[0]}`
-      : w.message.replace(/ \(\d+쪽[^)]*charts[^)]*\)$/, "").replace(/\(그림\/차트\/도장 내용 누락 가능.*\)/, "(그림 속 글자는 검사하지 못함)")
+      : w.message.replace(/\. ocr: true .*$/, "").replace(/ \(\d+쪽[^)]*charts[^)]*\)$/, "").replace(/\(그림\/차트\/도장 내용 누락 가능.*\)/, "(그림 속 글자는 검사하지 못함)")
     const g = groups.get(text) ?? { gap, pages: [] }
     groups.set(text, g)
     if (w.page !== undefined && (format === "pdf" || format === "pptx") && !g.pages.includes(w.page)) g.pages.push(w.page)
@@ -221,29 +207,25 @@ function parserGaps(list: readonly ParseWarning[], format: string): { unscanned:
 }
 
 /**
- * 본문에서 찾은 값이 문맥 없이 또 나오는 자리까지 마크다운에서 가린다 — 파일 수술의 리터럴과 같은 기준
- * ("| 성명 |" 열에서 찾은 이름이 본문에 맨이름으로 다시 나오는 경우). 이미지 data URI 줄은 건드리지 않는다
+ * 본문에서 찾은 값이 문맥 없이 또 나오는 자리까지 마크다운에서 가린다 — 파일 수술의 리터럴과 같은 기준(addLiterals)
+ * ("| 성명 |" 열에서 찾은 이름이 본문에 맨이름으로 다시 나오는 경우). 이미지 data URI 줄은 건드리지 않는다.
+ * found: 규칙이 찾은 곳(아직 가리지 않은 글, 자리 차례). 돌려주는 hits 는 그것까지 더한 전부
  */
-function maskLiterals(markdown: string, ctx: ScrubCtx): { text: string; hits: RedactHit[] } {
-  if (ctx.literals.length === 0) return { text: markdown, hits: [] }
+function maskLiterals(markdown: string, found: readonly RedactHit[], ctx: ScrubCtx): { text: string; hits: RedactHit[] } {
   const hits: RedactHit[] = []
-  let offset = 0
+  if (found.length === 0 && ctx.literals.length === 0) return { text: markdown, hits }
+  let offset = 0, next = 0
   const lines = markdown.split("\n").map((line) => {
     const at = offset
     offset += line.length + 1
-    if (line.includes("data:image/")) return line
-    const found = findLiterals(normalizeForDetect(line), ctx.literals)
-    if (found.length === 0) return line
+    const own: RedactHit[] = []
+    for (; next < found.length && found[next].index < offset; next++) own.push({ ...found[next], index: found[next].index - at })
     let out = ""
     let cursor = 0
-    for (const { index, lit } of found) {
-      // 남길 글이 덮는 자리의 리터럴은 둔다 (파일 쪽 findPii 와 같은 기준)
-      if (ctx.keep?.(line.slice(index, index + lit.norm.length), line, index)) continue
-      let masked = ""
-      for (let k = 0; k < lit.norm.length; k++) masked += lit.masked[k] !== lit.value[k] ? ctx.maskChar : line[index + k]
-      out += line.slice(cursor, index) + masked
-      cursor = index + lit.norm.length
-      hits.push({ rule: lit.rule, masked, index: at + index, length: lit.norm.length })
+    for (const h of line.includes("data:image/") ? own : addLiterals(line, own, ctx)) {
+      out += line.slice(cursor, h.index) + h.masked
+      cursor = h.index + h.length
+      hits.push({ ...h, index: at + h.index })
     }
     return out + line.slice(cursor)
   })
@@ -255,9 +237,8 @@ function markdownLeftovers(markdown: string, ctx: ScrubCtx): RedactFileHit[] {
   // 남길 글은 본문 탐지와 같이 뺀다
   const out: RedactFileHit[] = redactMarkdown(markdown, { rules: ctx.rules, maskChar: ctx.maskChar, ...(ctx.keepList ? { keep: ctx.keepList } : {}) }).hits
     .map((h) => ({ rule: h.rule, masked: h.masked, part: "(결과 본문 재파싱)", where: "body" as const }))
-  for (const { index, lit } of findLiterals(normalizeForDetect(markdown), ctx.literals)) {
-    if (ctx.keep?.(markdown.slice(index, index + lit.norm.length), markdown, index)) continue
-    if (!out.some((h) => h.masked === lit.masked)) out.push({ rule: lit.rule, masked: lit.masked, part: "(결과 본문 재파싱)", where: "body" })
+  for (const h of maskLiterals(markdown, [], ctx).hits) {
+    if (!out.some((o) => o.masked === h.masked)) out.push({ rule: h.rule, masked: h.masked, part: "(결과 본문 재파싱)", where: "body" })
   }
   for (const h of maskSplitRows(markdown, ctx).hits) out.push({ rule: h.rule, masked: h.masked, part: "(결과 본문 재파싱)", where: "table" })
   return out

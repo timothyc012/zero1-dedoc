@@ -1,7 +1,7 @@
 /** 떠 있는 개체의 기준계와 문단 원점 해석. 그리기 문맥에서 필요한 기하만 받는다. */
 import { findChildByLocalName } from "../hwpx/parser-shared.js"
 import type { RenderStyles } from "./head-styles.js"
-import { ln, elements, num, measureTableHeight, captionExtra, captionOf, type ParaObj, type ParaModel, type Seg, type ExtentMemo } from "./para-model.js"
+import { ln, elements, num, columnAt, columnLeft, columnWidth, measureTableHeight, captionExtra, captionOf, type ParaObj, type ParaModel, type Seg, type ExtentMemo } from "./para-model.js"
 import { maxOf } from "./layout.js"
 
 interface AnchorContext {
@@ -152,20 +152,21 @@ export function linePushedBy(o: ParaObj, lineV: number, paraTop: number | undefi
   const pos = findChildByLocalName(o.el, "pos")
   const vo = (pos?.getAttribute("vertRelTo") ?? "PARA") === "PARA" ? paraVertOffset(pos) : 0
   // 그림의 위·아래 캡션도 개체 몫이다(한컴 저장본: 아래 캡션 그림에 밀린 쪽 첫 줄 39136 = 바깥 위 852 + 그림 35580 + 바깥 아래 852 + 캡션 줄 1000 + 간격 852).
-  // 표는 더하지 않는다: 캡션 달린 표에 더하면 제자리 줄 표를 밀린 줄로 보아 82pt 위로 올렸다(한컴 PDF 는 종전 자리)
+  // 표는 캡션 몫까지 더한 값과 줄이 맞을 때만 더한다(tableCaptionPush)
   const cap = o.tag === "pic" ? captionExtra(o.el) : 0
-  return Math.abs(lineV - (vo + num(om, "top") + o.height + cap + num(om, "bottom")) - paraTop) <= 10 || topCaptionPush(o, lineV, paraTop) > 0
+  return Math.abs(lineV - (vo + num(om, "top") + o.height + cap + num(om, "bottom")) - paraTop) <= 10 || tableCaptionPush(o, lineV, paraTop) > 0
 }
 
 /**
- * 표 위 캡션 몫(캡션 줄 + 간격): 글 없는 문단 줄이 그 몫까지 더해 표에 밀려 저장됐을 때만, 아니면 0. 밀린 줄에서 표 자리를 되짚을 때 뺀다
+ * 표 위·아래 캡션 몫(캡션 줄 + 간격): 글 없는 문단 줄이 그 몫까지 더해 표에 밀려 저장됐을 때만, 아니면 0. 밀린 줄에서 표 자리를 되짚을 때 뺀다
  * (rhwp issue9833 농업 직업교육 보고서 한컴 2020 PDF 291쪽: 쪽 나누기 빈 문단 줄 37636 = 바깥 위 141 + 위 캡션 3100 + 표 34254 + 바깥 아래 141, 표는
- * 쪽 맨 위. 캡션 몫을 빼고 보면 줄 아래에 표를 그려 다음 쪽으로 넘쳤다). 아래 캡션 표는 더하지 않는다(hwpspec 35쪽 표가 82pt 올라갔다)
+ * 쪽 맨 위. 캡션 몫을 빼고 보면 줄 아래에 표를 그려 다음 쪽으로 넘쳤다. 아래 캡션도 같다: issue9817 성남 교통계획 한컴 2020 PDF 9쪽 빈 문단 줄
+ * 65916 = 앞 문단 끝 42480 + 문단 기준 아래 225 + 바깥 위 141 + 표 21079 + 아래 캡션 1850 + 바깥 아래 141, 표는 앞 문단 바로 아래)
  */
-export function topCaptionPush(o: ParaObj, lineV: number, paraTop: number | undefined): number {
+export function tableCaptionPush(o: ParaObj, lineV: number, paraTop: number | undefined): number {
   if (paraTop === undefined || o.tag !== "tbl") return 0
   const capT = captionOf(o.el)
-  if (!capT || capT.side !== "TOP") return 0
+  if (!capT || (capT.side !== "TOP" && capT.side !== "BOTTOM")) return 0
   const om = findChildByLocalName(o.el, "outMargin"), pos = findChildByLocalName(o.el, "pos")
   const vo = (pos?.getAttribute("vertRelTo") ?? "PARA") === "PARA" ? paraVertOffset(pos) : 0
   const base = vo + num(om, "top") + o.height + num(om, "bottom")
@@ -242,7 +243,7 @@ export function anchorObject(o: ParaObj, ox: number, oy: number, baseV: number, 
     // 앵커 글자가 든 줄 기준 — 첫 줄 뒤에 앵커된 개체는 그 줄 위에 끼어 있다(reflow 와 같은 규칙, 한컴 저장본 연락처 표)
     const lineV = anchorLineV ?? baseV
     // 줄을 민 개체는 줄 바로 위에서 끝난다 — 아래 오프셋도 줄 위쪽 몫이다(문단 위 + 오프셋 + 바깥 위 + 높이 + 바깥 아래 = 줄)
-    const pushed = lineV - (vo + omT + h + omB) - topCaptionPush(o, lineV, paraStartV)
+    const pushed = lineV - (vo + omT + h + omB) - tableCaptionPush(o, lineV, paraStartV)
     // 글 없는 문단(위아래 개체 하나)의 줄은 제자리 — 개체는 줄 위치에서 시작한다(reflow 와 같은 규칙, 저장본 178/181). 꼬리말 글상자가 꼬리말 위로 뜨던 것
     // 글을 밀지 않은(줄 아래에 놓인) 첫 줄 앵커 개체는 문단 영역 위(앞 문단 끝, 위 간격 앞) 기준 — 한컴 PDF: 위 간격 뒤 줄 20056 의
     // 표가 앞 문단 끝 18856 + vertOffset 에 찍힌다(줄 기준이면 12pt 아래)
@@ -303,7 +304,7 @@ export interface FloatContext extends AnchorContext {
   /** 본문 문단마다 문단 영역 위 */
   paraTops?: Map<Element, number>
   /** 다단 본문의 단 폭과 간격 */
-  cols?: { w: number; gap: number }
+  cols?: { w: number; gap: number; xs?: number[]; ws?: number[] }
 }
 
 /**
@@ -327,8 +328,8 @@ export function floatPlacer(p: Element, m: ParaModel, ox: number, oy: number, ar
     // 다단 본문의 단·문단 기준 개체는 앵커 첫 줄이 든 단을 영역으로(한컴 PDF 실측: 오른쪽 단 문단의 CENTER 개체 = 오른쪽 단 + (단 폭 − 폭)/2 + 오프셋)
     let ax = ox, aw = areaW
     if (depth === 0 && ctx.cols) {
-      const col = Math.floor((m.segs[0].horzpos + 1) / (ctx.cols.w + ctx.cols.gap))
-      ax = ox + col * (ctx.cols.w + ctx.cols.gap); aw = ctx.cols.w
+      const col = ctx.cols.xs ? columnAt(ctx.cols, m.segs[0].horzpos) : Math.floor((m.segs[0].horzpos + 1) / (ctx.cols.w + ctx.cols.gap))
+      ax = ox + columnLeft(ctx.cols, col); aw = columnWidth(ctx.cols, col)
     }
     // 문단 기준(horzRelTo PARA) 가로 위치는 문단 왼쪽·오른쪽 여백 안에서 잰다(같은 판 한컴 PDF: 왼쪽 여백 1500 문단의 표가 본문 왼쪽 + 15pt + 바깥 여백)
     if (findChildByLocalName(o.el, "pos")?.getAttribute("horzRelTo") === "PARA" && m.paraPrId != null) {

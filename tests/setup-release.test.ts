@@ -1,6 +1,6 @@
 import { buildSync } from "esbuild"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -37,6 +37,38 @@ test("안내 출력 전에 들어온 선택도 처리하고 손상된 설정은 
     assert.equal(child.status, 1, child.stderr)
     assert.match(child.stderr, /실패 1건/)
     assert.doesNotMatch(child.stdout, /Setup Complete/)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test("Rovo CLI 등록은 사용자 설정을 보존하고 다른 클라이언트에 transport를 추가하지 않는다", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "kordoc-setup-"))
+  try {
+    const home = join(cwd, "user home")
+    const path = join(home, ".rovo", "mcp.json")
+    mkdirSync(join(home, ".rovo"), { recursive: true })
+    const other = { command: "other" }
+    writeFileSync(path, JSON.stringify({ mcpServers: { other }, settings: {} }))
+    // (Zero1) Model the installed layout without relying on a previous dist build.
+    const cli = join(cwd, "setup.mjs")
+    buildSync({
+      entryPoints: [fileURLToPath(new URL("../src/setup.ts", import.meta.url))],
+      platform: "node", format: "esm", bundle: true, outfile: cli,
+      footer: { js: "await runSetup()" },
+    })
+    writeFileSync(join(cwd, "mcp.js"), "throw new Error('registration must not run the server')")
+    const child = spawnSync(process.execPath, [cli], {
+      cwd, env: { ...process.env, HOME: home, USERPROFILE: home }, input: "2,10\n", encoding: "utf8", timeout: 30000,
+    })
+    assert.equal(child.status, 0, child.stderr)
+    assert.match(child.stdout, /Rovo CLI/)
+    const entry = JSON.parse(readFileSync(join(cwd, ".mcp.json"), "utf8")).mcpServers["zero1-dedoc"]
+    assert.ok(entry.command)
+    assert.equal(entry.transport, undefined)
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), {
+      mcpServers: { other, "zero1-dedoc": { ...entry, transport: "stdio" } }, settings: {},
+    })
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }

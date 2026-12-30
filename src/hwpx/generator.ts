@@ -37,7 +37,10 @@ import { StyleRegistry } from "./style-registry.js"
 import { buildGongmunSectionV5, usesV5Engine } from "./gen-gongmun.js"
 import { fillTocPages } from "./toc-pages.js"
 import { polishGongmunBlock } from "./gongmun-typo.js"
+import { inlineReferenceLinks } from "./md-link-refs.js"
+import { closeSpansPerLine } from "./md-line-spans.js"
 import { cleanPastedMarkdown } from "./paste-clean.js"
+import { stripHtmlComments } from "./md-comments.js"
 import { markdownToHwpxFromTemplate } from "./gen-from-template.js"
 
 export { type HwpxTheme } from "./gen-ids.js"
@@ -119,9 +122,9 @@ export async function markdownToHwpx(
   // 인라인 채널(하이퍼링크·각주, v4.5.0) — 각주 정의 걷어내고 문서 컨텍스트 오픈.
   // 섹션 조립이 끝나면 finally에서 닫는다 (모듈 상태 잔류 방지)
   // 생성형 AI 채팅창 붙여넣기 흔적(보이지 않는 글자·인용 표시·이스케이프된 굵게) — 본문에 그대로 남던 것
-  const pasted = cleanPastedMarkdown(markdown)
+  const pasted = cleanPastedMarkdown(stripHtmlComments(markdown))
   if (pasted.removed > 0) options?.warnings?.push(`붙여넣기 흔적 ${pasted.removed}개 정리 (보이지 않는 글자·인용 표시·이스케이프된 굵게)`)
-  const { md, defs } = extractFootnoteDefs(pasted.md)
+  const { md, defs } = extractFootnoteDefs(closeSpansPerLine(inlineReferenceLinks(pasted.md)))
   beginInlineDoc(defs, options?.inlineMath === true, true)
   try {
   // ─── v5 엔진 (기안문·보고서·계획서·통지·회의록) — outline + scheme + StyleRegistry ───
@@ -260,7 +263,7 @@ export async function markdownToHwpx(
   // 글은 바이트로 넘긴다: JSZip 은 문자열을 16KB 조각마다 따로 UTF-8 로 바꿔 경계에 걸린 대리 쌍이 U+FFFD 로 깨졌다
   const scripted = resolveScriptRuns(generateHeaderXml(theme, gongmun, fit?.variants ?? [], extraBorderFills,
     [...(remap?.charPrXmls ?? []), ...dfXmls, ...lvXmls, ...sumXmls, ...gjExtraXmls],
-    gongmunList?.indentVariants ?? [], [...(remap?.fontFaces ?? []), ...lvFonts, ...sumFonts]), sectionXml)
+    gongmunList?.indentVariants ?? [], [...(remap?.fontFaces ?? []), ...lvFonts, ...sumFonts], null, blocks.some(b => b.aligns)), sectionXml)
   zip.file("Contents/header.xml", Buffer.from(scripted.headerXml, "utf8"))
   zip.file("Contents/section0.xml", Buffer.from(scripted.sectionXml, "utf8"))
   for (const part of chartParts) zip.file(part.name, Buffer.from(part.xml, "utf8"))

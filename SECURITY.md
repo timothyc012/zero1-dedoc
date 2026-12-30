@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 4.25.x  | Yes |
-| < 4.25  | No: upgrade to the latest 4.25.x |
+| 4.26.x  | Yes |
+| < 4.26  | No: upgrade to the latest 4.26.x |
 
 ## Reporting a Vulnerability
 
@@ -35,10 +35,13 @@ never touch the network. Only two code paths make outbound requests, both opt-in
 | Path | Destination | Trigger |
 |------|-------------|---------|
 | OCR / formula model download (first run only) | `huggingface.co` | OCR features enabled, models not yet cached |
+| Name and address model download for redaction (first run only, same downloader) | `huggingface.co` | `kordoc redact --model` or the MCP argument `use_model` passed, model not yet cached. Documents are not sent; the model runs locally |
 | `kordoc watch --webhook <url>` | user-supplied URL | explicitly passed by the operator. The payload carries the file name, format and, for Markdown output, the first 1,000 characters of the converted text |
 
 Set **`KORDOC_OFFLINE=1`** to block both *before the request is made*. This is a
-single choke point (`src/shared/offline.ts`) — no other module calls `fetch`.
+single choke point (`src/shared/offline.ts`). The only other `fetch` call, in
+`src/pdf/hayro.ts`, loads the package's own `hayro-pdf.wasm` when the PDF parser runs
+in a browser.
 Printing and PDF rendering disable page JavaScript and block every request except
 `data:` and `about:` through the shared `launchLockedPage` helper, regardless of
 `KORDOC_OFFLINE`. External images, stylesheets and fonts are therefore not fetched.
@@ -57,18 +60,20 @@ kordoc processes untrusted binary files. The following defenses are in place:
 ### Input Validation
 - Magic byte format detection (4-byte minimum guard)
 - File size limit: 500MB (CLI, MCP server, watch mode)
-- Extension allowlist in MCP server: `.hwp`, `.hwpx`, `.hml`, `.pdf`, `.xls`, `.xlsx`, `.docx`
-  (parsing tools additionally accept `.png`, `.jpg`, `.jpeg`, `.webp` for OCR input)
+- Extension allowlist in MCP server: `.hwp`, `.hwpx`, `.hml`, `.pdf`, `.xls`, `.xlsx`, `.docx`, `.pptx`.
+  Reading tools also accept `.odt` and `.ppt`, and parsing tools accept images for OCR input (`.png`, `.jpg`, `.jpeg`,
+  `.webp`, `.tif`, `.tiff`, `.gif`, `.avif`, `.heic`, `.heif`, `.pcx`, `.dcx`, `.bmp`)
 - Symlink resolution via `realpathSync` before any read or write
 
 ### Resource Limits
-- ZIP decompression: 256MB cumulative (HWPX), 100MB (XLSX / DOCX). Every ZIP entry in every
+- ZIP decompression: 256MB cumulative (HWPX), 100MB (XLSX / DOCX / PPTX / ODT), or the operator's
+  `KORDOC_MAX_UNZIP_MB` (at most 8192). Every ZIP entry in every
   format is decompressed as a stream. It stops as soon as it exceeds the size the archive
   declares for it, and the pre-check sums the larger of the central-directory and
   local-header sizes. Forging either size cannot get past the cumulative limit.
 - Compressed PNG text chunks scanned by redaction: 16MB each
-- ZIP entries: 500 max
-- HWP5 decompression: 100MB per stream; records 500,000 per section; sections 100 max
+- ZIP entries: 500 max (HWPX / DOCX / XLSX), 10,000 (PPTX / ODT)
+- HWP5 decompression: 100MB per document; records 1,500,000 per document; sections 100 max
 - HWP3 decompression: 100MB cumulative
 - PDF: 5,000 pages, 100MB cumulative text
 - Spreadsheet tables: 2,000,000-cell budget; the row limit depends on column count, with truncation warnings. Markdown builder: 200 cols × 10,000 rows

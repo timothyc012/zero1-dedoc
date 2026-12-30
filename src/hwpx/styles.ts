@@ -7,11 +7,14 @@ import type JSZip from "jszip"
 import { isFormLabelLine, KordocError, stripDtd } from "../utils.js"
 import type { IRBlock, ParseWarning } from "../types.js"
 import { HEADING_RATIO_H1, HEADING_RATIO_H2, HEADING_RATIO_H3 } from "../types.js"
+import { isBodySentence } from "../shared/body-sentence.js"
 import { createXmlParser, findChildByLocalName, MAX_DECOMPRESS_SIZE, readZipEntry } from "./parser-shared.js"
 import type { ScriptKind } from "../script-tags.js"
 import type { Edges } from "../table/layout-frames.js"
 import { TOC_ENTRY_BLOCKS } from "../toc-entry.js"
 import { hwpxXmlVersion, parseRenderStyles } from "../render/head-styles.js"
+import type { InvisibleReason } from "../invisible-text.js"
+import { markFaintChars, type HwpxGrounds } from "./invisible.js"
 
 // ─── HWPX 스타일 정보 ──────────────────────────────
 
@@ -24,6 +27,8 @@ export interface HwpxCharProperty {
   /** 위·아래첨자 — <hh:supscript/>·<hh:subscript/> */
   script?: ScriptKind
   fontName?: string
+  /** 보이지 않는 글 후보(3pt 미만·음영 없는 흰 글자). 글 뒤의 바탕은 문단을 읽을 때 본다 (hwpx/invisible.ts) */
+  invisible?: InvisibleReason
 }
 
 /**
@@ -68,6 +73,8 @@ export interface ParaHeadingRef {
   type: "NUMBER" | "BULLET" | "OUTLINE"
   idRef: string
   level: number  // 0-based (level="0" → paraHead level 1)
+  /** 문단 모양의 checked: 체크형 글머리표가 켜져 있다 */
+  checked?: boolean
 }
 
 export interface HwpxStyleMap {
@@ -75,11 +82,16 @@ export interface HwpxStyleMap {
   styles: Map<string, { name: string; charPrId?: string; paraPrId?: string }>  // id → style
   numberings: Map<string, NumberingDef>  // numbering id → 정의
   bullets: Map<string, string>           // bullet id → 글머리 문자
+  checkMarks?: Map<string, string>       // 체크형 글머리표(paraHead checkable)의 bullet id → 켜진 글자. 정의에 없으면 ""
   paraHeadings: Map<string, ParaHeadingRef>  // paraPr id → heading 참조
   paraIndents: Map<string, { left: number; intent: number }>  // paraPr id → 들여쓰기(HWPUNIT, v4.0.4)
   borderEdges: Map<string, Edges>        // borderFill id → 보이는 변 (보이지 않는 틀 표 풀기, v4.17.0)
+  /** 보이지 않는 글 후보 글자 모양이 있는 문서만: 칸·문단 바탕을 칠하는 id (hwpx/invisible.ts) */
+  grounds?: HwpxGrounds
   /** paraPr id → 문단 위 간격(HWPUNIT, 렌더러 문단 기하와 같은 단위 해석). 쪽 프리패스가 문단 기준 표 자리를 잴 때 처음 부르면 header 를 읽는다 */
   spaceBefore?: (paraPrId: string) => number | undefined
+  /** header 의 구역 수(secCnt). 구역 파일이 더 있어도 한컴은 이 수만큼만 연다 */
+  sectionCount?: number
 }
 
 /** head.xml 또는 header.xml에서 스타일 정보 추출 */
@@ -114,14 +126,16 @@ export async function extractHwpxStyles(zip: JSZip, decompressed?: { total: numb
       let geom: ReturnType<typeof parseRenderStyles>["paraGeom"] | undefined
       result.spaceBefore = id => (geom ??= parseRenderStyles(stripDtd(xml), { xmlVersion }).paraGeom).get(id)?.spaceBefore
       const domDoc = doc as unknown as Document
+      result.sectionCount = Number(doc.documentElement.getAttribute("secCnt")) || undefined
 
       // charProperties 파싱
       parseCharProperties(domDoc, result.charProperties)
+      result.grounds = markFaintChars(domDoc, result.charProperties)
       // styles 파싱
       parseStyleElements(domDoc, result.styles)
       // 자동번호/글머리표/개요 정의 파싱 (v3.0)
       parseNumberings(domDoc, result.numberings)
-      parseBullets(domDoc, result.bullets)
+      parseBullets(domDoc, result.bullets, (result.checkMarks ??= new Map()))
       parseParaHeadings(domDoc, result.paraHeadings)
       parseParaIndents(domDoc, result.paraIndents)
       parseBorderEdges(domDoc, result.borderEdges)
@@ -245,8 +259,8 @@ function parseNumberings(doc: Document, map: Map<string, NumberingDef>): void {
   }
 }
 
-/** header.xml의 hh:bullet 파싱 — id → 글머리 문자 (PUA는 builder의 mapPuaText가 치환) */
-function parseBullets(doc: Document, map: Map<string, string>): void {
+/** header.xml의 hh:bullet 파싱: id → 글머리 문자 (PUA는 builder의 mapPuaText가 치환). checks 에는 체크형의 켜진 글자. 그림 글머리표는 체크형이 아니다 */
+function parseBullets(doc: Document, map: Map<string, string>, checks: Map<string, string>): void {
   const tagNames = ["hh:bullet", "bullet"]
   for (const tagName of tagNames) {
     const elements = doc.getElementsByTagName(tagName)
@@ -255,6 +269,8 @@ function parseBullets(doc: Document, map: Map<string, string>): void {
       const id = el.getAttribute("id") || ""
       const char = el.getAttribute("char") || ""
       if (id && char) map.set(id, char)
+      const picture = el.getAttribute("useImage") === "1" && findChildByLocalName(el, "img")
+      if (id && !picture && findChildByLocalName(el, "paraHead")?.getAttribute("checkable") === "1") checks.set(id, (el.getAttribute("checkedChar") ?? "").trim())
     }
     if (map.size > 0) break
   }
@@ -332,6 +348,7 @@ function parseParaHeadings(doc: Document, map: Map<string, ParaHeadingRef>): voi
         type,
         idRef: heading.getAttribute("idRef") || "0",
         level: isNaN(level) ? 0 : Math.max(0, Math.min(level, 9)),
+        ...(el.getAttribute("checked") === "1" ? { checked: true } : {}),
       })
     }
     if (map.size > 0) break
@@ -370,7 +387,8 @@ export function detectHwpxHeadings(blocks: IRBlock[], styleMap: HwpxStyleMap, to
     // 폰트 크기 기반 (서식 입력란 줄은 크기가 커도 제목이 아니다)
     if (baseFontSize > 0 && block.style?.fontSize && !isFormLabelLine(text)) {
       const ratio = block.style.fontSize / baseFontSize
-      if (ratio >= HEADING_RATIO_H1) level = 1
+      if (isBodySentence(text, ratio)) level = 0
+      else if (ratio >= HEADING_RATIO_H1) level = 1
       else if (ratio >= HEADING_RATIO_H2) level = 2
       else if (ratio >= HEADING_RATIO_H3) level = 3
     }
