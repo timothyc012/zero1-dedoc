@@ -2,13 +2,15 @@
 
 import { z } from "zod"
 import { mkdir, stat, realpath } from "fs/promises"
-import { readInputFile } from "../shared/input-file.js"
+import { decodeText, readInputFile } from "../shared/input-file.js"
 import { extname, dirname, join, resolve, basename } from "path"
-import { parse, detectFormat, detectZipFormat, detectOle2Format, blocksToMarkdown, extractFormFields, fillFormFields, markdownToHwpx, fillHwpx, patchHwpx, patchHwp, BUILTIN_TEMPLATES, resolveBuiltinTemplate, readBuiltinTemplate } from "../index.js"
+import { parse, detectFormat, detectZipFormat, detectOle2Format, blocksToMarkdown, extractFormFields, markdownToHwpx, fillHwpx, patchHwpx, patchHwp, BUILTIN_TEMPLATES, resolveBuiltinTemplate, readBuiltinTemplate } from "../index.js"
 import { fillWithUniqueGuard, normalizeLabel, type FillInput, type FillValue } from "../form/match.js"
 import { readRoster, fillRoster } from "../form/batch.js"
+import { fillBlocks, listFormFields } from "../form/fill-blocks.js"
 import { MAX_SEAL_MM, MAX_SHIFT_MM } from "../form/seal.js"
-import { KordocError } from "../utils.js"
+import { KordocError, cutIndex } from "../utils.js"
+import type { PatchSkip } from "../types.js"
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { assertWithinRoot } from "../shared/offline.js"
 import { patchImageLoader } from "../shared/generate-images.js"
@@ -31,8 +33,7 @@ async function readFieldsFile(path: string): Promise<{ fields: Record<string, Fi
   const { buffer, resolved } = await readValidatedFile(path, 10 * 1024 * 1024, FIELDS_FILE_EXTENSIONS)
   let data: unknown
   try {
-    // Windows 메모장·PowerShell 이 붙이는 UTF-8 BOM 은 JSON.parse 가 거부한다 (CLI -j 와 같음)
-    data = JSON.parse(new TextDecoder().decode(buffer).replace(/^\uFEFF/, ""))
+    data = JSON.parse(decodeText(new Uint8Array(buffer)))
   } catch {
     throw new KordocError("fields_file 이 올바른 JSON 이 아닙니다")
   }
@@ -137,6 +138,29 @@ async function fillRosterTool(a: {
   return { content: [{ type: "text", text: lines.join("\n") }] }
 }
 
+/**
+ * patch_document 응답 글: 앞줄, 미적용 목록과 그 차례의 사유 코드, 뒷줄(경고·대체본). 응답 상한을 넘으면 목록만 줄인다.
+ * 종전엔 전체를 앞에서부터 잘라, 미적용이 많은 HWP 는 사유 코드·경고·대체본 경로가 빠졌다(미적용 7,498건: 837,941자)
+ */
+export function patchReply(a: { head: string[]; skipped: PatchSkip[]; tail: string[] }): string {
+  const total = a.skipped.length
+  for (let shown = total; ; shown = Math.floor(shown / 2)) {
+    const list = a.skipped.slice(0, shown)
+    const text = [
+      ...a.head,
+      ...(total > 0 ? [
+        `미적용·부분 적용 ${total}건:\n` + list.map(s => `  - ${s.partial ? "(부분 적용) " : ""}${s.reason}${s.after ?? s.before ? ` — ${s.after ?? s.before}` : ""}`).join("\n")
+          + (shown < total ? `\n  … 외 ${(total - shown).toLocaleString()}건 (전부는 CLI kordoc patch --json)` : ""),
+        // 안정된 사유 코드(PATCH_SKIP_CODES)는 따로 한 줄에, 위 줄과 같은 차례로: 종전 글 줄은 그대로 두어 줄을 맞대어 읽던 쪽이 깨지지 않고,
+        // 문장은 다듬을 수 있어 받는 쪽은 코드로 가른다
+        `사유 코드(위 차례): ${list.map(s => s.reasonCode).join(", ")}`,
+      ] : []),
+      ...a.tail,
+    ].join("\n")
+    if (text.length <= MAX_RESPONSE_CHARS || shown === 0) return capResponseText(text)
+  }
+}
+
 /** 같은 파일인가 — 경로가 같거나(정규화 후) 대소문자 무시 파일시스템·하드링크로 같은 inode */
 export function registerFormTools(mcp: McpServer): void {
   const server = withPasswordHints(mcp)
@@ -144,7 +168,7 @@ export function registerFormTools(mcp: McpServer): void {
 
   server.tool(
     "parse_form",
-    "한국 서식 문서에서 레이블-값 쌍을 구조화된 JSON으로 추출합니다. 양식/서식 문서에 최적화. 응답이 200,000자를 넘거나 field_offset 을 주면 필드 경계에서 끊은 { total, offset, next_offset, confidence, fields } 로 답합니다: next_offset 을 field_offset 에 넣어 이어 받으세요.",
+    "한국 서식 문서에서 레이블-값 쌍을 구조화된 JSON으로 추출합니다. 양식/서식 문서에 최적화. 누름틀(CLICK_HERE)이 있으면 clickHereFields 에 이름·안내문·현재 값을 함께 냅니다: fill_form 에는 그 이름을 그대로 쓰세요. 응답이 200,000자를 넘거나 field_offset 을 주면 필드 경계에서 끊은 { total, offset, next_offset, confidence, fields } 로 답합니다(누름틀은 fields 뒤 순번): next_offset 을 field_offset 에 넣어 이어 받으세요.",
     {
       file_path: z.string().min(1).describe("서식 문서 파일의 절대 경로"),
       field_offset: z.number().int().min(0).optional().describe("이 순번(0부터) 필드부터 답합니다. 앞 응답의 next_offset 을 넣어 이어 받기"),
@@ -162,11 +186,16 @@ export function registerFormTools(mcp: McpServer): void {
           }
         }
 
-        const form = extractFormFields(result.blocks)
+        const form = await listFormFields(buffer, result.blocks)
+        const clickHere = form.clickHereFields
+        type Item = (typeof form.fields)[number] | NonNullable<typeof clickHere>[number]
         return {
-          content: [{ type: "text", text: jsonPage(
-            JSON.stringify(form, null, 2), "fields", form.fields, { confidence: form.confidence }, field_offset,
-            (f, keep) => ({ ...f, value: f.value.slice(0, Math.floor(f.value.length * keep)), value_truncated: true }), MAX_RESPONSE_CHARS) }],
+          content: [{ type: "text", text: jsonPage<Item>(
+            JSON.stringify(form, null, 2),
+            // 누름틀도 같은 순번으로 나눠 담는다. 쪽마다 통째로 실으면 누름틀이 많은 서식은 응답 상한을 넘는다
+            clickHere ? list => ({ fields: (list as Item[]).filter(f => "label" in f), clickHereFields: (list as Item[]).filter(f => "name" in f) }) : "fields",
+            [...form.fields, ...clickHere ?? []], { confidence: form.confidence }, field_offset,
+            (f, keep) => ({ ...f, value: f.value.slice(0, cutIndex(f.value, Math.floor(f.value.length * keep))), value_truncated: true }), MAX_RESPONSE_CHARS) }],
         }
       } catch (err) {
         return {
@@ -200,7 +229,7 @@ export function registerFormTools(mcp: McpServer): void {
       template: z.enum(["gian", "gian-simple", "일반기안문", "간이기안문"]).optional().describe("내장 정부 표준 서식 이름 — file_path 대신 사용. gian=일반기안문(별지 제1호서식), gian-simple=간이기안문(별지 제2호서식)"),
       fields: z.record(z.string(), z.union([z.string(), z.array(z.string())])).optional().describe("채울 필드 맵 (라벨 → 값, 반복 양식은 값 배열). 예: {\"성명\": \"홍길동\", \"전화번호\": \"010-1234-5678\"}, {\"성명\": [\"홍길동\", \"김철수\"]}. 개인정보는 fields_file 로"),
       fields_file: z.string().min(1).optional().describe("채울 필드 JSON 파일의 절대 경로 — fields 대신. {\"성명\": \"홍길동\"} 모양(반복 양식은 값 배열). 값이 도구 인자로 대화에 남지 않고, 응답도 값 대신 글자 수만 낸다(mask_values: false 로 끔)"),
-      formats: z.record(z.string(), z.string()).optional().describe("필드별 값 서식 (라벨 → 포맷). 정준값 하나로 서식마다 다른 모양을 채울 때: date:yy.mm.dd / phone:hyphen·dot·digits / rrn:hyphen·masked / mask:###-## / 자유 패턴(yyyy년 m월 d일, ###-####-####)"),
+      formats: z.record(z.string(), z.string()).optional().describe("필드별 값 서식 (라벨 → 포맷). 정준값 하나로 서식마다 다른 모양을 채울 때: date:yy.mm.dd (요일 ddd, 값에 적힌 시각 hh:mm 도 가능: date:yyyy. m. d.(ddd) hh:mm) / phone:hyphen·dot·digits / rrn:hyphen·masked / mask:###-## / 자유 패턴(yyyy년 m월 d일, ###-####-####)"),
       require_unique: z.boolean().optional().describe("한 키가 서식의 2곳 이상에 매칭되면 채우지 않고 거부 — 반복 라벨 양식에서 남의 블록 오염 방지 (배열 값은 예외)"),
       mask_values: z.boolean().optional().describe("응답에 값 대신 글자수만 표시 — 개인정보 채움 시 값이 대화 로그에 남지 않게 (fields_file 이면 기본 켬)"),
       output_format: z.enum(["markdown", "hwpx", "hwpx-preserve"]).default("hwpx-preserve").describe("출력 포맷: hwpx-preserve (원본 스타일 보존, HWPX·HWP 5.x — HWP 는 서식 그대로 HWPX 로 바꿔 채움), hwpx (새 HWPX 생성), markdown"),
@@ -312,12 +341,9 @@ export function registerFormTools(mcp: McpServer): void {
         }
 
         const formInfo = extractFormFields(result.blocks)
-        const irInputs = buildFillInputs(fields, formats)
-        const fillResult = require_unique
-          ? await fillWithUniqueGuard(irInputs, (vals, blocked) => fillFormFields(result.blocks, vals, blocked))
-          : { ...fillFormFields(result.blocks, irInputs), rejected: [] as string[] }
+        const fillResult = await fillBlocks(buffer, result.blocks, buildFillInputs(fields, formats), { requireUnique: require_unique, signal })
 
-        if (fillResult.filled.length === 0 && formInfo.fields.length === 0) {
+        if (fillResult.filled.length === 0 && formInfo.fields.length === 0 && fillResult.clickHere === 0) {
           return {
             content: [{ type: "text", text: `서식 필드를 찾을 수 없습니다. 일반 문서이거나 서식 패턴이 감지되지 않았습니다.` }],
             isError: true,
@@ -335,6 +361,7 @@ export function registerFormTools(mcp: McpServer): void {
           fillResult.rejected.length > 0 ? `모호 라벨 거부(2곳+ 매칭): ${fillResult.rejected.join(", ")}` : null,
           fillResult.unmatched.length > 0 ? `매칭 실패: ${fillResult.unmatched.join(", ")}` : null,
           formInfo.fields.length > 0 ? `서식 필드: ${formInfo.fields.length}개 (확신도 ${(formInfo.confidence * 100).toFixed(0)}%)` : null,
+          fillResult.clickHere > 0 ? `누름틀: ${fillResult.clickHere}개` : null,
         ].filter(Boolean).join(" | ") + unmatchedHint(fillResult.unmatched, !!fillResult.warnings?.length)
 
         const warnLines = fillWarnLines(fillResult.warnings ?? [], mask_values)
@@ -498,7 +525,7 @@ export function registerFormTools(mcp: McpServer): void {
 
   server.tool(
     "patch_document",
-    "원본 HWPX/HWP의 서식(글꼴·표·도장칸·로고·결재란·이미지)을 그대로 두고, 편집된 마크다운대로 글을 바꿔 새 문서로 출력합니다. 두 가지 용도: (1) 문구 수정·빈칸 채우기, (2) ★서식 베끼기 — \"이 문서 서식대로/똑같은 양식으로/이거 참고해서 ○○ 문서 써줘\"처럼 견본의 분위기를 그대로 재현해 새 공문서를 쓰는 요청. 절차: parse_document(견본, keep_layout_tables: true) → 받은 마크다운의 골격(표지·결재란 표, 제목, □·ㅇ·- 부호와 들여쓰기, 강조 표지 **, 표 표기)을 유지한 채 내용만 새로 쓰기 → 이 도구(file_path=견본, output_path=새 파일) → render_document 로 확인. HWPX 견본은 문단을 자유롭게 늘리고 줄여도 됩니다: 새 줄은 같은 항목 부호(□·ㅇ·-·※·1.·가.)를 단 견본 문단을 복제해 같은 들여쓰기·글꼴·굵기로 들어가고, 지운 줄은 문단째 빠집니다. 표는 견본 표를 그대로 두고 칸 글만 바꾸며 행은 추가·삭제(<table> 표기면 그 HTML 꼴 유지, GFM 으로 바꾸지 말 것). 견본에 없는 요소를 새로 만들거나 kordoc 기본 서식으로 다시 짜는 generate_document 는 서식 베끼기에 쓰지 마세요. HWP(5.x) 견본은 제자리 수정에서 문단 추가·삭제가 안 됩니다 — 줄 수가 바뀌면 원본을 서식 그대로 HWPX 로 바꿔 반영한 대체본(<출력>.rewrite.hwpx)을 받습니다(HWP 결과가 꼭 필요하면 줄 수를 견본에 맞추세요). 좌표가 어긋난 자리(틀 표·제목 상자·강제 줄바꿈 문단 등)는 원문 글을 찾아 그 자리만 고치고, 그래도 제자리 반영 못 한 편집이 있으면 편집 내용을 다 담은 대체본(원본 서식으로 새로 쓴 <출력>.rewrite.hwpx)을 함께 만듭니다 — 서식을 맞추려고 칸을 비우거나 내용을 빼지 말고 넣을 내용을 그대로 쓰세요.",
+    "원본 HWPX/HWP의 서식(글꼴·표·도장칸·로고·결재란·이미지)을 그대로 두고, 편집된 마크다운대로 글을 바꿔 새 문서로 출력합니다. 두 가지 용도: (1) 문구 수정·빈칸 채우기, (2) ★서식 베끼기 — \"이 문서 서식대로/똑같은 양식으로/이거 참고해서 ○○ 문서 써줘\"처럼 견본의 분위기를 그대로 재현해 새 공문서를 쓰는 요청. 절차: parse_document(견본, keep_layout_tables: true) → 받은 마크다운의 골격(표지·결재란 표, 제목, □·ㅇ·- 부호와 들여쓰기, 강조 표지 **, 표 표기)을 유지한 채 내용만 새로 쓰기 → 이 도구(file_path=견본, output_path=새 파일) → render_document 로 확인. HWPX 견본은 문단을 자유롭게 늘리고 줄여도 됩니다: 새 줄은 같은 항목 부호(□·ㅇ·-·※·1.·가.)를 단 견본 문단을 복제해 같은 들여쓰기·글꼴·굵기로 들어가고, 지운 줄은 문단째 빠집니다. 표는 견본 표를 그대로 두고 칸 글만 바꾸며 행은 추가·삭제(<table> 표기면 그 HTML 꼴 유지, GFM 으로 바꾸지 말 것). 견본에 없는 요소를 새로 만들거나 kordoc 기본 서식으로 다시 짜는 generate_document 는 서식 베끼기에 쓰지 마세요. HWP(5.x) 견본은 제자리 수정에서 문단 추가·삭제가 안 됩니다 — 줄 수가 바뀌면 원본을 서식 그대로 HWPX 로 바꿔 반영한 대체본(<출력>.rewrite.hwpx)을 받습니다(HWP 결과가 꼭 필요하면 줄 수를 견본에 맞추세요). 좌표가 어긋난 자리(틀 표·제목 상자·강제 줄바꿈 문단 등)는 원문 글을 찾아 그 자리만 고치고, 그래도 제자리 반영 못 한 편집이 있으면 편집한 글을 다 담은 대체본(원본 서식으로 새로 쓴 <출력>.rewrite.hwpx, 빠진 그림은 응답에 ⚠️ 로 적음)을 함께 만듭니다 — 서식을 맞추려고 칸을 비우거나 내용을 빼지 말고 넣을 내용을 그대로 쓰세요.",
     {
       file_path: z.string().min(1).describe("원본 문서의 절대 경로 (HWPX 또는 HWP 5.x)"),
       edited_markdown: z.string().min(1).describe("parse_document(keep_layout_tables: true) 출력 마크다운을 편집한 전체 마크다운. 문단 사이는 빈 줄, 줄마다 견본과 같은 항목 부호로 시작(부호가 서식 견본을 고른다). HWPX 는 문단 추가·삭제 반영(HWP 는 대체본에), 블록 순서 바꾸기는 미지원. 견본의 이미지 줄·<img> 는 그대로 둘 것(그림을 바꿀 때만 그 경로를 새 그림 파일 이름으로 바꾸고 image_dir 지정)"),
@@ -536,15 +563,16 @@ export function registerFormTools(mcp: McpServer): void {
         const original = new Uint8Array(buffer)
         // 바꿔 넣으려고 읽은 새 그림: 출력이 그 하드 링크면 덮지 않는다
         const imagePaths: string[] = []
-        const images = image_dir ? patchImageLoader(image_dir, (p) => { assertWithinRoot(p); imagePaths.push(p) }) : undefined
+        const images = image_dir ? patchImageLoader(edited_markdown, image_dir, (p) => { assertWithinRoot(p); imagePaths.push(p) }) : undefined
         const result = isHwpx
           ? await patchHwpx(original, edited_markdown, { ...(structure === false ? { structure: false } : {}), ...(images ? { images } : {}) })
           : await patchHwp(original, edited_markdown, images ? { images } : undefined)
 
         // 제자리 반영 못 한 편집이 있으면 편집 내용을 다 담은 대체본(원본 서식 새로쓰기)을 같이 만든다 — 미적용만 돌려주면
         // 받는 쪽이 칸을 비우거나 체크리스트로 미룬다
-        const { needsRewrite, rewriteEdited, rewritePath } = await import("../roundtrip/rewrite-fallback.js")
+        const { needsRewrite, rewriteEdited, rewriteNotes, rewritePath } = await import("../roundtrip/rewrite-fallback.js")
         const rewrite = needsRewrite(result) ? await rewriteEdited(original, isHwpx, edited_markdown, result.success) : null
+        const { what, notes } = rewriteNotes(rewrite)
         const rwOut = rewrite ? safeOutputPath(rewritePath(out), new Set([".hwpx"])) : undefined
         if (rwOut && await isSameFile(rwOut, resolved)) return { content: [{ type: "text", text: SAME_AS_INPUT }], isError: true }
         await assertNotInput(rwOut ? [out, rwOut] : [out], imagePaths)
@@ -553,7 +581,8 @@ export function registerFormTools(mcp: McpServer): void {
           await writeOutputFile(rwOut, Buffer.from(rewrite.data))
         }
         const rewriteLine = rewrite && rwOut
-          ? `대체본(편집 내용 전부 반영, ${{ patch: "원본 HWP 를 서식 그대로 HWPX 로 바꿔 그 자리에 반영", template: "원본을 견본으로 글꼴·문단·표 서식·쪽 설정 유지", plain: "kordoc 기본 서식" }[rewrite.how]}) → ${rwOut}\n`
+          ? `대체본(${what}, ${{ patch: "원본 HWP 를 서식 그대로 HWPX 로 바꿔 그 자리에 반영", template: "원본을 견본으로 글꼴·문단·표 서식·쪽 설정 유지", plain: "kordoc 기본 서식" }[rewrite.how]}) → ${rwOut}\n`
+            + notes.map(w => `⚠️ ${w}\n`).join("")
             + "제자리 수정본과 대체본을 render_document 로 비교해 사용자에게 맞는 쪽을 주세요. 칸을 비워 두거나 내용을 빼고 따로 체크리스트로 넘기지 마세요."
           : null
 
@@ -570,19 +599,16 @@ export function registerFormTools(mcp: McpServer): void {
 
         const v = result.verification?.stats
         const lossless = v ? (v.modified === 0 && v.added === 0 && v.removed === 0) : undefined
-        const lines = [
-          `✓ ${result.applied}개 변경 적용 (${isHwpx ? "HWPX" : "HWP"}, 원본 서식 보존) → ${out}`,
-          lossless === true ? "검증: 편집 내용과 재파싱 결과 완전 일치" :
-            lossless === false ? `검증 잔차: 수정 ${v!.modified} · 추가 ${v!.added} · 삭제 ${v!.removed} (반영 안 된 편집 있음)` : null,
-          result.skipped.length > 0
-            ? `미적용·부분 적용 ${result.skipped.length}건:\n` + result.skipped.map(s => `  - ${s.partial ? "(부분 적용) " : ""}${s.reason}${s.after ?? s.before ? ` — ${s.after ?? s.before}` : ""}`).join("\n")
-            : null,
-          ...(result.warnings ?? []),
-          rewriteLine,
-        ].filter(Boolean)
-
         return {
-          content: [{ type: "text", text: capResponseText(lines.join("\n")) }],
+          content: [{ type: "text", text: patchReply({
+            head: [
+              `✓ ${result.applied}개 변경 적용 (${isHwpx ? "HWPX" : "HWP"}, 원본 서식 보존) → ${out}`,
+              ...(lossless === true ? ["검증: 편집 내용과 재파싱 결과 완전 일치"] :
+                lossless === false ? [`검증 잔차: 수정 ${v!.modified} · 추가 ${v!.added} · 삭제 ${v!.removed} (반영 안 된 편집 있음)`] : []),
+            ],
+            skipped: result.skipped,
+            tail: [...(result.warnings ?? []), ...(rewriteLine ? [rewriteLine] : [])],
+          }) }],
         }
       } catch (err) {
         return {

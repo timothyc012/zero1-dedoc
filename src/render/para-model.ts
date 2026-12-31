@@ -43,15 +43,16 @@ export interface Seg { textpos: number; vertpos: number; horzpos: number; horzsi
  * nb: 묶음 빈칸(hp:nbSpace) — 그리기는 공백, 줄바꿈은 끊지 않는 빈칸(U+00A0). br: 강제 줄바꿈(hp:lineBreak) — 폭 0, 뒤 글은 새 줄.
  * ctrlText: 컨트롤이 그리는 글(주석 머리 번호 "1)" 등 hp:autoNum, 각주·미주 본문 참조 번호) — 줄 채우기에서 그 글의 폭을 차지한다.
  * ruby: 덧말(hp:dutmal). ctrlText 는 그 본말이다.
+ * ctrlTail: 미주 머리 번호(hp:autoNum ENDNOTE) 끝의 뒤 장식 문자(suffixChar) 길이. 한글 2024 는 줄을 나눌 때 그 몫을 재지 않는다(reflow-para).
  * ctrlSup: 그 글을 위첨자 크기로 잰다(각주·미주 본문 참조 번호). pageNo: 그 글이 쪽 번호다. fieldEnd: 필드 끝 컨트롤 — 넘친 줄에도 그 줄 끝에 붙는다.
  * tabRight: 오른쪽 탭(hp:tab type 2) — 그 뒤 글은 탭 자리에 맞춰 놓인다. tabFill: 탭 채움 종류(leader 값 그대로, 없음은 두지 않는다).
  * shy: 소프트 하이픈(hp:hypen). 줄 가운데선 폭·글 없고, 그 자리에서 줄을 나누면 줄 끝에 "-" 를 그린다. field: 필드 머리·끝 요소(hp:fieldBegin·fieldEnd) */
-export interface ParaChar { ch: string; prId: string | null; tab?: boolean; tabW?: number; tabRight?: boolean; tabFill?: string; nb?: boolean; ctrl?: boolean; br?: boolean; ctrlText?: string; ctrlSup?: boolean; pageNo?: boolean; fieldEnd?: boolean; field?: Element; note?: Element; compose?: Element; ruby?: Element; shy?: boolean }
+export interface ParaChar { ch: string; prId: string | null; tab?: boolean; tabW?: number; tabRight?: boolean; tabFill?: string; nb?: boolean; ctrl?: boolean; br?: boolean; ctrlText?: string; ctrlTail?: number; ctrlSup?: boolean; pageNo?: boolean; fieldEnd?: boolean; field?: Element; note?: Element; compose?: Element; ruby?: Element; shy?: boolean }
 
 /** 렌더 대상 개체 태그 — 이 외(도형류)는 경고 후 생략 */
 /** 양식 컨트롤 — 글자처럼 취급하면 그 크기로 줄을 차지한다(한컴 저장본: 체크 상자 높이 1984 줄 = 1984, 기준선 85%) */
 export const FORM_TAGS = new Set(["checkBtn", "radioBtn", "btn", "comboBox", "listBox", "edit", "scrollBar"])
-export const OBJ_TAGS = new Set(["tbl", "pic", "container", "equation", "rect", "ellipse", "polygon", "curv", "curve", "line", "connectLine", "arc", "ole", "textart", ...FORM_TAGS])
+export const OBJ_TAGS = new Set(["tbl", "pic", "container", "equation", "rect", "ellipse", "polygon", "curv", "curve", "line", "connectLine", "arc", "ole", "chart", "textart", ...FORM_TAGS])
 
 /** omL/omR: 글자처럼 취급하는 개체(TAC)의 outMargin 좌/우(HWPUNIT) — 한글은 TAC 개체를 "outMargin 포함
  * 폭의 문자"로 배치한다: 가로 전진폭 = om좌 + 개체 폭 + om우, 개체 자체는 pen + om좌
@@ -264,6 +265,8 @@ export function buildPara(p: Element, onControl?: (el: Element, index: number) =
             const note = cn === "ctrl" ? findChildByLocalName(ch, "footNote") ?? findChildByLocalName(ch, "endNote") : null
             const t = an ? pageFieldText.get(an) ?? noteAutoNumOf(an) : note ? noteRefMark(noteAttrsOf(note), sectionNoteFormats(p)[ln(note) === "endNote" ? "endnote" : "footnote"]) : ""
             if (t) slot.ctrlText = t
+            const tail = an && t && an.getAttribute("numType") === "ENDNOTE" ? findChildByLocalName(an, "autoNumFormat")?.getAttribute("suffixChar") : ""
+            if (tail && t.endsWith(tail)) slot.ctrlTail = tail.length
             if (an && pageFieldText.has(an)) slot.pageNo = true
             if (note) { slot.ctrlSup = true; slot.note = note }
             const fe = cn === "ctrl" ? findChildByLocalName(ch, "fieldEnd") : null, field = fe ?? (cn === "ctrl" ? findChildByLocalName(ch, "fieldBegin") : null)
@@ -286,7 +289,7 @@ export function buildPara(p: Element, onControl?: (el: Element, index: number) =
     } else if (tag === "linesegarray") {
       // 미주·각주 머리 줄은 baseline 0 으로 저장되곤 한다(한컴 저장본 639줄, 전부 주석 안) — 한컴 PDF 는 보통 기준선(높이 85%)에 그린다
       segs = elements(runEl).filter(s => ln(s) === "lineseg").map(s => {
-        const th = num(s, "textheight", 1000), bl = num(s, "baseline", 850)
+        const th = num(s, "textheight", num(s, "vertsize", 1000)), bl = num(s, "baseline", 850)
         return { textpos: num(s, "textpos"), vertpos: num(s, "vertpos"), horzpos: num(s, "horzpos"), horzsize: num(s, "horzsize"), textheight: th, baseline: bl === 0 && th > 0 ? Math.round(th * 0.85) : bl, spacing: num(s, "spacing") }
       })
     }
@@ -441,12 +444,60 @@ export function cellHasText(c: CellModel): boolean {
   return !!c.sub && elements(c.sub).some(p => ln(p) === "p" && elements(p).some(run => ln(run) === "run" && elements(run).some(t => ln(t) === "t" && (t.textContent ?? "").trim() !== "")))
 }
 
+/**
+ * 단 정의(colPr) → 단 수·단 폭·단 사이 간격(HWPUNIT). 너비가 같은 단은 (본문 폭 − 간격 × (단 수 − 1)) ÷ 단 수다.
+ * 너비를 따로 적은 단(sameSz="0")은 colSz 마다 폭과 간격이 있고 sameGap 은 0 이다. 그 값은 본문 폭을 32768 로 나눈 몫이다(HWP 5.0 단 정의의
+ * WORD 배열. rhwp issue8352 editable-import-ir-edited: 15685·1397 + 15686·0 = 32768, 본문 66545 에서 둘째 단이 34690 = 한컴 PDF 의 오른쪽 단 자리).
+ * 합이 32768 이 아니면 HWPUNIT 로 읽는다. w·gap 은 첫 단의 폭·간격이고, 너비를 따로 적은 단은 단마다 왼쪽 자리(xs)와 폭(ws)을 함께 낸다:
+ * 셋째 단부터는 앞 단들의 폭과 간격을 차례로 더한 자리다(첫 단 걸음을 곱하면 좁은 첫 단 뒤의 셋째 단이 둘째 단에 겹친다)
+ */
+export interface ColumnGeom { n: number; w: number; gap: number; xs?: number[]; ws?: number[] }
+/** c 번째 단의 왼쪽 자리(본문 왼쪽에서) */
+export const columnLeft = (g: { w: number; gap: number; xs?: number[] }, c: number): number => g.xs ? g.xs[Math.max(0, Math.min(c, g.xs.length - 1))] : c * (g.w + g.gap)
+/** c 번째 단의 폭 */
+export const columnWidth = (g: { w: number; ws?: number[] }, c: number): number => g.ws ? g.ws[Math.max(0, Math.min(c, g.ws.length - 1))] : g.w
+/** 본문 왼쪽에서 잰 자리 x 가 든 단. 단 걸음은 소수이고 저장된 줄 자리는 정수라 1 을 더해 견준다 */
+export function columnAt(g: { w: number; gap: number; xs?: number[] }, x: number): number {
+  if (!g.xs) return Math.max(0, Math.floor((x + 1) / (g.w + g.gap)))
+  let c = 0
+  while (c + 1 < g.xs.length && x + 1 >= g.xs[c + 1]) c++
+  return c
+}
+export function columnGeom(colPr: Element | null, bodyW: number): ColumnGeom {
+  const n = Math.max(1, num(colPr, "colCount", 1))
+  if (n === 1 || !colPr) return { n, w: bodyW, gap: 0 }
+  const sizes = colPr.getAttribute("sameSz") === "0" ? elements(colPr).filter(e => ln(e) === "colSz") : []
+  if (sizes.length === n && num(sizes[0], "width") > 0) {
+    const total = sizes.reduce((s, e) => s + num(e, "width") + num(e, "gap"), 0)
+    const unit = Math.abs(total - 32768) <= n ? bodyW / 32768 : 1
+    const ws = sizes.map(e => num(e, "width") * unit), xs: number[] = []
+    sizes.reduce((x, e, i) => { xs.push(x); return x + ws[i] + num(e, "gap") * unit }, 0)
+    return { n, w: ws[0], gap: num(sizes[0], "gap") * unit, xs, ws }
+  }
+  const gap = num(colPr, "sameGap", 0)
+  return { n, w: (bodyW - gap * (n - 1)) / n, gap }
+}
+
 /** 칸 안 다단(subList 첫 문단의 colPr colCount ≥ 2) — 단 수·간격. 다단 칸은 줄 vertpos 가 되돌아가면 다음 단이다(쪽 나눔이 아니다) */
 export function cellColumns(sub: Element | null): { n: number; gap: number } | null {
   const p0 = sub ? elements(sub).find(q => ln(q) === "p") : undefined
   const cp = p0 ? findFirst(p0, "colPr") : null
   const n = cp ? Number(cp.getAttribute("colCount")) || 1 : 1
   return n > 1 ? { n, gap: num(cp, "sameGap") } : null
+}
+
+/** 칸의 앞 줄: 저장 위(vertpos)·왼쪽(horzpos)·오른쪽 끝, 저장 좌표로 줄이 끝나는 자리(높이 + 간격) */
+export interface PrevCellLine { v: number; h: number; right: number; end: number }
+export const noCellLine: PrevCellLine = { v: Number.NEGATIVE_INFINITY, h: 0, right: 0, end: 0 }
+
+/**
+ * 칸 줄이 앞 줄에서 되돌아갔나(다음 쪽에 이어진 줄). vertpos 가 줄었거나, 자리를 차지한 앞 줄과 같은 vertpos 에 다시 놓였다: 첫 줄(vertpos 0)만 앞 쪽에
+ * 남긴 칸은 다음 줄도 0 이다. 앞 줄이 그 자리에서 끝났으면(간격 음수로 겹친 빈 문단) 아니다. 같은 vertpos 에서 앞 줄보다 오른쪽이면 어울림 개체 양옆의 줄 조각이지만,
+ * 문단 첫 줄(first)이 앞 줄 가로 범위 안에서 시작하면 나란히 놓일 수 없어 이어진 줄이다. 본문 쪽 판정과 같다(rhwp task2287 교육과정 지도 한컴 2022 PDF 37·38쪽:
+ * 왼쪽 여백 없는 첫 문단이 0, 들여 쓴 둘째 문단도 0. 같은 쪽 줄로 읽어 두 줄을 한자리에 겹쳐 그렸다)
+ */
+export function cellLineBack(v: number, h: number, first: boolean, prev: PrevCellLine): boolean {
+  return v < prev.v || (v === prev.v && (h <= prev.h || (first && h < prev.right)) && prev.end > v)
 }
 
 /**
@@ -460,8 +511,7 @@ export function cellContentExtent(cell: CellModel, memo?: ExtentMemo, ownCut = f
   const cols = cellColumns(cell.sub)
   let ext = 0
   // 한컴이 칸을 쪽에서 갈라 저장했으면 줄 vertpos 가 다음 쪽 기준 0 으로 되돌아간다 — 되돌아가는 곳마다 앞 줄 끝(+간격)에 이어 잰다
-  // (같은 vertpos 가 같거나 왼쪽에서 다시 오는 곳도 — table-pages cellLineBoxes 와 같은 판정)
-  let shift = 0, prevV = Number.NEGATIVE_INFINITY, prevH = 0, prevEnd = 0
+  let shift = 0, prev = noCellLine, prevEnd = 0
   /** 앞 문단들의 떠 있는 개체 바닥 */
   let floatEnd = 0
   for (const p of elements(cell.sub)) {
@@ -471,12 +521,11 @@ export function cellContentExtent(cell: CellModel, memo?: ExtentMemo, ownCut = f
     let firstShift = shift
     const lineTops: number[] = []
     m.segs.forEach((s, k) => {
-      if ((s.vertpos < prevV || (s.vertpos === prevV && s.horzpos <= prevH && prevEnd - shift > s.vertpos)) && !cols) shift = prevEnd - s.vertpos
+      if (cellLineBack(s.vertpos, s.horzpos, k === 0, prev) && !cols) shift = prevEnd - s.vertpos
       if (k === 0) firstShift = shift
       lineTops.push(s.vertpos + shift)
-      prevV = s.vertpos
-      prevH = s.horzpos
-      prevEnd = s.vertpos + shift + s.textheight + (s.spacing ?? 0)
+      prev = { v: s.vertpos, h: s.horzpos, right: s.horzpos + s.horzsize, end: s.vertpos + s.textheight + (s.spacing ?? 0) }
+      prevEnd = prev.end + shift
       ext = Math.max(ext, s.vertpos + s.textheight + shift)
     })
     const baseV = (m.segs[0]?.vertpos ?? 0) + firstShift
@@ -687,6 +736,10 @@ export const reflowedParas = new WeakSet<Element>()
 export const cutPartStarts = new WeakSet<Element>()
 /** 다시 짜기가 앞 문단의 표가 끝나는 뒤 쪽에 놓은 문단. 앵커 줄 끝과 표 바닥이 같은 높이면 줄 자리만으로는 앵커 쪽에 이어지는 문단과 가를 수 없다 */
 export const belowSplit = new WeakSet<Element>()
+/** 다시 짜기가 참조 줄을 그 쪽에 두고 쪽 바닥에서 줄 단위로 가르기로 한 각주(하위 목록). 그리기(page-stories noteLinesByPage)가 드는 줄까지만 그 쪽에 놓는다 */
+export const lineSplitNotes = new WeakSet<Element>()
+/** 다시 짜기가 새 쪽 맨 위에서 시작한 문단 앞에 둔 각주만 든 쪽 수: 앞 쪽에서 넘어온 긴 각주가 쪽을 다 채워 본문 줄이 못 드는 쪽. 줄 자리로는 건너뛴 쪽을 알 수 없다 */
+export const noteOnlyPages = new WeakMap<Element, number>()
 /** 다시 짜기가 새 쪽 맨 위에서 시작한 문단. 제 표에 밀린 첫 줄은 앞 쪽 끝 줄보다 아래일 수 있어 줄 자리로는 쪽 넘김을 알 수 없다 */
 export const turnedParas = new WeakSet<Element>()
 /** 본문에서 다시 짠 문단의 떠 있는 위아래 배치 표: 첫 줄에서 문단 영역 위까지의 높이. 표에 밀린 줄과 제자리에 남은 줄을 줄 자리만으로는 가를 수 없어 다시 짜기가 적는다.

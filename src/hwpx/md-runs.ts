@@ -3,12 +3,13 @@
  * 블록 분해(parseMarkdownToBlocks), 인라인 span, run/문단 조립, PrvText.
  */
 
+import MarkdownIt from "markdown-it"
 import {
   CHAR_NORMAL, CHAR_BOLD, CHAR_ITALIC, CHAR_BOLD_ITALIC, CHAR_CODE,
   PARA_NORMAL, PARA_CODE,
   escapeXml, escapeTextXml,
 } from "./gen-ids.js"
-import { sanitizeHref, BARE_URL, gfmUrlEnd, isGfmUrl, unescapeHtml, unescapeLinkLabel } from "../utils.js"
+import { sanitizeHref, BARE_URL, gfmUrlEnd, isGfmUrl, unescapeLinkLabel } from "../utils.js"
 import { generateEquationXml, latexLikeToEqEdit } from "./equation-generate.js"
 import { splitGfmRow, splitHtmlCaption } from "../roundtrip/markdown-units.js"
 import { CELL_BR } from "../table/md-escape.js"
@@ -16,8 +17,32 @@ import { inlineMatches, isMaskStars, stripInline } from "./md-emphasis.js"
 import { plainScripts } from "../script-tags.js"
 import { leadsWithDate } from "../shared/numbering.js"
 import { imageRefUrl, MD_IMAGE_REF_RE } from "../shared/image-ref.js"
+import { isParenNote, taskItemText } from "../shared/md-marks.js"
 import { charPrBook } from "../roundtrip/char-pr.js"
 import { EMPH_SCRIPT, EMPH_SUP, EMPH_SUB } from "../roundtrip/inline-edit.js"
+
+// ─── 문자 참조 (#481) ──
+
+/** 문자 참조 꼴. 이름이 맞는지는 markdown-it 이 가려 "R&D;" 는 글로 남는다 */
+export const CHAR_REF_RE = /&(?:#\d{1,7}|#x[\da-f]{1,6}|[a-z][a-z\d]{1,31});/gi
+/** renderHtml 과 같은 엔진: 푸는 참조와 맨 주소의 끝이 같다 */
+const mdIt = new MarkdownIt()
+
+/** 표지가 아니라 글자임을 알리는 표시. 원문 글자 "<br>"(\<br>·&lt;br&gt;)가 줄바꿈 태그와 구별된다. 글을 내기 전에 지운다 */
+export const LITERAL_MARK = "\uFDD5"
+
+/** 문자 참조 → 글자, renderHtml 과 같은 범위로 한 번만. 줄바꿈 글자(&#10;)는 화면에서처럼 빈칸이다. mark 는 푼 글자의 앞뒤에 두는 표시 */
+export function decodeCharRefs(text: string, mark = ""): string {
+  return text.replace(CHAR_REF_RE, ref => {
+    const c = mdIt.parseInline(ref, {})[0].children![0].content
+    return c === ref ? ref : mark + c.replace(/[\r\n]/, " ") + mark
+  })
+}
+
+/** 문자 참조가 든 맨 주소는 renderHtml 이 끊는 곳까지다: "https://a.kr&nbsp;참고" 의 참조는 주소 밖이라 풀고, 주소 안에서 시작한 것은 끝에 있어도 글자다 */
+export function bareUrlEnd(url: string): number {
+  return url.search(CHAR_REF_RE) < 0 ? url.length : mdIt.linkify.matchAtStart(url)?.lastIndex ?? url.length
+}
 
 // ─── 인라인 문서 컨텍스트 — 하이퍼링크·각주 (v4.5.0) ──
 //
@@ -159,7 +184,7 @@ export function buildPrvText(blocks: MdBlock[]): string {
   for (const b of blocks) {
     let text = b.text || (b.rows ? b.rows.map(r => r.join(" ")).join("\n") : "")
     if (b.type === "code_block" && (b.lang || "").toLowerCase() === "chart") text = "[차트]" // DSL 원문 노출 방지
-    else if (b.type === "html_table") text = text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()
+    else if (b.type === "html_table") text = decodeCharRefs(text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())
     // 문단·칸의 <br> 은 줄바꿈이다. 미리보기 글에 태그 글자로 넣지 않는다 (#250). 강조·이스케이프 표지와 그림도 걷는다(앞 1KB 만 쓰므로 그만큼만 읽는다)
     else if (b.type !== "code_block") text = inlinePlain(text.slice(0, 4096).replace(MD_IMAGE_REF_RE, "").split(/(`[^`]*`)/).map((seg, i) => (i % 2 ? seg : seg.replace(CELL_BR, "\n"))).join(""))
     if (!text.trim()) continue
@@ -172,11 +197,15 @@ export function buildPrvText(blocks: MdBlock[]): string {
 
 
 
+export type CellAlign = "center" | "right" | undefined
+
 export interface MdBlock {
   type: "paragraph" | "heading" | "table" | "html_table" | "code_block" | "equation" | "hr" | "blockquote" | "list_item"
   text?: string
   level?: number
   rows?: string[][]
+  /** 표의 열 정렬: 구분 줄에 ":-:"·"--:" 를 적은 열만. 적은 열이 없으면 두지 않는다 */
+  aligns?: CellAlign[]
   lang?: string
   ordered?: boolean
   indent?: number
@@ -224,13 +253,44 @@ function tableDepthIndex(lines: string[]): TableDepthIndex {
   return { pre, sufMin }
 }
 
-/** <caption> 안 HTML → 표 앞 문단 글 (줄바꿈 <br> 은 빈칸, 태그를 걷고 엔티티를 푼다) */
+/** 구분 줄 칸 → 열 정렬. ":--" 는 적지 않은 것과 같이 기본(양쪽) 정렬로 둔다 */
+function columnAligns(sepCells: string[]): CellAlign[] | undefined {
+  const aligns = sepCells.map((c): CellAlign => /-:\s*$/.test(c) ? (/^\s*:/.test(c) ? "center" : "right") : undefined)
+  return aligns.some(Boolean) ? aligns : undefined
+}
+
+/** <caption> 안 HTML → 표 앞 문단 글 (줄바꿈 <br> 은 빈칸, 태그를 걷는다). 문자 참조는 문단이 푼다 */
 function captionText(inner: string): string {
-  return unescapeHtml(inner.replace(/<br\s*\/?>/gi, " ").replace(/<[^<>]*>/g, "")).replace(/\s+/g, " ").trim()
+  return inner.replace(/<br\s*\/?>/gi, " ").replace(/<[^<>]*>/g, "").replace(/\s+/g, " ").trim()
 }
 
 /** 바로 아래 "---" 가 있어도 제목이 아닌 줄: 정렬 지시·그림·참고(※)·항목 부호로 시작하거나 문장("…다.", "끝.")·날짜("2026. 12. 14.")로 끝나는 줄 */
 const NOT_TITLE_RE = /^(?:<(?:center|right)>|!\[[^\]]*\]\(|[※＊□■○●◎◦ㅇ▪▸⇒☞])|[가-힣\d)\]][.。]$|\d\.\s*\([월화수목금토일]\)$/
+
+/** 바깥 | 를 쓰지 않은 표의 구분 줄: "--- | :-:". | 가 하나는 있어야 해 구분선·제목 밑줄과 겹치지 않는다 */
+const LOOSE_SEP_RE = /^ {0,3}:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$/
+const looseCells = (line: string): string[] => splitGfmRow(`|${line.trim()}`).map(c => c.replace(/\\\|/g, "|"))
+
+/** 바깥 | 를 쓰지 않은 표(GFM: "이름 | 값⏎--- | ---")를 i 줄부터 읽는다. 머리 줄과 구분 줄의 칸 수가 같아야 표다. 표가 아니면 null */
+function looseTable(lines: string[], i: number): { rows: string[][]; aligns?: CellAlign[]; end: number } | null {
+  if (i + 1 >= lines.length || !LOOSE_SEP_RE.test(lines[i + 1])) return null
+  const head = looseCells(lines[i]), sep = looseCells(lines[i + 1])
+  if (head.length < 2 || head.length !== sep.length) return null
+  const rows = [head]
+  let end = i + 2
+  // | 가 없는 줄부터는 표 밖이다(GFM 은 빈 줄까지 한 칸 행으로 본다): 표 바로 아래 붙여 쓴 문단이 칸에 들어가지 않게.
+  // 끝 칸이 빈 줄("주소 | ")은 칸이 하나로 세어져도 표의 줄이다
+  for (; end < lines.length && /(?<!\\)\|/.test(lines[end]) && !/^\s*(?:#{1,6}\s|>|`{3}|~{3})/.test(lines[end]); end++) {
+    const row = lines[end].trimStart().startsWith("|") ? splitGfmRow(lines[end]).map(c => c.replace(/\\\|/g, "|")) : looseCells(lines[end])
+    if (row.length > 0) rows.push(row)
+  }
+  return { rows, aligns: columnAligns(sep), end }
+}
+
+/** 네 칸 넘게(또는 탭으로) 들여 쓴 코드 블록 여는 줄 */
+const DEEP_FENCE_RE = /^( {4,}|[ \t]*\t[ \t]*)(`{3,}|~{3,})([^`]*)$/
+/** 인용 표지: 겹친 것까지 한 번에. ">= 90점" 은 부등호다 */
+const QUOTE_MARK_RE = /^(?:\s*>(?!=))+/
 
 /** 문서 첫 줄 "---" 부터 닫는 "---" 까지가 YAML 머리말(첫 줄이 영문 키: 값, 나머지는 키·들여 쓴 줄·목록)이면 그 다음 줄 번호, 아니면 0.
  * 한글 키("일시: …")와, 키 없이 제목(#)·목록·들여 쓴 글뿐인 것은 구분선 사이에 쓴 본문이라 남긴다 */
@@ -255,6 +315,8 @@ export function parseMarkdownToBlocks(md: string): MdBlock[] {
   let inBunim = false
   // HTML 표 닫힘 판정표: 처음 <table 줄을 만날 때 한 번 만든다
   let tableDepth: TableDepthIndex | null = null
+  // 여기서부터 끝까지 닫는 줄이 없는 코드 블록 표지: 줄마다 다시 훑지 않는다
+  const unclosed = new Set<string>()
 
   while (i < lines.length) {
     const line = lines[i]
@@ -309,6 +371,19 @@ export function parseMarkdownToBlocks(md: string): MdBlock[] {
 
     // 코드블록
     const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    // 목록 항목 아래로 더 들여 쓴 블록("- 항목" 다음 4칸): 닫는 표지가 있을 때만. 종전엔 표지와 코드가 문단 글로 찍혔다
+    const deep = fenceMatch ? null : DEEP_FENCE_RE.exec(line)
+    if (deep && !unclosed.has(deep[2])) {
+      let end = i + 1
+      while (end < lines.length && !lines[end].trimStart().startsWith(deep[2])) end++
+      if (end < lines.length) {
+        const indent = new RegExp(`^[ \\t]{0,${deep[1].length}}`)
+        blocks.push({ type: "code_block", text: lines.slice(i + 1, end).map(l => l.replace(indent, "")).join("\n"), lang: deep[3].trim() })
+        i = end + 1
+        continue
+      }
+      unclosed.add(deep[2])
+    }
     if (fenceMatch) {
       const fence = fenceMatch[1]
       const lang = fenceMatch[2].trim()
@@ -371,6 +446,7 @@ export function parseMarkdownToBlocks(md: string): MdBlock[] {
     if (line.trimStart().startsWith("|")) {
       const tableRows: string[][] = []
       let sepSeen = false
+      let aligns: CellAlign[] | undefined
       while (i < lines.length && lines[i].trimStart().startsWith("|")) {
         const row = lines[i]
         // 구분행 판정 — GFM처럼 헤더 직후(2행째) 1회만 인정. 각 구분 셀은 `:?-+:?` 꼴
@@ -378,30 +454,38 @@ export function parseMarkdownToBlocks(md: string): MdBlock[] {
         // 유지되고(- 필수), 본문 위치의 `| - | - |`('해당없음' 표기)는 데이터 행으로 보존
         if (tableRows.length === 1 && !sepSeen) {
           const sepCells = row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|")
-          if (sepCells.every(c => /^\s*:?-+:?\s*$/.test(c))) { sepSeen = true; i++; continue }
+          if (sepCells.every(c => /^\s*:?-+:?\s*$/.test(c))) { sepSeen = true; aligns = columnAligns(sepCells); i++; continue }
         }
         const cells = splitGfmRow(row).map(c => c.replace(/\\\|/g, "|"))
         if (cells.length > 0) tableRows.push(cells)
         i++
       }
-      if (tableRows.length > 0) blocks.push({ type: "table", rows: tableRows })
+      if (tableRows.length > 0) blocks.push({ type: "table", rows: tableRows, ...(aligns ? { aligns } : {}) })
       continue
     }
 
     // 인용문 — 공백줄 없는 연속 > 라인은 한 블록으로 조인(개행 결합 — 줄 경계 보존),
     // 빈 > 줄에서만 분리. 개조식 프리셋에서 줄마다 ※ 참고로 쪼개지는 것 방지 (v4.0.5).
     // 렌더가 분기: 실측 프리셋은 ※ 1문단(공백 결합), 기본은 줄별 문단(종전 시각 유지)
-    if (line.trimStart().startsWith("> ")) {
+    // 표지 뒤 빈칸은 없어도 되고(">인용"), 들여 쓴 줄과 겹친 표지("> > 글"·">> 글")도 인용이다(CommonMark). 종전엔 표지가 글자로 찍혔다.
+    // 글자 "\>" 는 이스케이프라 걸리지 않는다. 겹 인용은 단을 따로 그리지 않고 한 인용으로 둔다
+    if (QUOTE_MARK_RE.test(line)) {
       const quoteLines: string[] = []
-      while (i < lines.length && (lines[i].trimStart().startsWith("> ") || lines[i].trimStart().startsWith(">"))) {
-        quoteLines.push(lines[i].replace(/^>\s?/, "").trim())
+      while (i < lines.length && QUOTE_MARK_RE.test(lines[i])) {
+        quoteLines.push(lines[i].replace(QUOTE_MARK_RE, "").replace(/^ /, ""))
         i++
       }
       let joined: string[] = []
-      for (const ql of quoteLines) {
-        if (ql) { joined.push(ql); continue }
+      for (let q = 0; q < quoteLines.length; q++) {
+        const ql = quoteLines[q].trim(), code = /^(`{3,}|~{3,})([^`]*)$/.exec(ql)
+        const end = code ? quoteLines.findIndex((l, k) => k > q && l.trimStart().startsWith(code[1])) : -1
+        if (ql && end < 0) { joined.push(ql); continue }
         if (joined.length) blocks.push({ type: "blockquote", text: joined.join("\n") })
         joined = []
+        if (end > 0) { // 인용 안의 코드 블록
+          blocks.push({ type: "code_block", text: quoteLines.slice(q + 1, end).join("\n"), lang: code![2].trim() })
+          q = end
+        }
       }
       if (joined.length) blocks.push({ type: "blockquote", text: joined.join("\n") })
       continue
@@ -455,8 +539,14 @@ export function parseMarkdownToBlocks(md: string): MdBlock[] {
         indent = listStack.length - 1
       }
       const ordered = /\d/.test(listMatch[2])
-      blocks.push({ type: "list_item", text: listMatch[3].trim(), ordered, indent, marker: listMatch[2] })
+      blocks.push({ type: "list_item", text: taskItemText(listMatch[3].trim()), ordered, indent, marker: listMatch[2] })
       i++; continue
+    }
+
+    const loose = looseTable(lines, i)
+    if (loose) {
+      blocks.push({ type: "table", rows: loose.rows, ...(loose.aligns ? { aligns: loose.aligns } : {}) })
+      i = loose.end; continue
     }
 
     // setext 제목: 글 줄 바로 다음 줄이 "===" 이면 1단계, "---" 이면 2단계 제목(CommonMark). 종전엔 "제목\n===" 를 문단 두 개로,
@@ -561,16 +651,21 @@ function splitScriptSpans(spans: InlineSpan[]): InlineSpan[] {
 // ("[^" 4만 번에 4.3초). 각주 이름도 같다
 export const LINK_DEST = String.raw`[^()]*(?:\([^()]*\)[^()]*)*`
 const LINK_RE = new RegExp(String.raw`\[\^([^[\]\s]+)\]|\[([^[\]]*)\]\((${LINK_DEST})\)`, "g")
+/** 코드 구간을 먼저 잡는다: 코드 속 "[글](주소)"·"[^1]" 는 글자다. 백틱을 품은 코드는 두 개로 감싼다(`` `a` ``) */
+const CODE_OR_LINK_RE = new RegExp("(?<!`)``(?!`)[^`]+(?:`[^`]+)*``(?!`)|`[^`]+`|" + LINK_RE.source, "g")
 const PLAIN_LINK_RE = new RegExp(String.raw`\[([^[\]]*)\]\((${LINK_DEST})\)`, "g")
 /** 그림 참조 `![alt](대상)` 정규식 본문: 잡기 묶음 1 = alt */
 export const MD_IMAGE_SRC = String.raw`!\[([^[\]]*)\]\(${LINK_DEST}\)`
 export const IMAGE_RE = new RegExp(MD_IMAGE_SRC, "g")
-const BARE_URL_IN_MARKDOWN = new RegExp("`[^`]+`|\\]\\(" + LINK_DEST + "\\)|<(https?:\\/\\/[^\\s<>\\x00]*)>|(" + BARE_URL + ")", "gi")
+/** 이메일 자동 링크 `<a@b.kr>` 의 주소(CommonMark 6.5). "mailto:" 를 적은 것도 받는다. 밑줄은 이스케이프 센티널로 가려져 있을 수 있다 */
+const EMAIL_AUTOLINK = String.raw`(?:mailto:)?(?:[\w.!#$%&'*+/=?^{|}~-]|\x00\d+\x00)+@[a-z\d](?:[a-z\d-]*[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]*[a-z\d])?)*`
+const BARE_URL_IN_MARKDOWN = new RegExp("`[^`]+`|\\]\\(" + LINK_DEST + "\\)|<(https?:\\/\\/[^\\s<>\\x00]*|" + EMAIL_AUTOLINK + ")>|(" + BARE_URL + ")", "gi")
 const STARS_IN_MARKDOWN = new RegExp("`[^`]+`|\\]\\(" + LINK_DEST + "\\)|(\\*{3,})", "g")
 const INLINE_MATH_REGEX = new RegExp("`[^`]+`|\\]\\(" + LINK_DEST + String.raw`\)|(?<!\$)\$(?![\s$])([^$\n]*?[^\s$])\$(?![\d$])`, "g")
-/** 수식·그림 센티널 \x00mN\x00·\x00pN\x00 — 앞 이스케이프 센티널(\x00N\x00)의 닫는 \x00 에 'mN' 글이 이어진 꼴은 제외 */
-const MATH_SENTINEL = /(?<!\x00\d+)\x00m(\d+)\x00/
-const PIC_SENTINEL = /(?<!\x00\d+)\x00p(\d+)\x00/
+/** 수식·그림·링크(코드 구간도) 센티널 \x00mN\x00·\x00pN\x00·\x00lN\x00 — 앞 이스케이프 센티널(\x00N\x00)의 닫는 \x00 에 'mN' 글이 이어진 꼴은 제외 */
+const MATH_SENTINEL = /(?<!\x00[mpl]?\d+)\x00m(\d+)\x00/
+const PIC_SENTINEL = /(?<!\x00[mpl]?\d+)\x00p(\d+)\x00/
+const LINK_SENTINEL = /(?<!\x00[mpl]?\d+)\x00l(\d+)\x00/
 
 /** 첨자 태그 한 쌍. 안쪽 글에 꺾쇠가 있어도 된다("<sup><시행령 제2조></sup>") */
 const SCRIPT_TAG = /(?<!\\)<(sup|sub)>([^<]*(?:<(?!\/?su[pb]>)[^<]*)*)<\/\1>/g
@@ -593,7 +688,7 @@ export function markHtmlScripts(html: string): string {
   })
 }
 
-export function parseInlineMarkdown(text: string, opts?: { scripts?: boolean; pics?: boolean }): InlineSpan[] {
+export function parseInlineMarkdown(text: string, opts?: { scripts?: boolean; pics?: boolean; markLiterals?: boolean }): InlineSpan[] {
   // 마크다운 백슬래시 이스케이프(\* \~ \| \< \$ 등 — kordoc 파서 escapeGfm·escapeLiteralDollar 출력 포함)를
   // 센티널로 마스킹 — 강조/링크 정규식이 이스케이프된 문자를 델리미터로 오인해
   // 소비하는 것을 차단. span 조립 후 리터럴로 복원한다.
@@ -604,16 +699,20 @@ export function parseInlineMarkdown(text: string, opts?: { scripts?: boolean; pi
   })
   // 맨 http(s) 주소(GFM 자동 링크)도 글자로 — escapeGfm 이 이스케이프하지 않고 내는 "https://a.kr/_x_/" 를 강조로 읽지 않는다.
   // 자동 링크 <주소>(QR 값 등)는 [주소](주소) 링크로 — 꺾쇠가 글에 남지 않는다. 인라인 코드·링크 대상 `](…)` 은 그대로
+  const literal = (s: string): string => `\x00${literals.push(s) - 1}\x00`
+  // 이메일 자동 링크 <a@b.kr> 도 같다: 종전엔 꺾쇠째 글자로 찍히고 링크가 없었다
+  const mailLink = (auto: string): string => {
+    const mail = auto.replace(/\x00(\d+)\x00/g, (_, k: string) => literals[+k])
+    return `[${literal(mail)}](${literal(/^mailto:/i.test(mail) ? mail : `mailto:${mail}`)})`
+  }
   text = text.replace(BARE_URL_IN_MARKDOWN, (m: string, auto: string | undefined, url: string | undefined, at: number, s: string) => {
-    if (auto) {
-      literals.push(auto)
-      return `[\x00${literals.length - 1}\x00](${sanitizeHref(auto)})`
-    }
+    if (auto && /^https?:/i.test(auto)) return `[${literal(auto)}](${literal(auto)})`
+    if (auto) return mailLink(auto)
     if (!url || !isGfmUrl(url, s, at + url.length)) return m
     // GFM 이 링크 밖으로 빼는 끝 문자는 돌려준다: "**문의: www.ntis.go.kr**" 의 닫는 ** 까지 주소로 가려 두 표지가 글자로 찍혔다
-    const n = gfmUrlEnd(url)
-    literals.push(url.slice(0, n))
-    return `\x00${literals.length - 1}\x00${url.slice(n)}`
+    const end = bareUrlEnd(url)
+    const n = Math.min(gfmUrlEnd(url), end)
+    return literal(url.slice(0, n)) + url.slice(n).replace(CHAR_REF_RE, (ref, i: number) => n + i < end ? literal(ref) : ref)
   })
   // 가린 번호의 별("010-****-1234")은 강조 표지가 아니라 글자다
   let masked = false
@@ -654,32 +753,40 @@ export function parseInlineMarkdown(text: string, opts?: { scripts?: boolean; pi
 
   let spans: InlineSpan[]
   if (inlineDoc) {
-    // 링크·각주 채널 (v4.5.0) — [text](url)은 href span 그룹으로, [^id]는 note span으로.
-    // 세그먼트 단위로 강조를 파싱하므로 링크 경계를 걸치는 강조(**a [b](u)**)는 리터럴 유지.
-    spans = []
-    let last = 0
-    for (const m of text.matchAll(LINK_RE)) {
-      const idx = m.index!
-      if (idx > last) spans.push(...emphasisSpans(text.slice(last, idx)))
-      if (m[1] !== undefined) {
-        const def = inlineDoc.inNote ? undefined : inlineDoc.footnotes.get(m[1])
-        if (def !== undefined) spans.push({ text: "", bold: false, italic: false, code: false, note: def })
-        else spans.push(...emphasisSpans(m[0])) // 정의 없는 마커 — 리터럴 보존
-      } else {
-        const anchor = m[2] ? unescapeLinkLabel(m[2]) : m[3] // 파서가 낸 라벨의 &#91;·&#93; 는 [·] 로 (escapeLinkLabel)
-        // 대상 안 이스케이프(\( \_ …)는 센티널로 가려져 있다: 글자로 되살린 뒤 주소로 (센티널째 살균하면 "A_0B1" 이 됐다)
-        const href = sanitizeHref(m[3].replace(/\x00(\d+)\x00/g, (_, k: string) => literals[+k] ?? "").trim()) ?? undefined
-        const sub = emphasisSpans(anchor)
-        if (href) for (const s of sub) s.href = href
-        spans.push(...sub)
+    // 링크·각주 채널 (v4.5.0): [text](url)은 href span 그룹으로, [^id]는 note span으로.
+    // 센티널 \x00lN\x00 로 떼어 두고 문단 전체의 강조를 읽은 뒤 되꽂는다(수식·그림과 같다). 링크마다 글을 갈라 강조를 따로 읽던 때는
+    // "**[공고문](주소)**" 의 두 ** 가 짝을 못 찾아 글자로 찍혔다. 되꽂을 때 바깥 강조를 물려준다.
+    // 코드 구간도 함께 떼어 둔다: 코드 속 별이 바깥 강조와 짝을 이루면 백틱 짝이 문단 끝까지 어긋났다("**가 `a**b` 나**")
+    const links: InlineSpan[][] = []
+    const masked = text.replace(CODE_OR_LINK_RE, (m: string, id: string | undefined, label: string, dest: string) => {
+      if (m[0] === "`") {
+        const code = m[1] === "`" ? m.slice(2, -2).replace(/^ (.*\S.*) $/s, "$1") : m.slice(1, -1)
+        return `\x00l${links.push([{ text: code, bold: false, italic: false, code: true }]) - 1}\x00`
       }
-      last = idx + m[0].length
+      if (id !== undefined) {
+        const def = inlineDoc!.inNote ? undefined : inlineDoc!.footnotes.get(id)
+        if (def === undefined) return m // 정의 없는 마커: 글자 그대로
+        return `\x00l${links.push([{ text: "", bold: false, italic: false, code: false, note: def }]) - 1}\x00`
+      }
+      const anchor = label ? unescapeLinkLabel(label) : imageRefUrl(dest) // 파서가 낸 라벨의 &#91;·&#93; 는 [·] 로 (escapeLinkLabel)
+      // 대상 안 이스케이프(\( \_ …)는 센티널로 가려져 있다: 글자로 되살린 뒤 주소로 (센티널째 살균하면 "A_0B1" 이 됐다)
+      // 주소 뒤 제목(` "설명"`)과 꺾쇠(<주소>)는 주소가 아니다: 그림 참조와 같은 규칙으로 먼저 뗀다
+      const url = decodeCharRefs(imageRefUrl(dest)).replace(/\x00(\d+)\x00/g, (_, k: string) => literals[+k] ?? "").trim()
+      if (label && isParenNote(url)) return m
+      const href = sanitizeHref(url) ?? undefined
+      const sub = emphasisSpans(anchor)
+      if (href) for (const s of sub) s.href = href
+      return `\x00l${links.push(sub) - 1}\x00`
+    })
+    spans = emphasisSpans(masked.replace(/`/g, literal)) // 짝 없는 백틱은 글자다
+    if (links.length > 0) {
+      spans = spans.flatMap(span => !LINK_SENTINEL.test(span.text) ? [span] : span.text.split(LINK_SENTINEL).flatMap((part, k): InlineSpan[] =>
+        k % 2 ? links[+part].map(s => ({ ...s, bold: s.bold || (span.bold && !s.code), italic: s.italic || (span.italic && !s.code) })) : part ? [{ ...span, text: part }] : []))
     }
-    if (last < text.length) spans.push(...emphasisSpans(text.slice(last)))
     if (spans.length === 0) spans.push({ text, bold: false, italic: false, code: false })
   } else {
     // 종전 경로 — 링크는 텍스트만 추출
-    text = text.replace(PLAIN_LINK_RE, (_, t, u) => t ? unescapeLinkLabel(t) : u)
+    text = text.replace(PLAIN_LINK_RE, (m, t, u) => !t ? u : isParenNote(u) ? m : unescapeLinkLabel(t))
     spans = emphasisSpans(text)
     if (spans.length === 0) spans.push({ text, bold: false, italic: false, code: false })
   }
@@ -692,12 +799,14 @@ export function parseInlineMarkdown(text: string, opts?: { scripts?: boolean; pi
       k % 2 ? [{ ...span, text: "", pic: pics[+part] }] : part ? [{ ...span, text: part }] : []))
   }
   // 센티널 → 리터럴 복원. 인라인 코드·수식 안은 CommonMark처럼 이스케이프 처리가
-  // 없으므로 백슬래시까지 원문 그대로 되살린다.
+  // 없으므로 백슬래시까지 원문 그대로 되살린다. 문자 참조도 표지를 다 읽은 여기서 푼다: 푼 글자("&#42;" 의 *)는 표지가 아니다
+  const mark = opts?.markLiterals ? LITERAL_MARK : ""
   for (const span of spans) {
-    if (!span.text.includes("\x00")) continue
+    const raw = span.code || span.math
+    if (!raw) span.text = decodeCharRefs(span.text, mark)
     span.text = span.text.replace(/\x00(\d+)\x00/g, (_, i) => {
       const c = literals[+i] ?? ""
-      return span.code || span.math ? "\\" + c : c
+      return raw ? "\\" + c : mark + c + mark
     })
   }
   return scripts ? splitScriptSpans(spans) : spans
@@ -718,7 +827,7 @@ export function parseInlineMarkdown(text: string, opts?: { scripts?: boolean; pi
 /**
  * 줄 전체 굵게의 바깥 ** 가 벗겨진 원고("전담기관**(비영리법인) **지정 등", "전문가****, 공동위원장 위촉")는 짝 없는 ** 가
  * 글자로 찍혔다. 짝을 못 찾은 ** 가 남고, 문단을 ** 로 감싸면 모든 ** 가 짝을 이룰 때만 감싼다(굵게 바깥·보통 안쪽).
- * 각주 표시 "단가** 적용" 처럼 감싸도 짝이 안 맞는 꼴과 링크·각주가 든 문단(강조가 링크 경계를 넘지 못한다)은 그대로
+ * 각주 표시 "단가** 적용" 처럼 감싸도 짝이 안 맞는 꼴과 링크·각주가 든 문단은 그대로
  */
 function rewrapStrippedBold(text: string): string {
   if (!text.includes("**") || text.search(LINK_RE) >= 0 || /^[\s*]|[\s*]$/.test(text)) return text
@@ -823,13 +932,8 @@ export function boxPara(text: string, paraPrId: number, charPrId: number, mapCha
   return `<hp:p paraPrIDRef="${paraPrId}" styleIDRef="0">${generateRuns(text.replace(MD_IMAGE_REF_RE, "$1"), charPrId, mapCharId)}</hp:p>`
 }
 
-/** 원문 글자 "<br>"(\<br>)의 < 뒤에 두는 표시. 이스케이프를 푼 뒤에도 줄바꿈 태그와 구별된다 */
-const LITERAL_BR = "\uFDD5"
-const markLiteralBr = (text: string): string =>
-  text.includes("\\<") ? text.replace(/\\([\s\S])(?=(br\s*\/?>)?)/gi, (m, c: string, br: string | undefined) => c === "<" && br ? m + LITERAL_BR : m) : text
-
 export function generateRuns(text: string, defaultCharPr: number = CHAR_NORMAL, mapCharId?: (id: number) => number): string {
-  const spans = parseInlineMarkdown(markLiteralBr(text), { scripts: inlineDoc?.scripts, pics: true })
+  const spans = parseInlineMarkdown(text, { scripts: inlineDoc?.scripts, pics: true, markLiterals: true })
   const mapped = (id: number) => (mapCharId ? mapCharId(id) : id)
   const out: string[] = []
   // 연속 동일 href span 묶음을 fieldBegin/fieldEnd ctrl-run으로 감싼다 (extent = anchor)
@@ -866,7 +970,7 @@ export function generateRuns(text: string, defaultCharPr: number = CHAR_NORMAL, 
       continue
     }
     // 문단 안 <br> 은 한 문단 안 줄바꿈(hp:lineBreak)이다. 종전엔 "&lt;br&gt;" 글자로 들어갔다 (#250). 표 칸은 gen-table 이 먼저 문단으로 가른다
-    const body = (span.code ? escapeTextXml(span.text) : escapeTextXml(span.text).replace(/&lt;br\s*\/?&gt;/gi, "<hp:lineBreak/>")).replaceAll(LITERAL_BR, "")
+    const body = (span.code ? escapeTextXml(span.text) : escapeTextXml(span.text).replace(/&lt;br\s*\/?&gt;/gi, "<hp:lineBreak/>")).replaceAll(LITERAL_MARK, "")
     // 첨자 run 은 표시만 단다. 첨자 글자 모양은 header 가 다 모인 뒤 resolveScriptRuns 가 만든다
     out.push(`<hp:run charPrIDRef="${mapped(charId)}"><hp:t${span.script ? ` ${SCRIPT_RUN_ATTR}="${span.script}"` : ""}>${body}</hp:t></hp:run>`)
   }

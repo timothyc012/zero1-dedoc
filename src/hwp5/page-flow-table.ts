@@ -67,6 +67,20 @@ export function recordText(data: Buffer): string {
   return s
 }
 
+/** 문단 records[i, j) 에 앵커한, 쪽 아래에 붙인 위아래 배치 개체가 본문 바닥에서 차지하는 높이. 없으면 0 (hwpx/page-flow-table.ts 와 같다). 공통 속성
+ *  bit 0 글자처럼 취급, bit 3~4 vertRelTo(1 쪽), bit 5~7 세로 정렬(2 아래), bit 21~23 배치(1 위아래) */
+export function pageBottomReserve(records: HwpRecord[], i: number, j: number): number {
+  let h = 0
+  for (let k = i + 1; k < j; k++) {
+    const { tagId, level, data: c } = records[k]
+    if (tagId !== TAG_CTRL_HEADER || level !== 1 || c.length < 36 || !OBJECT_CTRLS.has(normalizeCtrlId(c.readUInt32LE(0)))) continue
+    const a = c.readUInt32LE(4)
+    if ((a & 1) !== 0 || ((a >>> 3) & 3) !== 1 || ((a >>> 5) & 7) !== 2 || ((a >>> 21) & 7) !== 1) continue
+    h = Math.max(h, c.readInt32LE(8) + c.readUInt32LE(20) + c.readInt16LE(32) + c.readInt16LE(34))
+  }
+  return h
+}
+
 /** 표가 뒤 글을 표 아래로 미는지(hwpx/page-boundary.ts tablePushesText 와 같다). 공통 속성 bit 0 글자처럼 취급, bit 3~4 vertRelTo(2·3 문단),
  *  bit 21~23 배치(0 어울림·1 위아래·2 글 뒤·3 글 앞), bit 10~12 가로 정렬 */
 export function tablePushesText(c: Buffer, bodyW: number): boolean {
@@ -79,7 +93,7 @@ export function tablePushesText(c: Buffer, bodyW: number): boolean {
   if (wrap !== 0) return false
   const w = c.readUInt32LE(16), ho = c.readInt32LE(12)
   const x0 = align === 2 || align === 4 ? bodyW - ho - w : align === 1 ? (bodyW - w) / 2 + ho : ho
-  return sideGap(x0 - c.readUInt16LE(28), x0 + w + c.readUInt16LE(30), bodyW) < SIDE_GAP_MIN
+  return sideGap(x0 - c.readInt16LE(28), x0 + w + c.readInt16LE(30), bodyW) < SIDE_GAP_MIN
 }
 
 /**
@@ -149,7 +163,7 @@ export function hwp5FlowTable(records: HwpRecord[], k: number, ce: number, depth
           // 문단 기준 글자처럼 아닌 어울림·위아래 배치 표의 저장 아래 끝(FlowPara.ext)
           const qa = q.data.length >= 36 ? q.data.readUInt32LE(4) : 1
           if ((qa & 1) === 0 && ((qa >>> 3) & 3) === 2 && ((qa >>> 21) & 7) <= 1 && q.data.readUInt32LE(20) < 2 ** 31)
-            para.ext = Math.max(para.ext ?? 0, Math.max(0, q.data.readInt32LE(8)) + q.data.readUInt16LE(32) + q.data.readUInt32LE(20) + q.data.readUInt16LE(34))
+            para.ext = Math.max(para.ext ?? 0, Math.max(0, q.data.readInt32LE(8)) + q.data.readInt16LE(32) + q.data.readUInt32LE(20) + q.data.readInt16LE(34))
           // 글자처럼 놓은 표: 칸 문단 쪽을 그 표 행에도 단다(TABLE 레코드 행 수 u16@4)
           const nti = q.data.length >= 8 && (q.data.readUInt32LE(4) & 1) === 1 ? findDirectTable(records, y + 1, e, q.level + 1) : -1
           if (nti >= 0 && records[nti].data.length >= 8) (para.inline ??= []).push({ key: y, rows: records[nti].data.readUInt16LE(4) })
@@ -159,7 +173,7 @@ export function hwp5FlowTable(records: HwpRecord[], k: number, ce: number, depth
         if (q.tagId === TAG_CTRL_HEADER && q.data.length >= 36 && normalizeCtrlId(q.data.readUInt32LE(0)) === CTRL_ID_GSO && records[y + 1]?.tagId !== TAG_LIST_HEADER) {
           const a = q.data.readUInt32LE(4)
           if ((a & 1) === 0 && ((a >>> 3) & 3) === 2 && ((a >>> 21) & 7) === 1 && q.data.readUInt32LE(20) < 2 ** 31) {
-            (para.objs ??= []).push({ vertOffset: Math.max(0, q.data.readInt32LE(8)), height: q.data.readUInt32LE(20), outTop: q.data.readUInt16LE(32), outBottom: q.data.readUInt16LE(34) })
+            (para.objs ??= []).push({ vertOffset: Math.max(0, q.data.readInt32LE(8)), height: q.data.readUInt32LE(20), outTop: q.data.readInt16LE(32), outBottom: q.data.readInt16LE(34) })
           }
         }
         if (q.tagId === TAG_PARA_TEXT) para.text += recordText(q.data)
@@ -181,7 +195,8 @@ export function hwp5FlowTable(records: HwpRecord[], k: number, ce: number, depth
   }
   return {
     key: k, rows, cells, cellSplit: (tattr & 3) >= 2, repeatHeader: ((tattr >>> 2) & 1) === 1,
-    outTop: c.readUInt16LE(32), outBottom: c.readUInt16LE(34), declared: c.readUInt32LE(20),
+    // 바깥 여백은 부호 있는 16비트다. −1(0xFFFF)을 65535 로 읽으면 행마다 본문을 넘어 표가 행 수만큼 쪽을 차지했다(rhwp issue9817 근로복지지표 보고서 한컴 2020 PDF 332쪽을 942쪽으로)
+    outTop: c.readInt16LE(32), outBottom: c.readInt16LE(34), declared: c.readUInt32LE(20),
     vertOffset: Math.max(0, c.readInt32LE(8)),
     ...(pageRel ? { pageRel } : {}),
   }

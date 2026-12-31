@@ -51,9 +51,11 @@ export function anchorsOf(table: IRTable, limit = table.rows): Anchor[] {
 
 /** 오름차순 좌표 합집합 — 앞 조각 경계는 그대로 두고(조각 안 경계는 클립 격자가 0.3pt 로 이미 가름), 뒤 조각 경계는 앞 조각 경계와
  *  하나씩 짝지어(가까운 쌍부터) 같은 경계로 본다. 짝 없는 뒤 조각 경계는 새 경계다. 두 조각 경계가 같은 수로 차례차례 1pt 안이면 같은
- *  짜임이 쪽마다 조금 어긋난 것(세금포인트 보도자료 108.06/108.54·151.48/150.52·183.50/184.46)이라 PART_COL_TOL 로 짝짓고, 짜임이
- *  다르면 클립 좌표 오차(PART_COL_SNAP) 안만 짝짓는다 — 쪽마다 칸 짜임이 바뀌는 표는 1pt 떨어진 경계도 원본 격자에서 따로 선다
- *  (석유사업법 과태료 금액 칸 189.4/190.3·338.1/339.1·445.4/446.4, 원본 76열 — 1pt 로 짝지으면 62열)
+ *  짜임이 쪽마다 조금 어긋난 것이라 PART_COL_TOL 로 짝짓고, 짜임이 다르면 클립 좌표 오차(PART_COL_SNAP) 안만 짝짓는다 — 쪽마다 칸
+ *  짜임이 바뀌는 표는 1pt 떨어진 경계도 원본 격자에서 따로 선다(석유사업법 과태료 금액 칸 189.4/190.3·338.1/339.1·445.4/446.4,
+ *  원본 76열 — 1pt 로 짝지으면 62열). 1pt 짝짓기를 넣게 한 세금포인트 보도자료(108.06/108.54·151.48/150.52·183.50/184.46)는 글 있는
+ *  머리 칸 경계가 어긋난 새 표로 판정돼(table-parts retypedHeader) 여기까지 오지 않는다. 지금 이 길은 머리 행을 되풀이하지 않는 조각과,
+ *  되풀이해도 글 있는 머리 칸 경계는 0.5pt 안에서 맞는 조각이 탄다
  *  @returns U 합집합, map 뒤 조각 경계 → 합집합 좌표 */
 function unionCoords(a: number[], b: number[]): { U: number[]; map: Map<number, number> } {
   // 경계 수가 같고 모두 차례로 PART_COL_TOL 안이면 같은 짜임이 조금 어긋난 것 — 그 밖에는 클립 좌표 오차(PART_COL_SNAP) 안만 같은 경계
@@ -90,7 +92,7 @@ const hasText = (t: string): boolean => t.replace(/\|/g, "") !== ""
  * @param prevBottom 앞 조각 밑변 y — 쪽 경계에 걸친 세로 병합 칸 글을 가린다 (mergeStraddlingCells)
  * @returns split — 경계 행을 쪼개진 행으로 보고 합쳤는지
  */
-export function joinSplitParts(prev: IRTable, pcx: number[], curr: IRTable, ccx: number[], dx = 0, prevBottom?: number, lex?: WrapLexicon): { table: IRTable; colXs: number[]; split: boolean; header: boolean; headerRows: number } | null {
+export function joinSplitParts(prev: IRTable, pcx: number[], curr: IRTable, ccx: number[], dx = 0, prevBottom?: number, lex?: WrapLexicon): { table: IRTable; colXs: number[]; split: boolean; header: boolean; headerRows: number; headerAt: number } | null {
   if (pcx.length !== prev.cols + 1 || ccx.length !== curr.cols + 1) return null
   const { U, map } = unionCoords(pcx, ccx)
   const cxU = ccx.map(v => map.get(v) ?? v)
@@ -379,7 +381,7 @@ export function joinSplitParts(prev: IRTable, pcx: number[], curr: IRTable, ccx:
   }
   // 머리 행 증거는 되풀이된 행에 글 있는 칸이 둘 이상일 때만 — 한 칸짜리 제목 행은 같은 제목의 상자를 쪽마다 새로 놓은 것과 구별이
   // 안 된다 (편람 기안문 "작성방법" 상자가 짝·홀 쪽에 하나씩 놓여 한 표로 이어졌다, HWPX 는 두 표)
-  return { table, colXs: U, split, headerRows: skip, header: headTextCount >= 2 }
+  return { table, colXs: U, split, headerRows: skip, headerAt: skip ? head : 0, header: headTextCount >= 2 }
 }
 
 /**
@@ -675,7 +677,7 @@ export function joinClipParts(prev: IRBlock, curr: IRBlock, pageHeights?: Map<nu
   }
   const res = joinSplitParts(pt, px, ct, xs, dx, prev.bbox?.y, lex)
   if (!res || ((shifted || foreign || within) && !res.split && !res.header)) return null
-  rememberPageHeaders(res.table, prev, curr, res.headerRows)
+  rememberPageHeaders(res.table, prev, curr, res.headerRows, res.headerAt)
   TABLE_COLXS.set(res.table, res.colXs)
   const ys = TABLE_ROWYS.get(pt)
   if (ys) TABLE_ROWYS.set(res.table, ys)

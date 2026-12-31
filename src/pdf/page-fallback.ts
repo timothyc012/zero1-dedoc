@@ -2,10 +2,11 @@
 
 import type { IRBlock, IRCell, BoundingBox, InlineStyle } from "../types.js"
 import { safeMin, safeMax } from "../utils.js"
-import { detectClusterTables, findTwoColumnProseCutX, type ClusterItem } from "./cluster-detector.js"
+import { detectClusterTables, findTwoColumnProseCutX, type ClusterItem, type ClusterTableResult } from "./cluster-detector.js"
+import { detectHeaderlessGrids } from "./cluster-grid.js"
 import { copyOcrTextGaps } from "../ocr/text-gaps.js"
 import { type NormItem, computeBBox, dominantStyle, groupByY, mergeLineSimple, mergeSuperscriptLines } from "./text-line.js"
-import { xyCutOrder } from "./xy-cut.js"
+import { columnGutter, xyCutOrder } from "./xy-cut.js"
 import { splitImagePanels } from "./image-panels.js"
 import { detectColumnGutter, detectPersistentColumnGutter, type ColRect } from "./two-column.js"
 import { detectColumns, extractWithColumns } from "./columns.js"
@@ -72,6 +73,14 @@ function persistentGutter(textRects: ColRect[]): number | null {
   if (cut === null) return null
   const whole = detectColumnGutter(textRects)
   return whole !== null && Math.abs(whole - cut) > 10 ? whole : cut
+}
+
+/** 세 열 넘게 줄을 맞춘 글이 표가 될 때만 그 블록을 낸다. 표가 되지 않은 열 글은 모든 줄이 한 문단이 되므로(업무계획에서 목록 한 쪽이 통째로) 줄 문단으로 읽는다 */
+function columnTableBlocks(yLines: NormItem[][], items: NormItem[], pageNum: number): IRBlock[] | null {
+  const columns = detectColumns(yLines)
+  if (!columns) return null
+  const blocks = columnTextToBlocks(extractWithColumns(yLines, columns), pageNum, computeBBox(items, pageNum), dominantStyle(items))
+  return blocks.some(b => b.type === "table") ? blocks : null
 }
 
 /**
@@ -176,11 +185,11 @@ export function extractPageBlocksFallback(items: NormItem[], pageNum: number, fu
     if (groups.length > 1 && groups.every(g => g.length < items.length)) return groups.flatMap(g => extractPageBlocksFallback(g, pageNum, false, detectTables, lex))
   }
 
-  if (clusterResults.length > 0) {
+  const pushTables = (found: ClusterTableResult[]) => {
     const ciToIdx = new Map<ClusterItem, number>()
     for (let ci = 0; ci < clusterItems.length; ci++) ciToIdx.set(clusterItems[ci], ci)
     const usedIndices = new Set<number>()
-    for (const cr of clusterResults) {
+    for (const cr of found) {
       for (const ci of cr.usedItems) {
         const idx = ciToIdx.get(ci)
         if (idx !== undefined) usedIndices.add(idx)
@@ -197,7 +206,9 @@ export function extractPageBlocksFallback(items: NormItem[], pageNum: number, fu
       const by = b.bbox ? (b.bbox.y + b.bbox.height) : 0
       return by - ay
     })
-  } else {
+  }
+  if (clusterResults.length > 0) pushTables(clusterResults)
+  else {
     // 2단계: 레거시 컬럼 감지 (3+ 열)
     // 2단 조판 본문(속기록류)은 들여쓰기 x-피크가 3+ 열로 오인돼 페이지 전체가
     // 행 인터리브 탭 텍스트로 뭉개진다 → 단 분리 경로에 위임
@@ -205,17 +216,14 @@ export function extractPageBlocksFallback(items: NormItem[], pageNum: number, fu
     // 프로즈 전용 검출이 불발하는 2단 지면(시험지 등 — 마커 다량·짧은 선지 줄)은
     // 기하 전용 거터 검출로 보강 (#64)
     if (proseCutX === null && fullPage) {
-      proseCutX = detectColumnGutter(items.map(i => ({ x: i.x, y: i.y, w: i.w, h: i.h > 0 ? i.h : i.fontSize })))
+      proseCutX = columnGutter(items)
     }
     const allYLines = mergeSuperscriptLines(groupByY(items))
     // 정렬이 산문으로 판정된 쪽(rejected.prose)은 그 열이 표 열의 증거가 아니다 — 열 표로 묶지 않고 XY-Cut 으로 읽는다
-    const columns = proseCutX !== null || !detectTables || rejected.prose > 0 ? null : detectColumns(allYLines)
+    const columnBlocks = proseCutX !== null || !detectTables || rejected.prose > 0 ? null : columnTableBlocks(allYLines, items, pageNum)
 
-    if (columns && columns.length >= 3) {
-      const tableText = extractWithColumns(allYLines, columns)
-      const bbox = computeBBox(items, pageNum)
-      pushAll(blocks, columnTextToBlocks(tableText, pageNum, bbox, dominantStyle(items)))
-    } else {
+    if (columnBlocks) pushAll(blocks, columnBlocks)
+    else {
       // 3단계: XY-Cut으로 읽기 순서 결정.
       // 2단 조판 본문은 전폭 제목/목차 줄이 X 프로젝션을 막아 XY-Cut이 단을 못
       // 가르는 경우가 있어(속기록 1면) 검출된 컷으로 직접 분리한다.
@@ -227,18 +235,16 @@ export function extractPageBlocksFallback(items: NormItem[], pageNum: number, fu
         ? splitTwoColumnProse(items, proseCutX)
         : xyCutOrder(items, gapThreshold, 0, undefined, minGap, lex)
 
-      for (const group of orderedGroups) {
-        if (group.length === 0) continue
+      const groups = orderedGroups.filter(group => group.length > 0).map(group => {
         const yLines = mergeSuperscriptLines(groupByY(group))
-
-        const groupColumns = detectTables ? detectColumns(yLines) : null
-        if (groupColumns && groupColumns.length >= 3) {
-          const tableText = extractWithColumns(yLines, groupColumns)
-          const bbox = computeBBox(group, pageNum)
-          pushAll(blocks, columnTextToBlocks(tableText, pageNum, bbox, dominantStyle(group)))
-        } else {
-          pushLineParagraphs(blocks, yLines, pageNum, lex)
-        }
+        return { yLines, table: detectTables ? columnTableBlocks(yLines, group, pageNum) : null }
+      })
+      // 다른 판정이 모두 표를 못 찾은 쪽에서만 머리 줄 없는 격자를 본다. 먼저 보면 더 잘게 나눈 표를 가로막는다(`ls -l` 출력 9열이 3열로)
+      const grids = proseCutX !== null || !detectTables || rejected.prose > 0 || groups.some(g => g.table) ? [] : detectHeaderlessGrids(clusterItems, pageNum, lex)
+      if (grids.length > 0) pushTables(grids)
+      else for (const { yLines, table } of groups) {
+        if (table) pushAll(blocks, table)
+        else pushLineParagraphs(blocks, yLines, pageNum, lex)
       }
     }
   }

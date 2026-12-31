@@ -180,14 +180,14 @@ describe("결함 4 — top/bottom 라벨 교정 (동작 동일성 고정)", () =
   })
   const heights = new Map([[1, 842], [2, 842], [3, 842]])
 
-  it("상단 반복 머리글과 하단 페이지 번호가 모두 제거된다", () => {
+  it("상단 반복 머리글은 첫 쪽에만 남고 하단 페이지 번호는 모두 제거된다", () => {
     const blocks: IRBlock[] = [
       para("기획재정부 보도자료", 1, 800), para("본문 1", 1, 400), para("- 1 -", 1, 20),
       para("기획재정부 보도자료", 2, 800), para("본문 2", 2, 400), para("- 2 -", 2, 20),
       para("기획재정부 보도자료", 3, 800), para("본문 3", 3, 400), para("- 3 -", 3, 20),
     ]
     const removed = removeHeaderFooterBlocks(blocks, heights, [])
-    assert.deepEqual(removed, [0, 2, 3, 5, 6, 8], "머리글+바닥글만 제거, 본문 유지")
+    assert.deepEqual(removed, [2, 3, 5, 6, 8], "머리글+바닥글만 제거, 본문 유지")
   })
 })
 
@@ -377,6 +377,13 @@ describe("결함 8 — 사이 본문을 건너뛴 리스트 중첩 순서 재배
     assert.equal(blocks[2].type, "list")
     assert.ok(blocks[2].text!.startsWith("나."), "나.는 본문 뒤 제자리")
     assert.equal(blocks[3].type, "list")
+  })
+
+  it("본문 뒤에서 이어진 같은 단계 항목은 앞 항목 밑으로 들어가지 않는다 (기록관리 안내서 FAQ 의 ②·③)", () => {
+    const blocks = ["가. 이관 대상", "① 폐지 기관", "설명이 이어지는 본문", "② 사무를 넘겨받은 기관", "③ 상급 기관", "1) 세부 절차", "2) 확인 절차", "나. 이관 시기"].map(para)
+    detectKoreanListBlocks(blocks)
+    assert.deepEqual(blocks.map(b => [b.text, (b.children ?? []).map(c => c.text)]), [["가. 이관 대상", ["① 폐지 기관"]], ["설명이 이어지는 본문", []],
+      ["② 사무를 넘겨받은 기관", []], ["③ 상급 기관", ["1) 세부 절차", "2) 확인 절차"]], ["나. 이관 시기", []]])
   })
 
   it("인접한 하위 항목 중첩은 기존과 동일하게 동작", () => {

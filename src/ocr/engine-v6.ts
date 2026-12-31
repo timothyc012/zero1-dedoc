@@ -136,7 +136,7 @@ export class GermanOcrEngine {
       if (tall.length >= detected.length * ORIENT_TALL_SHARE) {
         const sample = [...tall].sort((a, b) => b.h - a.h).slice(0, ORIENT_SAMPLE)
         const rots = [0, 90, 270] as const
-        const probe = await this.recognizeBoxes(rgba, width, sample.flatMap(box => rots.map(rot => ({ box, rot }))), t.recBatch, signal)
+        const probe = await this.recognizeBoxes(rgba, width, sample.flatMap(box => rots.map(rot => ({ box, rot }))), 1, signal)
         const mean = (k: number) => sample.reduce((sum, _, i) => sum + (probe[i * rots.length + k]?.confidence ?? 0), 0) / sample.length
         const [m0, m90, m270] = rots.map((_, k) => mean(k))
         const best = Math.max(m90, m270)
@@ -152,7 +152,7 @@ export class GermanOcrEngine {
       const wide = detected.filter(b => b.w >= b.h * FLIP_WIDE_RATIO)
       if (wide.length >= FLIP_MIN_BOXES) {
         const sample = [...wide].sort((a, b) => b.w - a.w).slice(0, ORIENT_SAMPLE)
-        const probe = await this.recognizeBoxes(rgba, width, sample.flatMap(box => ([0, 180] as const).map(rot => ({ box, rot }))), t.recBatch, signal)
+        const probe = await this.recognizeBoxes(rgba, width, sample.flatMap(box => ([0, 180] as const).map(rot => ({ box, rot }))), 1, signal)
         const mean = (k: number) => sample.reduce((sum, _, i) => sum + (probe[i * 2 + k]?.confidence ?? 0), 0) / sample.length
         if (mean(1) >= ORIENT_MIN_CONF && mean(1) >= mean(0) + ORIENT_GAIN) {
           stats.pageRotation = 180
@@ -162,7 +162,7 @@ export class GermanOcrEngine {
     }
     const rows = rowRules.length ? detected.flatMap(b => splitBoxAtRowRules(b, rowRules)) : detected
     const boxes = cellRules.length ? rows.flatMap(b => splitBoxAtCellRules(b, cellRules)) : rows
-    const reads = await this.recognizeBoxes(rgba, width, boxes, t.recBatch, signal, tuning.lineCandidates, tuning.chars)
+    const reads = await this.recognizeBoxes(rgba, width, boxes, 1, signal, tuning.lineCandidates, tuning.chars)
     const items: OcrItem[] = []
     const boxOf = new Map<OcrItem, Box>()
     const readOf = new Map<OcrItem, V6Read>()
@@ -191,7 +191,7 @@ export class GermanOcrEngine {
         const cut = midBlankRow(gray, b.w, b.h, inkStats(gray)) ?? valleyRow(gray, b.w, b.h, inkStats(gray))
         if (cut) halves.push({ it, top: sliceBoxY(b, b.y, b.y + cut[0]), bottom: sliceBoxY(b, b.y + cut[1], b.y + b.h) })
       }
-      const res = halves.length ? await this.recognizeBoxes(rgba, width, halves.flatMap(hv => [hv.top, hv.bottom]), t.recBatch, signal) : []
+      const res = halves.length ? await this.recognizeBoxes(rgba, width, halves.flatMap(hv => [hv.top, hv.bottom]), 1, signal) : []
       halves.forEach((hv, k) => {
         const a = res[2 * k], c = res[2 * k + 1]
         const need = Math.max(hv.it.confidence + 0.1, 0.85)

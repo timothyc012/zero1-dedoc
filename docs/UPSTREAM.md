@@ -215,3 +215,19 @@ Merged upstream 918bb1468 (v4.26.9) over 54faacd3, taking 4.26.6 to 4.26.9 toget
 Behaviour that changes for users: text watermarks in PDFs (for example 대외비) come out as the first paragraph of their page instead of inside tables and sentences. The "OCR applied" notice is no longer shown when OCR changed no page.
 
 OpenDataLoader (7af1d8f4d0c09f51ea1a5c6ba5f66e993286d109, unchanged evaluator, 200 PDFs, none missing): all 200 outputs are byte-identical to v4.26.5, both with OCR off (0.939549) and with automatic OCR (0.965507). The 29 HWP, HWPX and Office fixtures in `tests` also convert identically. German smoke, type check, build and `npm audit --omit dev` passed; 10,068 tests passed, none failed. The private Korean corpus was unavailable.
+
+## 2026-12-30 · Kordoc v4.26.30
+
+Merged upstream fe941f9e2 (v4.26.30) over c5d7e49db, taking 4.26.10 to 4.26.30 together (463 upstream commits, 22 conflicted files). Upstream moved code the fork had changed, so the fork's rules were re-applied at the new homes:
+
+- `src/pdf/header-footer.ts` now holds `removeHeaderFooterBlocks`; the fork's printed-page-counter and form-label rules (`pageShape`, `isFormLabel`, `hasPrintedPageCounter`) moved there from `block-detect.ts`.
+- `src/ocr/raster-ocr.ts` now holds `builtinOcrConfig` and `readUpright`. `ocrLanguage` still selects a non-default configuration, the handwriting re-read stays Korean-only, and `readUpright` reports the quarter or half turn it applied (`pageRotation`) so `pdf-ocr.ts` and `image-ocr.ts` can put it on `ocrLines` and restore block boxes to the source orientation. A page that was unwarped before turning keeps those knots; a page upstream unwarps only after turning carries no `dewarp` (its knots are in the turned raster, which `ocrLinesInPdfSpace` does not model).
+- `src/ocr/engine.ts` is upstream's worker-pool engine plus the generation-6 dispatch and the dictionary embedded in the rec model. `OcrTuning.recBatch` is gone upstream; the German engine passes 1, its old default, and still batches same-width lines on DirectML.
+- `src/pdf/line-wrap.ts`: a list continued on the next page follows upstream's `markContinuedList`, and the fork still recurses into nested children.
+- XLS/XLSX: upstream's hidden-text detection and the fork's cell provenance and uncached-formula warning run side by side.
+
+Tests changed for fork behaviour: `tests/release-metadata.test.ts` compares the plugin snapshots with the upstream version (4.26.30), not the fork version; the new Rovo case in `tests/setup-release.test.ts` uses the bundled-setup layout like the case above it; the timeout case in `tests/ocr-inv-flow.test.ts` lets page 1 read one line, because the fork reports an empty full-page OCR as `OCR_FAILED`; three `@src` quotes in `bench/ocr-proofs` follow the fork's `sliceBox` and `imageOcrItemsToBlocks`.
+
+The fork README was kept as is and `README-UPSTREAM.md` was not refreshed. `rust/hayro-pdf` stays on hayro 078e44a6 and now also patches `hayro-font` from `vendor/` (upstream's port of LaurenzV/hayro#1810).
+
+Type check and build passed; 12,801 tests passed, none failed, 165 skipped. `bench:office-cells`, `bench:heading-holdout`, `bench:pptx-holdout` and the German smoke were not run: their corpora are not in this checkout. OpenDataLoader and the private Korean corpus were not run either.

@@ -4,6 +4,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { classifyTable } from "../src/table/classifier.js"
 import type { IRCell, IRTable, TableClassificationKind, TableClassificationSummary } from "../src/types.js"
+import { assertGrowth, elapsed } from "./time-budget.js"
 
 const cell = (text: string, colSpan = 1, rowSpan = 1, extra: Partial<IRCell> = {}): IRCell => ({ text, colSpan, rowSpan, ...extra })
 /** 문자열 격자 → IRTable. "" 은 빈 셀, "@" 로 시작하면 병합 커버 칸(무시) */
@@ -97,5 +98,25 @@ describe("table classifier — uncertain", () => {
   it("빈 서식 표(라벨|빈칸 반복)는 semantic 으로 단정하지 않는다", () => {
     const s = classifyTable(tbl([["성명", "", "생년월일", ""], ["주소", "", "연락처", ""], ["소속", "", "직위", ""], ["비고", cell("", 3)]]))
     assert.notEqual(s.kind, "semantic-table", JSON.stringify(s))
+  })
+})
+
+/** sheet(500) 의 분류 결과: 고치기 전 분류기가 낸 값 그대로 */
+const EXPECT_500: TableClassificationSummary = { kind: "semantic-table", confidence: 0.82, semanticScore: 0.83, nonTabularScore: 0, reasons: ["grid-regularity", "high-active-density", "column-type-consistency"] }
+
+describe("table classifier — 큰 표", () => {
+  /** 행 수 n 의 8열 명단 꼴 표: 빈 행·긴 글·숫자·날짜가 섞인다 */
+  const sheet = (n: number): IRTable => tbl([
+    ["번호", "성명", "부서", "입사일", "금액", "비고", "주소", "연락처"],
+    ...Array.from({ length: n }, (_, i) => (i % 97 === 5 ? ["", "", "", "", "", "", "", ""]
+      : [String(i + 1), `이름${i}`, i % 3 ? "총무과" : "", `2026-01-${String(i % 28 + 1).padStart(2, "0")}`, `${i * 1000}`, i % 5 ? "" : "해당 없음에 대한 긴 설명 글입니다", `가온시 한빛로 ${i}`, "02-000-0000"])),
+  ])
+  it("반복 행 서명은 행마다 앵커 전체를 다시 거르지 않는다 (8배 크기에 시간 32배 미만)", async () => {
+    // 종전엔 행 수 × 칸 수로 5만 행 × 8열 시트의 extractTables 가 36초였다(parse 는 2.3초)
+    const small = sheet(3000), big = sheet(24000)
+    await assertGrowth(elapsed(() => classifyTable(small)), elapsed(() => classifyTable(big)), a => a * 32)
+  })
+  it("큰 표의 분류 결과는 종전과 같다", () => {
+    assert.deepEqual(classifyTable(sheet(500)), EXPECT_500)
   })
 })

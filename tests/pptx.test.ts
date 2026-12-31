@@ -43,6 +43,8 @@ interface SlideSpec {
   notesXml?: string
   /** 슬라이드 rels 에 추가할 <Relationship> */
   rels?: string
+  /** 노트 슬라이드 rels 에 추가할 <Relationship> */
+  notesRels?: string
 }
 
 /** 최소 PPTX 생성 — slides 는 발표 순서. 파일 번호는 order 로 뒤섞을 수 있다 */
@@ -75,6 +77,10 @@ ${slides.map((_, i) => `<Relationship Id="rId${i + 10}" Type="${REL}/slide" Targ
     if (s.notes !== undefined || s.notesXml !== undefined) {
       rels += `<Relationship Id="rIdN" Type="${REL}/notesSlide" Target="../notesSlides/notesSlide${n}.xml"/>`
       zip.file(`ppt/notesSlides/notesSlide${n}.xml`, slide(sp("sldImg", "") + sp("body", s.notesXml ?? para(s.notes!))))
+      if (s.notesRels !== undefined) {
+        zip.file(`ppt/notesSlides/_rels/notesSlide${n}.xml.rels`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${s.notesRels}</Relationships>`)
+      }
     }
     zip.file(`ppt/slides/_rels/slide${n}.xml.rels`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels}</Relationships>`)
@@ -272,6 +278,23 @@ describe("PPTX 파서", () => {
     assert.equal(result.blocks.find(b => b.type === "table")?.pageNumber, 1)
   })
 
+  it("병합 연속 칸을 hMerge·vMerge=\"true\" 로 적어도 가려진 칸 글을 내지 않는다", async () => {
+    const tc = (text: string, attrs = "") => `<a:tc${attrs}><a:txBody><a:bodyPr/>${para(text)}</a:txBody></a:tc>`
+    const table = (on: string, off: string) => `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="t"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm/>`
+      + `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="1"/><a:gridCol w="1"/><a:gridCol w="1"/></a:tblGrid>`
+      + `<a:tr h="1">${tc("부서", ` rowSpan="2"`)}${tc("1분기", ` gridSpan="2"`)}${tc("1분기", ` hMerge="${on}"`)}</a:tr>`
+      + `<a:tr h="1">${tc("부서", ` vMerge="${on}"`)}${tc("계획", ` hMerge="${off}"`)}${tc("실적", ` vMerge="${off}"`)}</a:tr>`
+      + `</a:tbl></a:graphicData></a:graphic></p:graphicFrame>`
+    for (const [on, off] of [["1", "0"], ["true", "false"]]) {
+      const result = await parse(await createPptx([{ xml: slide(table(on, off)) }]))
+      assert.ok(result.success)
+      const t = result.blocks.find(b => b.type === "table")?.table
+      assert.ok(t)
+      assert.deepEqual(t.cells.map(row => row.map(c => c.text)), [["부서", "1분기", ""], ["", "계획", "실적"]], on)
+      assert.deepEqual([t.cells[0][0].rowSpan, t.cells[0][1].colSpan], [2, 2], on)
+    }
+  })
+
   it("발표자 노트는 그 쪽 끝의 인용 문단이 된다", async () => {
     const buffer = await createPptx([{ xml: slide(sp("title", para("일정 안내"))), notes: "질의응답 시간을 10분 확보" }])
     const result = await parse(buffer)
@@ -314,6 +337,42 @@ describe("PPTX 파서", () => {
     assert.equal(result.success, true)
     if (!result.success) return
     assert.equal(result.blocks.find(b => b.quote)?.text, "발표자 노트:\n\n- 가\n- 나")
+  })
+
+  it("발표자 노트의 외부 하이퍼링크를 [글](주소)로 보존하고 위험 스킴은 평문으로 둔다", async () => {
+    const linked = `<a:p><a:r><a:t>출처: </a:t></a:r>`
+      + `<a:r><a:rPr><a:hlinkClick r:id="rId1"/></a:rPr><a:t>참고 </a:t></a:r>`
+      + `<a:r><a:rPr><a:hlinkClick r:id="rId1"/></a:rPr><a:t>자료</a:t></a:r>`
+      + `<a:r><a:t> 및 </a:t></a:r>`
+      + `<a:r><a:rPr><a:hlinkClick r:id="rId2"/></a:rPr><a:t>차단</a:t></a:r></a:p>`
+    const notesRels = `<Relationship Id="rId1" Type="${REL}/hyperlink" Target="https://example.com/spec" TargetMode="External"/>`
+      + `<Relationship Id="rId2" Type="${REL}/hyperlink" Target="javascript:alert(1)" TargetMode="External"/>`
+    const buffer = await createPptx([{ xml: slide(sp("title", para("개요"))), notesXml: linked, notesRels }])
+    const result = await parse(buffer)
+    assert.equal(result.success, true)
+    if (!result.success) return
+    assert.equal(result.blocks.find(b => b.quote)?.text, "발표자 노트: 출처: [참고 자료](https://example.com/spec) 및 차단")
+    assert.ok(result.markdown.includes("> 발표자 노트: 출처: [참고 자료](https://example.com/spec) 및 차단"))
+  })
+
+  it("노트나 슬라이드의 관계 파일이 비었거나 XML 이 아니어도 글은 내고 경고한다. 발표 순서를 정하는 관계는 실패로 알린다", async () => {
+    const linked = `<a:p><a:r><a:rPr><a:hlinkClick r:id="rId1"/></a:rPr><a:t>자료</a:t></a:r></a:p>`
+    const buffer = await createPptx([{ xml: slide(sp("title", para("개요"))), notesXml: linked, notesRels: "" }])
+    const broken = async (path: string, body: string) => {
+      const zip = await JSZip.loadAsync(buffer)
+      assert.ok(zip.file(path), path)
+      zip.file(path, body)
+      return parse(await zip.generateAsync({ type: "arraybuffer" }))
+    }
+    for (const body of ["", "\u0001zz"]) {
+      const notes = await broken("ppt/notesSlides/_rels/notesSlide1.xml.rels", body)
+      assert.ok(notes.success && notes.markdown.includes("> 발표자 노트: 자료"), JSON.stringify(notes))
+      assert.ok(notes.warnings?.some(w => w.code === "PARTIAL_PARSE" && w.message.includes("notesSlide1.xml.rels")))
+      const slideRels = await broken("ppt/slides/_rels/slide1.xml.rels", body)
+      assert.ok(slideRels.success && slideRels.markdown.includes("개요"), JSON.stringify(slideRels))
+      assert.ok(slideRels.warnings?.some(w => w.code === "PARTIAL_PARSE" && w.message.includes("slide1.xml.rels")))
+      assert.equal((await broken("ppt/_rels/presentation.xml.rels", body)).success, false)
+    }
   })
 
   it('show="false"인 슬라이드의 제목과 노트는 제외하고 원래 쪽 번호는 유지한다', async () => {

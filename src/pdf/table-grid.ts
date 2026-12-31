@@ -33,6 +33,8 @@ const MIN_COL_WIDTH = 15
 const NARROW_RUN_MIN_WIDTH = 12
 const NARROW_RUN_MAX_WIDTH = 20
 const NARROW_RUN_MIN = 4
+/** 세로선 끝이 가로선에 닿았다고 보는 거리, 두 세로선이 한 가로선에서 만날 때 겹쳐도 되는 길이 (pt) */
+const STAGGER_TOL = 2
 /** 최소 행 높이 (pt) */
 const MIN_ROW_HEIGHT = 6
 /** 좌표 병합 최소 tolerance (pt) — vertexRadius가 작아도 이 값 이하로 내려가지 않음 */
@@ -333,7 +335,7 @@ export function buildTableGrids(
     if (rowYs.length < 2 || colXs.length < 2) continue
 
     // 5. 그리드 검증: 최소 열 폭, 최소 행 높이
-    const validColXs = enforceMinWidth(colXs, MIN_COL_WIDTH, narrowRuns, fullHeightRuleXs(vLines, rowYs), gutterFree(rowLines, rowYs))
+    const validColXs = enforceMinWidth(colXs, MIN_COL_WIDTH, narrowRuns, fullHeightRuleXs(vLines, rowYs), gutterFree(rowLines, rowYs), narrowRuns ? staggeredRules(vLines, hLines) : undefined)
     const validRowYs = enforceMinHeight(rowYs, MIN_ROW_HEIGHT)
 
     if (validRowYs.length < 2 || validColXs.length < 2) continue
@@ -414,30 +416,47 @@ export function dropShadingClipGrids(clipGrids: TableGrid[], lineGrids: TableGri
 }
 
 /**
- * 선 표 조각 클립 격자 버리기 — 한컴 PDF 가 글이 칸을 채우는 몇 칸에만 클립을 걸면(여수 업무계획 정원표 "합계" 행 6~9급 네 칸) 그 칸들이
- * 작은 클립 표가 되어 먼저 글을 가져가고, 괘선으로 온전한 선 표는 그 칸이 빈 채 남고 값은 따로 1×4 표로 나갔다. 클립 격자의 행·열 경계가
- * 모두 품는 선 격자의 괘선 자리이고 안쪽 칸 경계마다 세로 괘선이 그어졌으며, 선 표 안 클립 격자를 다 합쳐도 선 표 면적의 절반 이하이면
- * (선 표 대부분에 클립이 없음) 선 표의 칸이지 따로 선 표가 아니다 — 선 표가 맡는다
+ * 선 표 조각 클립 격자 버리기. 한컴 PDF 는 선 표의 몇 칸에만 클립을 걸기도 한다. 그 칸들이 작은 클립 표가 되어 먼저 글을 가져가면 선 표는 그
+ * 칸이 빈 채 남고(여수 업무계획 정원표 "합계" 행 6~9급 네 칸), 클립이 절반 넘게 덮으면 선 표가 버려져 클립 없는 머리 줄과 첫 열이 표 밖 글이
+ * 된다(같은 문서 27쪽 예산표). 클립 격자의 행·열 경계가 선 표의 괘선 자리이고 칸 경계마다 세로 괘선이 있으면 선 표의 칸이다. 선 표 안 클립 격자를
+ * 다 합쳐도 절반 이하이거나, 클립 밖 글이 모두 안쪽 세로 괘선이 지나는 행에 있으면 선 표에 맡긴다
  */
-export function dropRuledFragmentClipGrids(clipGrids: TableGrid[], lineGrids: TableGrid[], verticals: LineSegment[], pageWidth: number, pageHeight: number): TableGrid[] {
+export function dropRuledFragmentClipGrids(clipGrids: TableGrid[], lineGrids: TableGrid[], verticals: LineSegment[], pageWidth: number, pageHeight: number, textPoints: ReadonlyArray<{ x: number; y: number }> = []): TableGrid[] {
   // 쪽 테두리 틀이 이어 붙인 선 격자(쪽을 거의 다 덮음)는 표가 아니다 — 그 안 클립 표들은 진짜 표다(hwp3 쪽 테두리 안 표)
   lineGrids = lineGrids.filter(l => l.bbox.x2 - l.bbox.x1 < pageWidth * 0.85 || l.bbox.y2 - l.bbox.y1 < pageHeight * 0.85)
   if (clipGrids.length === 0 || lineGrids.length === 0) return clipGrids
+  type Box = TableGrid["bbox"]
   const near = (a: number, b: number) => Math.abs(a - b) <= SHADE_CLIP_TOL
-  const area = (b: TableGrid["bbox"]) => Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1)
-  const inter = (a: TableGrid["bbox"], b: TableGrid["bbox"]) => area({ x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1), x2: Math.min(a.x2, b.x2), y2: Math.min(a.y2, b.y2) })
+  const area = (b: Box) => Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1)
+  const inter = (a: Box, b: Box) => area({ x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1), x2: Math.min(a.x2, b.x2), y2: Math.min(a.y2, b.y2) })
+  const inside = (b: Box, l: Box) => b.y1 >= l.y1 - SHADE_CLIP_TOL && b.y2 <= l.y2 + SHADE_CLIP_TOL
+  const holds = (b: Box, p: { x: number; y: number }) => p.x > b.x1 && p.x < b.x2 && p.y > b.y1 && p.y < b.y2
+  const clipped = (o: TableGrid) => o.cells?.filter(cell => !cell.filler) ?? []
+  /** 클립 격자의 행·열 경계가 선 표의 괘선 자리이고 칸 경계마다 세로 괘선이 있다. 표 바로 위아래의 단위 줄은 한 칸짜리 행으로 같은 격자에 든다 */
+  const fits = (c: TableGrid, l: TableGrid) => {
+    const cells = clipped(c)
+    return !c.clipParent && cells.some(cell => inside(cell.bbox, l.bbox))
+      && c.colXs.every(x => l.colXs.some(lx => near(lx, x)))
+      && c.rowYs.every(y => y > l.bbox.y2 + SHADE_CLIP_TOL || y < l.bbox.y1 - SHADE_CLIP_TOL || l.rowYs.some(ly => near(ly, y)))
+      && cells.every(({ bbox: b }) => inside(b, l.bbox)
+        ? b.x2 >= c.bbox.x2 - SHADE_CLIP_TOL || verticals.some(v => Math.abs(v.x1 - b.x2) <= SHADE_CLIP_TOL * 2
+          && Math.min(v.y2, b.y2) - Math.max(v.y1, b.y1) >= (b.y2 - b.y1) * 0.75)
+        : inter(b, l.bbox) <= 0 && near(b.x1, c.bbox.x1) && near(b.x2, c.bbox.x2))
+  }
+  // 클립 밖 글이 모두 안쪽 세로 괘선이 지나는 행에 있으면 그 글도 이 표의 칸 글이다. 위아래 표 사이의 제목·각주 줄에는 안쪽 세로 괘선이 없다
+  const cells = clipGrids.flatMap(clipped)
+  const torn = lineGrids.filter(l => {
+    // 클립 격자 하나가 선 표의 경계를 다 가지면 클립 없는 칸 글도 그 격자의 빈 칸에 든다. 선 표는 몸통에 없는 세로 괘선 자리에서 칸을 합친다
+    const whole = (c: TableGrid) => l.colXs.every(x => c.colXs.some(cx => near(cx, x))) && l.rowYs.every(y => c.rowYs.some(cy => near(cy, y)))
+    if (!clipGrids.every(c => inter(c.bbox, l.bbox) <= 0 || fits(c, l) && !whole(c))) return false
+    const outside = textPoints.filter(p => holds(l.bbox, p) && !cells.some(cell => holds(cell.bbox, p)))
+    const inner = verticals.filter(v => l.colXs.slice(1, -1).some(x => Math.abs(x - v.x1) <= SHADE_CLIP_TOL * 2))
+    return outside.length > 0 && outside.every(p => inner.some(v => Math.min(v.y1, v.y2) < p.y && Math.max(v.y1, v.y2) > p.y))
+  })
   return clipGrids.filter(c => {
-    if (!c.cells?.length || c.clipParent || c.cells.some(cell => cell.filler) || c.cells.length < 2) return true
-    const ruled = c.cells.every(cell => cell.bbox.x2 >= c.bbox.x2 - SHADE_CLIP_TOL || verticals.some(v =>
-      Math.abs(v.x1 - cell.bbox.x2) <= SHADE_CLIP_TOL * 2
-      && Math.min(v.y2, cell.bbox.y2) - Math.max(v.y1, cell.bbox.y1) >= (cell.bbox.y2 - cell.bbox.y1) * 0.75))
-    if (!ruled) return true
-    const hit = lineGrids.find(l =>
-      c.bbox.x1 >= l.bbox.x1 - SHADE_CLIP_TOL && c.bbox.x2 <= l.bbox.x2 + SHADE_CLIP_TOL
-      && c.bbox.y1 >= l.bbox.y1 - SHADE_CLIP_TOL && c.bbox.y2 <= l.bbox.y2 + SHADE_CLIP_TOL
-      && c.colXs.every(x => l.colXs.some(lx => near(lx, x))) && c.rowYs.every(y => l.rowYs.some(ly => near(ly, y)))
-      && clipGrids.reduce((sum, o) => sum + inter(o.bbox, l.bbox), 0) <= area(l.bbox) * SHADE_CLIP_MAX_AREA)
-    return !hit
+    const own = clipped(c).length
+    return !lineGrids.some(l => fits(c, l) && (torn.includes(l) || own >= 2 && own === c.cells!.length && inside(c.bbox, l.bbox)
+      && clipGrids.reduce((sum, o) => sum + inter(o.bbox, l.bbox), 0) <= area(l.bbox) * SHADE_CLIP_MAX_AREA))
   })
 }
 
@@ -573,9 +592,20 @@ function fullHeightRuleXs(vLines: LineSegment[], rowYs: number[]): number[] {
   return h > 0 ? vLines.filter(v => v.y2 - v.y1 >= h * 0.9).map(v => v.x1) : []
 }
 
-/** 최소 열 폭 보장 — 너무 좁은 열은 인접 열과 병합. 양쪽이 표를 내리긋는 괘선이고 안쪽 가로선 대부분이 끊기는 12pt 이상 안쪽 열(묶음 사이 빈 열)은 둔다. 맨 왼쪽 열은 세로쓰기 이름표 열일 수 있어 종전대로 합친다 */
+/** 두 자리의 세로선이 서로 다른 행의 칸 경계인가: 양 끝이 가로선에 닿고 세로 범위가 겹치지 않는다. 겹줄이나 장식 선은 나란히 놓인다
+ *  (규제영향분석서 "강화 | 5.입법예고" 행의 선과 10.5pt 옆 "기술 | 경쟁" 행의 선: 하나로 합치면 "강화 5.입법예고" 가 한 칸이 된다) */
+function staggeredRules(vLines: LineSegment[], hLines: LineSegment[]): (a: number, b: number) => boolean {
+  const at = (x: number) => vLines.filter(v => Math.abs(v.x1 - x) <= MIN_COORD_MERGE_TOL / 2)
+  const capped = (v: LineSegment) => [v.y1, v.y2].every(y => hLines.some(h => Math.abs(h.y1 - y) <= STAGGER_TOL && h.x1 <= v.x1 + STAGGER_TOL && h.x2 >= v.x1 - STAGGER_TOL))
+  return (a, b) => {
+    const p = at(a), q = at(b)
+    return p.length > 0 && q.length > 0 && p.every(v => q.every(w => Math.min(v.y2, w.y2) - Math.max(v.y1, w.y1) <= STAGGER_TOL)) && [...p, ...q].every(capped)
+  }
+}
+
+/** 최소 열 폭 보장 — 너무 좁은 열은 인접 열과 병합. 양쪽이 표를 내리긋는 괘선이고 안쪽 가로선 대부분이 끊기는 12pt 이상 안쪽 열(묶음 사이 빈 열)은 둔다. 서로 다른 행의 칸 경계(staggeredRules)도 둔다. 맨 왼쪽 열은 세로쓰기 이름표 열이거나 문단을 들여 쓴 틀일 수 있어(영문 계약서) 종전대로 합친다 */
 function enforceMinWidth(colXs: number[], minWidth: number, narrowRuns = true, fullRuleXs: number[] = [],
-  free: (a: number, b: number) => boolean = () => false): number[] {
+  free: (a: number, b: number) => boolean = () => false, staggered: (a: number, b: number) => boolean = () => false): number[] {
   const fullRule = (x: number): boolean => fullRuleXs.some(r => Math.abs(r - x) <= CONNECT_TOL)
   if (colXs.length <= 2) return colXs
   // 20pt 안 열이 NARROW_RUN_MIN 개 넘게 이어진 무리 안 경계는 12pt 까지 둔다
@@ -591,7 +621,7 @@ function enforceMinWidth(colXs: number[], minWidth: number, narrowRuns = true, f
     const prevX = result[result.length - 1]
     const w = colXs[i] - prevX
     const ruled = w >= NARROW_RUN_MIN_WIDTH && prevX !== colXs[0] && fullRule(prevX) && fullRule(colXs[i]) && free(prevX, colXs[i])
-    if (w < (inRun[i] || ruled ? NARROW_RUN_MIN_WIDTH : minWidth) && i < colXs.length - 1) {
+    if (w < (inRun[i] || ruled ? NARROW_RUN_MIN_WIDTH : minWidth) && i < colXs.length - 1 && !(prevX !== colXs[0] && staggered(prevX, colXs[i]))) {
       // 너무 좁으면 스킵 (다음 열과 병합)
       continue
     }

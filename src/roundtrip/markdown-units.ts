@@ -8,7 +8,7 @@
  * 대상이 된다 (builder와의 드리프트 자기 검증).
  */
 
-import type { IRTable } from "../types.js"
+import type { IRTable, PatchSkip } from "../types.js"
 import { MAX_COLS, MAX_ROWS, cellToMarkdown, escapeBlockStart, escapeGfm, gfmCellMarkdown, escapeHtmlCellText, hasInlineCellBlocks, noteSuffix, noteTableHtml, sanitizeText, visibleText } from "../table/builder.js"
 import { CELL_BR, GFM_UNESCAPE } from "../table/md-escape.js"
 import { closeAtBreaks } from "../table/break-marks.js"
@@ -337,6 +337,8 @@ export { sanitizeText }
 
 /** 수식을 고치거나 더하거나 지운 편집을 건너뛴 사유 */
 export const MATH_EDIT_SKIP = "수식 고치기·넣기·지우기는 미지원: 수식 앞뒤 글만 고칠 수 있음"
+/** 글을 그리는 개체(수식·겹친 글자·덧말·양식 개체)가 든 글에서 바뀐 자리를 못 잡았거나 그 개체의 글을 고친 편집 */
+export const DRAWN_ALIGN_SKIP = "수식·겹친 글자·양식 개체가 든 글을 원문과 맞대지 못함: 그 앞뒤 글만 고칠 수 있음"
 
 /** 매칭용 정규화 — sanitize + 공백 붕괴. 스캔 텍스트(IR 변환 전)와 IR 텍스트 양쪽에 적용.
  *  IR 은 리터럴 $ 를 \$ 로(escapeLiteralDollar), 태그 꼴 글자 "<sub>" 를 \<sub> 로(escapeLiteralTags) 담으므로 원문 쪽과 같게 푼다 */
@@ -641,6 +643,9 @@ export function parseHtmlTable(raw: string): HtmlRowInfo[] | null {
 export const AUTONUM_PREFIX_RE =
   /^(?:[0-9０-９a-zA-Z가-힣]{1,6}[.)\]:]|[([][0-9０-９a-zA-Z가-힣]{1,6}[)\]][.:]?|[ⅰ-ⅹⅠ-Ⅹ①-⑮][.)\]:]?)$/u
 
+/** 체크 상자로 쓰는 글자 하나 */
+const BOX_RE = /^[□☐☑☒■✓✔√]$/u
+
 /**
  * 편집 글에서 문단 머리 기호(자동 번호·글머리표 — 원문 글에 없고 파서가 IR 글 앞에 붙인 것)를 뗀다. 기호는 마크다운에 보이는 꼴
  * (PUA 글머리표는 표시값)로 맞댄다 — 원문 꼴로만 맞대면 표시값 "•" 를 못 알아봐 기호가 본문 글로 들어가 두 번 찍혔다(#179).
@@ -653,6 +658,8 @@ export function stripHeadMarker(blockText: string, edited: string): { text: stri
   if (!shown) return { text: edited }
   const toks = edited.split(" ")
   if (toks[0] === shown || toks[0] === raw) return { text: toks.slice(1).join(" ") }
+  // 상자를 켜거나 끈 줄("☐ 신청서" → "☑ 신청서"). 종전엔 새 상자를 글로 써서 상자가 두 번 찍혔다
+  if (BOX_RE.test(shown) && BOX_RE.test(toks[0])) return { text: toks.slice(1).join(" "), note: "문단 머리 기호(체크 상자)는 문단 모양이라 켜거나 끄지 않음: 글만 적용" }
   // 기호 앞에 글을 넣은 줄("[표시] • 본문") — 번호 꼴 판정보다 먼저 ("[표시]" 도 번호 꼴이다)
   const k = toks.findIndex(t => t === shown || t === raw)
   if (k > 0) return { text: [...toks.slice(0, k), ...toks.slice(k + 1)].join(" "), note: "문단 머리 기호(글머리표·자동 번호) 앞에 넣은 글은 기호 뒤에 넣음 — 기호는 문단 모양" }
@@ -684,9 +691,10 @@ export const CELL_TABLE = "\u0002"
  * HTML 셀 inner → 평문 라인: <br>·중첩 표에서 나누고 <img>·중첩 표는 빼며, 엔티티 복원(builder escapeHtmlCellText 의 역).
  * literal(원본 칸의 literalMarks)을 주면 칸 편집용: 부르는 쪽이 줄을 마크다운으로 읽으므로(styledInline) 글자인 표지와 태그 꼴 글자를 이스케이프해
  * 넘긴다. 종전엔 병합 칸의 다른 낱말만 고쳐도 가린 이름 "홍**,김**" 의 별표와 "`25년, `26년" 의 따옴표가 사라지고 글이 굵어졌다.
- * 원본 칸에 없던 표지는 편집자가 쓴 강조라 그대로 두어 서식이 된다. rows 는 글·그림·중첩 표를 칸에 놓인 차례대로 (빈 구간 제외)
+ * 원본 칸에 없던 표지는 편집자가 쓴 강조라 그대로 두어 서식이 된다. rows 는 글·그림·중첩 표를 칸에 놓인 차례대로 (빈 구간 제외).
+ * 생성은 decode 로 keepCellRefs 를 주어 엔티티를 남긴 글을 받는다: 링크·그림을 가른 뒤에 풀어야 푼 글자가 표지로 읽히지 않는다
  */
-export function htmlCellInnerToLines(inner: string, literal?: RegExp): { lines: string[]; hadNonText: boolean; rows: HtmlCellRow[] } {
+export function htmlCellInnerToLines(inner: string, literal?: RegExp, decode = unescapeHtml): { lines: string[]; hadNonText: boolean; rows: HtmlCellRow[] } {
   let hadNonText = false
   let work = inner
   const imgSrcs: string[] = [], imgAlts: string[] = []
@@ -702,7 +710,7 @@ export function htmlCellInnerToLines(inner: string, literal?: RegExp): { lines: 
       const m = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag)
       const src = m?.[1] ?? m?.[2]
       const alt = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag)
-      if (src) { imgSrcs.push(unescapeHtml(src)); imgAlts.push(unescapeHtml(alt?.[1] ?? alt?.[2] ?? "").trim()) }
+      if (src) { imgSrcs.push(unescapeHtml(src)); imgAlts.push(decode(alt?.[1] ?? alt?.[2] ?? "").trim()) }
       return src ? IMG_MARK : ""
     })
   }
@@ -716,11 +724,15 @@ export function htmlCellInnerToLines(inner: string, literal?: RegExp): { lines: 
   let taken = 0
   const rows = work.split(/<br\s*\/?>/gi).map((s): HtmlCellRow => {
     if (s === CELL_TABLE) return { text: "", images: [], alts: [], parts: [""], markdown: s }
-    const parts = unescapeHtml(s).split(IMG_MARK), from = taken, images = imgSrcs.slice(from, (taken += parts.length - 1))
+    const parts = decode(s).split(IMG_MARK), from = taken, images = imgSrcs.slice(from, (taken += parts.length - 1))
     return { text: parts.join("").trim(), images, alts: imgAlts.slice(from, taken), parts, markdown: parts.map((t, i) => (i ? `![image](${images[i - 1]})${t}` : t)).join("").trim() }
   }).filter(r => r.markdown)
   return { lines: rows.map(r => r.text).filter(Boolean), hadNonText, rows }
 }
+
+/** 엔티티를 풀지 않는다. 파서가 칸의 링크 글에 넣는 대괄호 표기 &amp;#91;·&amp;#93; 만 &#91;·&#93; 로 (escapeLinkLabel) */
+export const keepCellRefs = (html: string): string =>
+  html.replace(/\[[^[\]\n]*\]\(/g, label => label.replace(/&amp;(?=#9[13];)/g, "&"))
 
 /**
  * 셀 inner를 최상위 표 경계로 분할 — texts[i]는 i번째 표 앞 텍스트, 마지막은 뒤 텍스트
@@ -870,14 +882,20 @@ export function editedFromWideCols(trimmedMarkdown: string, wideMarkdown: string
 
 export function editedFromVisual(keepMarkdown: string, visualMarkdown: string, editedMarkdown: string): boolean {
   if (keepMarkdown === visualMarkdown) return false
-  const keep = new Set(splitMarkdownUnits(keepMarkdown).map(u => u.raw))
-  const visual = new Set(splitMarkdownUnits(visualMarkdown).map(u => u.raw))
+  const keepUnits = splitMarkdownUnits(keepMarkdown), visualUnits = splitMarkdownUnits(visualMarkdown), editedUnits = splitMarkdownUnits(editedMarkdown)
+  const keep = new Set(keepUnits.map(u => u.raw))
+  const visual = new Set(visualUnits.map(u => u.raw))
   let k = 0, v = 0
-  for (const u of splitMarkdownUnits(editedMarkdown)) {
+  for (const u of editedUnits) {
     if (keep.has(u.raw)) k++
     if (visual.has(u.raw)) v++
   }
-  return v > k
+  if (v <= k) return false
+  // 틀 하나가 문서 전부인 별표에서 첫 줄 뒤를 띄우면 그 줄만 기본 출력의 문단과 같아진다. 틀의 이어진 두 줄이 남아 있으면 keep 출력을 고친 것이다
+  // (기본 출력은 그 줄들을 빈 줄로 띄운 문단으로 낸다)
+  const joined = (units: MdUnit[]) => new Set(units.flatMap(u => u.kind === "text" ? u.lines.slice(1).map((l, i) => `${u.lines[i]}\n${l}`) : []))
+  const own = joined(keepUnits), other = joined(visualUnits)
+  return ![...joined(editedUnits)].some(p => own.has(p) && !other.has(p))
 }
 
 /**
@@ -913,7 +931,7 @@ export function noteMarksOf(footnoteText?: string): string[] {
  * 둘 다 떼고 본문만 맞댄다. 각주 글을 고치거나 지운 편집은 알리고 본문만 적용한다 (문단 경로와 같다)
  */
 export function splitCellNote(
-  before: string, after: string, skipped: Array<{ reason: string; before?: string; after?: string }>,
+  before: string, after: string, skipped: PatchSkip[],
   /** 각주 글을 고친 편집을 맡을 곳 — 처리했으면(적용했거나 제 이유로 알렸으면) true. 없거나 false 면 미지원으로 알린다 */
   editNote?: (origNote: string, newNote: string) => boolean,
 ): { before: string; after: string; noted: boolean } {
@@ -925,12 +943,36 @@ export function splitCellNote(
   let body = after
   if (am) {
     body = after.slice(0, am.index).trimEnd()
-    if (normForMatch(am[1]) !== normForMatch(bm[1]) && !editNote?.(bm[1], am[1])) skipped.push({ reason: NOTE_TEXT_UNSUPPORTED, before: bm[1], after: am[1] })
-  } else skipped.push({ reason: "각주 표기 삭제는 미지원 — 각주 유지, 본문만 적용", before: `(주: ${bm[1]})` })
+    if (normForMatch(am[1]) !== normForMatch(bm[1]) && !editNote?.(bm[1], am[1])) skipped.push({ reasonCode: "FOOTNOTE_TEXT", reason: NOTE_TEXT_UNSUPPORTED, before: summarize(bm[1]), after: summarize(am[1]) })
+  } else skipped.push({ reasonCode: "FOOTNOTE_MARK", reason: "각주 표기 삭제는 미지원 — 각주 유지, 본문만 적용", before: summarize(`(주: ${bm[1]})`) })
   const r = removeNoteMarks(body, marks)
-  if (r.missing.length) skipped.push({ reason: "각주 참조 부호 삭제는 미지원 — 각주 유지, 본문만 적용", before: r.missing.join(" ") })
+  if (r.missing.length) skipped.push({ reasonCode: "FOOTNOTE_MARK", reason: "각주 참조 부호 삭제는 미지원 — 각주 유지, 본문만 적용", before: summarize(r.missing.join(" ")) })
   return { before: removeNoteMarks(before.slice(0, bm.index).trimEnd(), marks).text, after: r.text, noted: true }
 }
+
+/**
+ * 문서에 써도 다시 읽으면 다른 글이 되는가: 파서가 빼거나 바꾸는 글자(개체 대체 글, 사용자 정의 영역 기호 등)가 들었다. 빈칸만 달라지는 글은
+ * 아니다. 낱말을 지워 빈칸이 겹친 줄이나 "발 표 자" 처럼 띄어 쓴 줄은 쓴 대로 넣는다
+ */
+export const rereadsDifferent = (text: string): boolean => sanitizeText(text).replace(/\s+/g, "") !== text.replace(/\s+/g, "")
+
+export const REREAD_SKIP = "다시 읽으면 다른 글이 되는 글(개체 대체 글 등)이라 적용하지 않음"
+
+/** 각주 표기로 끝나는 칸 줄 */
+export const isNotedLine = (line: string): boolean => /\(주: [\s\S]*\)$/.test(line.trim())
+
+/**
+ * 각주가 달린 칸의 옛 줄과 새 줄에서 각주 표기와 번호를 뗀다. 각주가 달린 줄이 편집본에 그대로 있을 때만 된다. 고치거나 지운 줄은 줄 수가
+ * 달라지면 짝을 가릴 수 없어 null
+ */
+export function notelessCellLines(orig: string[], next: string[]): { before: string[]; after: string[] } | null {
+  const bare = new Map(orig.filter(isNotedLine).map(l => [normForMatch(l), splitCellNote(l, l, []).before]))
+  const seen = next.filter(isNotedLine).map(normForMatch)
+  if (seen.some(l => !bare.has(l)) || [...bare.keys()].some(l => !seen.includes(l))) return null
+  const strip = (l: string): string => (isNotedLine(l) ? bare.get(normForMatch(l))! : l)
+  return { before: orig.map(strip), after: next.map(strip) }
+}
+export const NOTED_LINES_SKIP = "각주가 달린 줄을 고치거나 지우면서 칸의 줄 수를 바꾼 편집은 미지원"
 
 /** 각주 글을 고친 편집을 각주 문단에 옮기지 못할 때의 이유 (주석 안 표, 원문 각주와 못 맞댄 글) */
 export const NOTE_TEXT_UNSUPPORTED = "각주 텍스트 수정은 미지원 — 본문만 적용"
@@ -973,7 +1015,7 @@ export function planNoteEdits(origNote: string, newNote: string, bodies: string[
   for (let k = 0; k < before.length; k++) {
     if (normForMatch(after[k]) === before[k]) continue
     if (!after[k].trim()) return "각주 글 비우기는 미지원 — 각주 글 수정 미적용"
-    if (sanitizeText(after[k]) !== after[k]) return "공백 정규화 불안정 텍스트 — 각주 글 수정 미적용"
+    if (rereadsDifferent(after[k])) return REREAD_SKIP
     edits.push({ index: k, before: before[k], after: after[k] })
   }
   return edits

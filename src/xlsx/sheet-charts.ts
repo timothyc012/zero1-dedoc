@@ -4,7 +4,7 @@
  */
 import type JSZip from "jszip"
 import { DOMParser } from "../xml/dom.js"
-import { localName } from "../shared/xml.js"
+import { childrenByLocalName, localName } from "../shared/xml.js"
 import { blipEmbedId } from "../docx/xml.js"
 import { cleanImageAlt } from "../shared/image-alt.js"
 import { readZipEntry } from "../hwpx/parser-shared.js"
@@ -32,15 +32,24 @@ const relsPathOf = (part: string) => {
   return `${part.slice(0, i + 1)}_rels/${part.slice(i + 1)}.rels`
 }
 
+/** 파트의 관계(_rels/이름.rels). 속성 따옴표 종류·이름공간 접두사·문자 참조는 XML 표기일 뿐이라 DOM 으로 읽는다:
+ *  큰따옴표와 접두사 없는 꼴만 찾던 정규식은 Id='rId1' 로 적은 관계를 놓쳐 메모·링크·차트·그림이 경고 없이 빠졌다 */
 export async function readRels(zip: JSZip, part: string): Promise<Array<{ id: string; type: string; target: string; external: boolean }>> {
   const file = zip.file(relsPathOf(part))
   if (!file) return []
-  const xml = await readZipEntry(file, "text")
-  return [...xml.matchAll(/<Relationship\b[^>]*>/g)].map(m => ({
-    id: m[0].match(/\bId="([^"]+)"/)?.[1] ?? "",
-    type: m[0].match(/\bType="([^"]+)"/)?.[1] ?? "",
-    target: m[0].match(/\bTarget="([^"]+)"/)?.[1] ?? "",
-    external: /\bTargetMode="External"/.test(m[0]),
+  // 압축 해제 상한을 넘거나 깨진 엔트리의 오류는 삼키지 않는다: 시트를 못 읽었다는 경고가 된다
+  const xml = stripDtd(await readZipEntry(file, "xml"))
+  let root: Element
+  try {
+    root = new DOMParser().parseFromString(xml, "text/xml").documentElement as unknown as Element
+  } catch {
+    return [] // XML 이 아닌 관계 파트: 관계가 없는 것과 같다. 시트 글은 그대로 낸다
+  }
+  return childrenByLocalName(root, "Relationship").map(rel => ({
+    id: rel.getAttribute("Id") ?? "",
+    type: rel.getAttribute("Type") ?? "",
+    target: rel.getAttribute("Target") ?? "",
+    external: rel.getAttribute("TargetMode") === "External",
   })).filter(r => r.id && r.target)
 }
 
@@ -51,6 +60,8 @@ export async function readRels(zip: JSZip, part: string): Promise<Array<{ id: st
 export interface SheetPartReads {
   seen: Set<string>
   repeats: number
+  /** 스레드 댓글 작성자 id → 표시 이름(xl/persons). 스레드 댓글이 있는 시트를 처음 만날 때 읽는다 */
+  persons?: Map<string, string>
 }
 
 export const sheetPartReads = (): SheetPartReads => ({ seen: new Set(), repeats: 0 })
@@ -73,7 +84,7 @@ export async function sheetChartBlocks(zip: JSZip, sheetPath: string, page: numb
     const drawingFile = zip.file(drawingPath)
     if (!drawingFile || !firstRead(reads, "drawing", drawingPath, false)) continue
     const rels = new Map((await readRels(zip, drawingPath)).map(r => [r.id, resolvePart(drawingPath, r.target)]))
-    const doc = new DOMParser().parseFromString(stripDtd(await readZipEntry(drawingFile, "text")), "text/xml")
+    const doc = new DOMParser().parseFromString(stripDtd(await readZipEntry(drawingFile, "xml")), "text/xml")
     for (const el of [...doc.getElementsByTagName("*")]) {
       const name = localName(el)
       if (name !== "chart" && name !== "relIds") continue
@@ -88,7 +99,7 @@ export async function sheetChartBlocks(zip: JSZip, sheetPath: string, page: numb
       // 깨진 차트 파트는 건너뛰고 알린다(시트 표는 막지 않는다). 종전엔 경고 없이 버렸다
       const broken = (reason: string) => warnings?.push({ code: "PARTIAL_PARSE", page, message: `XLSX 차트·SmartArt 파트를 읽지 못해 건너뜁니다(${part}): ${reason}` })
       try {
-        const xml = await readZipEntry(file, "text")
+        const xml = await readZipEntry(file, "xml")
         const before = out.length
         if (name === "relIds") { for (const b of smartArtBlocks(xml, page)) out.push(b) } // 펼침 인자는 노드 수십만 개에서 스택을 넘긴다
         else {
@@ -130,7 +141,7 @@ export async function sheetDrawingItems(zip: JSZip, sheetPath: string, reads?: S
     const drawingPath = resolvePart(sheetPath, drawingRel.target)
     const file = zip.file(drawingPath)
     if (!file || !firstRead(reads, "shapes", drawingPath)) continue
-    const doc = new DOMParser().parseFromString(stripDtd(await readZipEntry(file, "text")), "text/xml")
+    const doc = new DOMParser().parseFromString(stripDtd(await readZipEntry(file, "xml")), "text/xml")
     // mc:Fallback 은 Choice 의 사본이거나 옛 Excel 용 안내 도형("This shape represents a table slicer…")이라 글이 아니다.
     // 문서 차례로 한 번 걸으며 Fallback 아래로는 내려가지 않는다: 도형마다 조상을 거슬러 Fallback 을 찾으면 그룹 2만 겹(21KB)이 23초였다
     const shapes: Element[] = []

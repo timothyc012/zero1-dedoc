@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { splitOcrProseRows } from "../src/ocr/ocr-prose-rows.js"
+import { splitOcrProseRows } from "../src/ocr/ocr-table-repair.js"
 import type { IRBlock, IRCell } from "../src/types.js"
 
 const c = (text: string, colSpan = 1, rowSpan = 1): IRCell => ({ text, colSpan, rowSpan })

@@ -19,7 +19,7 @@ import { isTextRunClipStrip } from "./grid-classify.js"
 import { extractLines, preprocessLines, filterPageBorderLines, closeOpenTableEdges, bridgeSplitColumnVerticals, buildTableGrids, extractCells, mapTextToCells, type TextItem, type TableGrid, type LineSegment } from "./line-detector.js"
 import { extendStraddledVerticals } from "./ocr-straddle-verticals.js"
 import { sideTabGlyphs } from "./cluster-detector.js"
-import { type NormItem, dominantStyle, groupByY, mergeLineSimple } from "./text-line.js"
+import { type NormItem, dominantStyle, groupByY, lineTracking, mergeLineSimple, sortLineByX, typedSpacePairs } from "./text-line.js"
 import { fillBlanks } from "./blank-fills.js"
 import { markUnderlineItems, wrapUnderlineRuns } from "./underline.js"
 import { foldFractionBars, maskBars } from "./fraction-bars.js"
@@ -44,6 +44,7 @@ import { stackedTableBands } from "./page-regions.js"
 import { maxOf, minOf, pushAll } from "./large-arrays.js"
 import { extractBlocksWithGrids } from "./page-grid-blocks.js"
 import { extractPageBlocksFallback } from "./page-fallback.js"
+import { drawnColumnDivider, splitAtDivider } from "./ruled-columns.js"
 export { isProseBesidePanel, attachParagraphNumbers } from "./page-table-blocks.js"
 export { columnTextToBlocks, extractPageBlocksFallback } from "./page-fallback.js"
 
@@ -134,7 +135,11 @@ export function extractPageBlocksWithLines(
   {
     let prev: { y: number; fs: number } | null = null
     for (const line of streamLines(items)) {
-      lex.addLine(mergeLineSimple(line))
+      const lineText = mergeLineSimple(line)
+      lex.addLine(lineText)
+      for (const pair of typedSpacePairs(line, lineText)) lex.addTypedPair(pair)
+      const tracking = lineTracking(sortLineByX([...line]))
+      if (tracking) lex.addTracking(tracking.fontSize, tracking.shift)
       // 넓은 줄(글자 크기 12배 이상) 사이 기준선 간격 — 줄 둘뿐인 묶음의 꺾임 판정 근거(bodyLineJoins)
       const fs = dominantStyle(line)?.fontSize ?? 0
       const left = minOf(line.map(i => i.x)), right = maxOf(line.map(i => i.x + i.w))
@@ -255,7 +260,7 @@ export function extractPageBlocksWithLines(
   // 선 표 몇 칸에만 걸린 클립 조각 격자도 선 표에 맡긴다 (dropRuledFragmentClipGrids)
   // 촘촘한 선 표 여러 행을 덮은 전폭 글 클립도 선 표에 맡긴다 (dropCoarseClipGrids)
   const tableClipGrids = dropCoarseClipGrids(
-    dropRuledFragmentClipGrids(dropHeadBandClipGrids(dropInsetClipGrids(dropShadingClipGrids(clipGrids, lineGrids, extracted.fillRects, verticals, horizontals), lineGrids), lineGrids), lineGrids, verticals, pageWidth, pageHeight),
+    dropRuledFragmentClipGrids(dropHeadBandClipGrids(dropInsetClipGrids(dropShadingClipGrids(clipGrids, lineGrids, extracted.fillRects, verticals, horizontals), lineGrids), lineGrids), lineGrids, verticals, pageWidth, pageHeight, items.map(it => ({ x: it.x + it.w / 2, y: it.y + it.h / 2 }))),
     lineGrids, verticals, items,
   )
   recordClipCellEdges(extendNestedShadedHeaders(tableClipGrids, lineGrids, horizontals, verticals, extracted.fillRects),
@@ -349,32 +354,18 @@ export function extractPageBlocksWithLines(
   }
 
   // Fallback: 기존 휴리스틱 (선이 없는 PDF). 단 안의 그림은 글이 없는 자리라 거터 판정에 점유 사각형으로 넘긴다
-  return (ocrItems ? ruledColumnBlocks(items, horizontals, verticals, pageWidth, pageHeight, pageNum, detectTables, lex) : null)
+  return ruledColumnBlocks(items, horizontals, verticals, pageWidth, pageHeight, pageNum, detectTables, lex)
     ?? extractPageBlocksFallback(items, pageNum, true, detectTables, lex, figures())
 }
 
 /**
- * OCR 쪽의 단 구분선 — 쪽 가운데(폭 40~60%)를 쪽 높이 45% 넘게 내리긋는 세로 괘선을 가로지르는 가로선이 없으면 두 단을 가르는 선이다.
- * 글이 적은 시험지 쪽(수학 "23. …" | "24. …")은 글만으로 단 틈을 못 찾아 두 단 줄을 이어 읽었다. 선 위(머리글)·두 단·선 아래(꼬리) 차례로
- * 읽는다. 선 양쪽에 글이 셋 이상씩 있을 때만
+ * 단 구분선을 그은 쪽을 선 위(머리글)·왼쪽 단·오른쪽 단·선 아래(꼬리글) 차례로 읽는다. 글이 적은 시험지 쪽(수학 "23. …" | "24. …")은
+ * 글의 자리만으로 두 단을 알아보지 못해 양쪽 줄을 이어 읽었다
  */
 function ruledColumnBlocks(items: NormItem[], horizontals: LineSegment[], verticals: LineSegment[], pageWidth: number, pageHeight: number,
   pageNum: number, detectTables: boolean, lex?: WrapLexicon): IRBlock[] | null {
-  const rule = verticals.find(v => {
-    const x = v.x1, top = Math.max(v.y1, v.y2), bottom = Math.min(v.y1, v.y2)
-    if (x < pageWidth * 0.4 || x > pageWidth * 0.6 || top - bottom < pageHeight * 0.45) return false
-    return !horizontals.some(h => Math.min(h.x1, h.x2) < x - 5 && Math.max(h.x1, h.x2) > x + 5 && h.y1 > bottom + 5 && h.y1 < top - 5)
-  })
-  if (!rule) return null
-  const x = rule.x1, top = Math.max(rule.y1, rule.y2), bottom = Math.min(rule.y1, rule.y2)
-  const mid = (it: NormItem) => it.y + it.h / 2
-  const head = items.filter(it => mid(it) > top), foot = items.filter(it => mid(it) < bottom)
-  const body = items.filter(it => mid(it) <= top && mid(it) >= bottom)
-  const left = body.filter(it => it.x + it.w <= x + 2)
-  const right = body.filter(it => it.x >= x - 2 && it.x + it.w > x + 2)
-  if (left.length < 3 || right.length < 3 || left.length + right.length !== body.length) return null
-  const read = (group: NormItem[], full: boolean) => group.length ? extractPageBlocksFallback(group, pageNum, full, detectTables, lex) : []
-  return [...read(head, false), ...read(left, false), ...read(right, false), ...read(foot, false)]
+  const divider = drawnColumnDivider(horizontals, verticals, pageWidth, pageHeight, items)
+  return divider && splitAtDivider(items, divider).flatMap(group => extractPageBlocksFallback(group, pageNum, false, detectTables, lex))
 }
 
 // ─── 취소선 감지 (ODL StrikethroughProcessor 포팅) ─────

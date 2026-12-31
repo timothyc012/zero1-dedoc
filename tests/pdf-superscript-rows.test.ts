@@ -10,7 +10,7 @@ import assert from "node:assert/strict"
 import { detectClusterTables, type ClusterItem } from "../src/pdf/cluster-detector.js"
 import { extractPageBlocksFallback } from "../src/pdf/page-blocks.js"
 import { cellTextToString } from "../src/pdf/cell-text.js"
-import { isAttachedScripts, type NormItem } from "../src/pdf/text-line.js"
+import { isAttachedScripts, mergeSuperscriptLines, type NormItem } from "../src/pdf/text-line.js"
 
 type Row = [y: number, fontSize: number, items: Array<[text: string, x: number, w: number]>]
 // 여성경제활동지원센터 공모전 보도자료 2쪽 (pdf.js 좌표, 연도 위첨자 7.7pt · 본문 12pt)
@@ -54,6 +54,52 @@ describe("첨자 행", () => {
       ["* 행안부급경사지, 국토부도로비탈면, 농식품부농지, 기후부발전시설·태양광·국립공원, 국가유산청국가유산,"])
     assert.deepEqual(extractPageBlocksFallback(items(SUP_CIRCLED, LINE_CIRCLED), 2).map(b => b.text),
       ["* ①디스플레이, ②항공, ③물류, ④유통, ⑤조선, ⑥자동차, ⑦가전, ⑧화학, ⑨병원, ⑩호텔"])
+  })
+
+  it("본문 줄의 빈자리에 맞게 올려 적은 날짜와 수는 세 글자를 넘어도 그 자리에 든다", () => {
+    // 업무계획(군 계획서) 169·419·686쪽: 단계마다의 시기, 금액의 국비·군비, 제방의 길이만 모은 줄이 본문 줄 위에 따로 나왔다
+    const text = (...rows: Row[]) => extractPageBlocksFallback(items(...rows), 1).map(b => b.text?.replace(/<\/?sup>/g, ""))
+    const steps: Row = [319, 15, [["❍", 72, 15], ["산업단지계획 승인", 94, 124], ["⇨", 257, 15], ["보상", 279, 30], ["⇨", 348, 15], ["착공", 370, 30], ["⇨", 438, 15], ["준공", 460, 30]]]
+    assert.deepEqual(text([326, 10, [["’26년上", 218, 32], ["’27년上", 308, 33], ["’27년下", 399, 32], ["’30년", 489, 23]]], steps),
+      ["❍ 산업단지계획 승인’26년上 ⇨ 보상’27년上 ⇨ 착공’27년下 ⇨ 준공’30년"])
+    const money: Row = [507, 14, [["-", 85, 8], ["벽지노선(62개노선, 1,641백만원", 100, 161], [")/비수익노선(46개노선, 3,200백만원", 311, 180], [")", 541, 5]]]
+    assert.deepEqual(text([513, 9, [["국476, 군1,165", 260, 51], ["도391, 군2,809", 490, 51]]], money),
+      ["- 벽지노선(62개노선, 1,641백만원국476, 군1,165)/비수익노선(46개노선, 3,200백만원도391, 군2,809)"])
+    assert.deepEqual(text([455, 9, [["83m", 191, 17], ["64m", 246, 17], ["133m", 301, 22], ["248m", 374, 22]]],
+      [449, 14, [["- 제방정비(안양", 92, 100], [", 회계", 208, 38], [", 왕주", 263, 38], [", 월포하", 323, 51], [")", 396, 5]]]),
+      ["- 제방정비(안양83m, 회계64m, 왕주133m, 월포하248m)"])
+  })
+
+  it("빈자리보다 넓거나 옆 글자와 떨어진 조각, 수식의 위끝은 본문 줄에 넣지 않는다", () => {
+    const host = items([319, 15, [["승인", 94, 40], ["⇨", 173, 15], ["보상", 195, 30]]])
+    const at = (text: string, x: number, w: number, fontSize = 10) => items([326, fontSize, [[text, x, w]]])
+    assert.equal(isAttachedScripts(at("’26년 상반기 중", 134, 36), host), true)
+    assert.equal(isAttachedScripts(at("’26년 상반기 중", 134, 60), host), false) // 다음 글자를 덮는다
+    assert.equal(isAttachedScripts(at("’26년 상반기 중", 142, 28), host), false) // 앞 글자와 떨어졌다
+    assert.equal(isAttachedScripts(at("’26년 상반기 중", 134, 36, 14), host), false) // 글자 크기가 비슷하다
+    // 큰 장 번호 옆의 제목(교통통계 연보 간지)
+    assert.equal(isAttachedScripts(items([594, 16, [["2024 국가교통통계(국내)", 109, 170]]]), items([566, 61, [["Ⅰ", 67, 44]]])), false)
+    assert.equal(isAttachedScripts(at("n=1,…,k+1", 134, 36), host), false)
+  })
+
+  it("위아래로 쌓인 OCR 한글 낱말은 첨자로 붙이지 않고, 각주 표지·분수·덧말은 종전대로 본문 줄에 든다", () => {
+    const ocr = (text: string, x: number, y: number, w: number, h: number): NormItem => ({ text, x, y, w, h, fontSize: Math.round(h / 0.9), fontName: "ocr", isHidden: false })
+    const lines = (a: NormItem, b: NormItem) => mergeSuperscriptLines([[a], [b]]).length
+    // 지도 이름표와 말풍선 두 줄(수능 한국사·국어 쪽 그림의 좌표): 아랫줄 상자가 윗줄까지 물어 윗줄 높이의 88%·63% 가 겹친다
+    assert.equal(lines(ocr("제주", 170, 759, 14, 8), ocr("빌레못동굴", 159, 751, 36, 15)), 2)
+    assert.equal(lines(ocr("포기는금물!", 659, 948, 42, 8), ocr("‘상호 대차’로해결!", 638, 935, 81, 18)), 2)
+    // 줄 위에 뜬 각주 표지: 줄 상자 안에 다 들거나 절반만 물어도 붙는다
+    for (const y of [756, 759]) assert.equal(lines(ocr("1)", 300, y, 8, 6), ocr("수집에 동의한 자료는 이용하지 않는다", 100, 750, 400, 12)), 1)
+    assert.equal(lines(ocr("1)", 130, 757, 8, 6), ocr("동의", 118, 750, 22, 12)), 1)
+    // 분수의 분자·분모(수능 수학 쪽 좌표)
+    assert.equal(lines(ocr("(77,1d:133", 609, 940, 45, 16), ocr("8", 637, 936, 23, 12)), 1)
+    // 긴 줄 위 한글 덧말
+    assert.equal(lines(ocr("행안부", 174, 104, 22, 8), ocr("* 급경사지, 도로비탈면, 농지, 발전시설", 62, 98, 470, 12)), 1)
+    // 한 줄이 옆으로 갈린 두 조각은 한 줄이다
+    assert.equal(lines(ocr("작성", 222, 752, 20, 8), ocr("신청서 목록", 159, 750, 58, 12)), 1)
+    // 텍스트층 글은 이 규칙을 타지 않는다
+    const text = (i: NormItem): NormItem => ({ ...i, fontName: "F" })
+    assert.equal(lines(text(ocr("제주", 170, 759, 14, 8)), text(ocr("빌레못동굴", 159, 751, 36, 15))), 1)
   })
 
   it("라틴 글자·연산자 든 조각(적분 위끝 \"3a+x\")은 다음 글자 앞에 붙어 있어도 첨자 행으로 흡수하지 않는다", () => {

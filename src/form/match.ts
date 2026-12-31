@@ -1,6 +1,6 @@
 /** 양식 필드 매칭 공용 유틸 — filler.ts, filler-hwpx.ts에서 공유 */
 
-import { LABEL_KEYWORDS, isBlankValue, isDatePlaceholder, isLabelCell } from "./recognize.js"
+import { LABEL_KEYWORDS, isBlankValue, isDatePlaceholder, isLabelCell, isItemHead, isNameSubLabel, endsWithLabelKeyword } from "./recognize.js"
 import type { FormField } from "../types.js"
 import { KordocError } from "../utils.js"
 
@@ -19,19 +19,33 @@ export type FillInput = FillValue | { value: FillValue; format?: string }
 
 // ─── 값 서식 변환 (claw-hwp secure-fill formatValue 이식) ─────────────
 
+/** 값의 숫자. 범위(02-450-7114~5)는 수 하나가 아니라서 빈 글: 모으면 다른 번호가 된다 */
+const digitsOf = (v: string): string => /\d\s*[~∼～]\s*\d/.test(v) ? "" : v.replace(/\D/g, "")
+
+/** 시각 하나: 14:30·14:30:05.0·14시 30분. "3시간" 은 아니다 */
+const CLOCK = /\d{1,2}(?:(?::\d{2}){1,2}(?:[.,]\d+)?|\s*시(?!간)(?:\s*\d{1,2}\s*분)?)/.source
+/** 날짜 뒤에 적은 시각(시각 범위·"14~16시"·시간대 포함)부터 끝까지 */
+const TIME_TAIL = new RegExp("(?<![\\d:])(?:\\d{1,2}\\s*[~∼～]\\s*(?=\\d{1,2}\\s*시))?" + CLOCK + "(?:\\s*[~∼～-]\\s*(?:(?:오전|오후)\\s*)?" + CLOCK + "|[+-]\\d{2}:?\\d{2})?\\D*$")
+/** 붙여 쓴 날짜와 시각: 20261225143000·20261225T1430 */
+const STAMP = /^(\D*\d{8})[T\s]?(?:[01]\d|2[0-3])[0-5]\d(?:[0-5]\d)?\D*$/
+
 function parseYMD(v: string): { y: string; yy: string; m: string; d: string } | null {
   let y: string, m: string, day: string
+  // 시각을 떼고 남은 수가 날짜 하나일 때만 읽는다. 종전엔 숫자를 모아 앞 8자리를 읽어 기간 2009.03 ~ 2012.02 가 2009-03-20 이 됐다
+  const parts = v.replace(TIME_TAIL, "").replace(STAMP, "$1").split(/[^0-9]+/).filter(Boolean)
   // 구분자(. - / 년월일 등)로 분리된 3토큰이면 미패딩 날짜(2026.7.5·2026년 7월 5일)로 우선 해석
-  const parts = v.split(/[^0-9]+/).filter(Boolean)
-  if (parts.length === 3) {
+  if (parts.length === 3 && /^(?:\d{4}|\d\d?)$/.test(parts[0])) {
     const [yp, mp, dp] = parts
     const yn = +yp
-    y = yp.length >= 3 ? yp : String(yn <= 29 ? 2000 + yn : 1900 + yn)
+    y = yp.length === 4 ? yp : String(yn <= 29 ? 2000 + yn : 1900 + yn)
     m = mp.padStart(2, "0")
     day = dp.padStart(2, "0")
+  } else if (parts.length > 2 || (parts.length === 2 && parts[0].length === 4 && parts[1].length === 2)) {
+    // 연월(2009.03·2009년 03월)은 일이 없어 원형을 둔다. 종전엔 200903 을 20년 9월 3일로 읽어 2020.09 를 적었다
+    return null
   } else {
-    const d = v.replace(/\D/g, "")
-    if (d.length >= 8) { y = d.slice(0, 4); m = d.slice(4, 6); day = d.slice(6, 8) }
+    const d = parts.join("")
+    if (d.length === 8) { y = d.slice(0, 4); m = d.slice(4, 6); day = d.slice(6, 8) }
     else if (d.length === 6) { const yy = +d.slice(0, 2); y = String(yy <= 29 ? 2000 + yy : 1900 + yy); m = d.slice(2, 4); day = d.slice(4, 6) }
     else return null
   }
@@ -40,21 +54,62 @@ function parseYMD(v: string): { y: string; yy: string; m: string; d: string } | 
   return { y, yy: y.slice(2), m, d: day }
 }
 
+/** 영문자 덩어리가 날짜 토큰만으로 이루어졌나. yyyy·mm·dd 는 yy·m·d 를 두 번 적은 것이라 이 셋만 본다: 긴 것과 짧은 것을 함께 두면 m 이 이어진 덩어리를 나누는 경우를 모두 따져 글자마다 시간이 1.6배가 됐다 */
+const DATE_TOKEN_RUN = /^(?:yy|m|d)+$/i
+const DATE_TOKEN = /yyyy|yy|mm|dd|m|d/gi
+/** 서식의 시각 자리: hh:mm·h시 m분 s초·hhmmss. 앞이 날짜 토큰이나 T 여도 시각이다(yyyymmddhhmm·ddThh:mm). 뒤의 Z 는 시각 자리 밖의 글자다(hh:mm:ssZ) */
+const CLOCK_SLOT = /(?<=^|[^a-z]|dT?)hh?(?::?mm?(?::?ss?)?|\s*시(?:\s*mm?\s*분(?:\s*ss?\s*초)?)?)(?![a-y])/gi
+
+/** 값에 적힌 시각 [시, 분, 초]. 시각이 없거나 둘(14:00~16:00)이면 null */
+function parseClock(v: string): [number, number, number] | null {
+  // 시간대(+09:00)는 둘째 시각이 아니다. 줄표는 시각 범위(14:00-16:00)와 같은 꼴이라 더하기 꼴만 뗀다
+  const tail = (TIME_TAIL.exec(v)?.[0] ?? "").replace(/\+\d{2}:?\d{2}(?=\D*$)/, "")
+  const found = STAMP.test(v) ? v.replace(/\D/g, "").slice(8).match(/../g) : /[~∼～]/.test(tail) ? null : tail.match(/\d+/g)
+  if (!found || (tail.match(new RegExp(CLOCK, "g")) ?? []).length > 1) return null
+  const [h, m = 0, s = 0] = found.map(Number)
+  // 숫자에 붙여 쓴 2:30pm 과 점을 찍은 p.m. 도 오후다
+  const hour = h < 12 && /오후|(?<![a-z])p\.?m\.?(?![a-z])/i.test(v) ? h + 12 : h === 12 && /오전|(?<![a-z])a\.?m\.?(?![a-z])/i.test(v) ? 0 : h
+  return hour <= 24 && m < 60 && s < 60 ? [hour, m, s] : null
+}
+
+/**
+ * 날짜 서식: yyyy·yy·mm·m·dd·d, 요일 ddd·aaa(금)·dddd·aaaa(금요일), 시각 hh:mm·h시 m분·hhmm.
+ * 영문자 덩어리 전체가 토큰일 때만 바꾼다: yyyymmdd 는 토큰이고 recommended·added 는 낱말이다. 값에 시각이 없는데 서식에 있거나, 모르는
+ * 토큰(mmm)이 들었거나, 토큰이 하나도 없으면 값을 그대로 돌려준다. 서식 글자(hh·mmm)가 칸에 적히면 안 된다
+ */
 function fmtDate(v: string, style: string): string {
   const p = parseYMD(v)
   if (!p) return v
-  // 토큰 치환(대소문자 무시 — yyyy-MM-dd 혼용 수용, 긴 것 우선). 단독 m/d(선행 0
-  // 제거)는 영문 리터럴(예: "amended")을 오염시키지 않게 영문자에 비인접일 때만 치환.
-  return (style || "yyyy-mm-dd")
-    .replace(/yyyy/gi, p.y).replace(/yy/gi, p.yy)
-    .replace(/mm/gi, p.m).replace(/dd/gi, p.d)
-    .replace(/(?<![a-z])m(?![a-z])/gi, String(+p.m))
-    .replace(/(?<![a-z])d(?![a-z])/gi, String(+p.d))
+  const tokens: Record<string, string> = { yyyy: p.y, yy: p.yy, mm: p.m, dd: p.d, m: String(+p.m), d: String(+p.d) }
+  const date = new Date(Date.UTC(+p.y, +p.m - 1, +p.d))
+  let clock = parseClock(v), filled = false, unknown = false
+  const out = (style || "yyyy-mm-dd")
+    .replace(CLOCK_SLOT, slot => {
+      if (!clock) { unknown = true; return slot }
+      const [h, m, s] = clock
+      filled = true
+      clock = null // 시각 자리가 둘이면(hh:mm ~ hh:mm) 값 하나로 채우지 못한다
+      const pad = (n: number) => (tok: string) => String(n).padStart(tok.length, "0")
+      return slot.replace(/hh?/i, pad(h)).replace(/mm?/i, pad(m)).replace(/ss?/i, pad(s))
+    })
+    .replace(/[a-z]+?(?=T\d)|[a-z]+/gi, run => {
+      if (/^(?:d{3,4}|a{3,4})$/i.test(run)) {
+        filled = true
+        if (date.getUTCDate() !== +p.d) unknown = true // 2월 30일에는 요일이 없다
+        return "일월화수목금토"[date.getUTCDay()] + (run.length === 4 ? "요일" : "")
+      }
+      if (/^(?:h+|s+)$/i.test(run)) unknown = true // 분 없이 적은 hh, 시각 자리 밖에 남은 ss
+      if (!DATE_TOKEN_RUN.test(run)) return run
+      filled = true
+      if (/m{3}/i.test(run)) unknown = true
+      return run.replace(DATE_TOKEN, tok => tokens[tok.toLowerCase()]!)
+    })
+  return filled && !unknown ? out : v
 }
 
 /** 숫자 마스크 — `#` 하나가 값의 다음 숫자 하나를 소비, 리터럴은 통과 */
 function maskDigits(v: string, pattern: string): string {
-  const ds = v.replace(/\D/g, "")
+  const ds = digitsOf(v)
   const need = (pattern.match(/#/g) ?? []).length
   // # 개수와 숫자 개수가 다르거나 패턴에 # 가 없으면, 그럴듯한 오값·끝자리 폐기·
   // 값 삭제 대신 원형을 반환한다 (무음 왜곡 금지 — fail-open).
@@ -63,18 +118,22 @@ function maskDigits(v: string, pattern: string): string {
   return pattern.replace(/#/g, () => ds[i++])
 }
 
+/** 국내 전화: 지역번호(02·0XX)나 네 자리 050X·0303, 국번 3~4자리, 끝 4자리 */
+const PHONE = /^(02|050\d|0303|0[13-8]\d)(\d{3,4})(\d{4})$/
+
 function fmtPhone(v: string, style: string): string {
-  const d = v.replace(/\D/g, "")
-  if (d.length < 9) return v
-  // 서울(02)은 2자리 지역번호, 그 외(휴대폰 010·지역 0XX)는 3자리
-  const areaLen = d.startsWith("02") ? 2 : 3
-  const a = d.slice(0, areaLen), b = d.slice(areaLen, -4), c = d.slice(-4)
+  const groups = v.match(/\d+/g) ?? []
+  // 국제 표기(+82 10-…·82)2-…·+82 (0)10-…)는 국내 번호로 읽는다. 종전엔 82 를 지역번호로 끊어 821-01234-5678 이 됐다
+  const p = PHONE.exec(groups.join("").replace(/^820?(?=[1-9])/, "0"))
+  // 번호 하나로 끊을 수 없으면 원형. 종전엔 이어지는 번호(02-450-7114~5)·내선·둘째 번호의 숫자까지 모아 02-4507-1145 가 됐다
+  if (!p || groups[groups.length - 1].length < 4) return v
+  const [, a, b, c] = p
   switch (style) {
-    case "digits": return d
+    case "digits": return a + b + c
     case "dot": return `${a}.${b}.${c}`
     case "space": return `${a} ${b} ${c}`
-    case "intl": return `+82-${d.slice(1, areaLen)}-${b}-${c}`
-    case "intl-paren": return `82)${d.slice(1, areaLen)}-${b}-${c}`
+    case "intl": return `+82-${a.slice(1)}-${b}-${c}`
+    case "intl-paren": return `82)${a.slice(1)}-${b}-${c}`
     default: return `${a}-${b}-${c}` // hyphen
   }
 }
@@ -98,18 +157,18 @@ function fmtRRN(v: string, style: string): string {
 export function formatFillValue(value: string, format?: string): string {
   if (!format) return value
   const ci = format.indexOf(":")
-  const kind = ci >= 0 ? format.slice(0, ci) : format
+  const kind = (ci >= 0 ? format.slice(0, ci) : format).toLowerCase()
   const style = ci >= 0 ? format.slice(ci + 1) : ""
   if (kind === "date") return fmtDate(value, style)
   if (kind === "phone") return fmtPhone(value, style)
   if (kind === "rrn") return fmtRRN(value, style)
   if (kind === "mask") return maskDigits(value, style)
-  if (kind === "digits") { const only = value.replace(/\D/g, ""); return only || value }
+  if (kind === "digits") return digitsOf(value) || value
   if (kind === "upper") return value.toUpperCase()
   if (kind === "lower") return value.toLowerCase()
   if (kind === "nospace") return value.replace(/\s+/g, "")
   if (format.includes("#")) return maskDigits(value, format)
-  if (/(yyyy|yy|mm|dd)/.test(format)) return fmtDate(value, format)
+  if (/yy|mm|dd/i.test(format)) return fmtDate(value, format)
   return value
 }
 
@@ -212,19 +271,36 @@ export function isForeignLabel(text: string, values: ValueCursor): boolean {
   return !!n && values.has(n) // 정확 일치만: 접두 매칭이면 값 "수신자 참조" 가 키 "수신자" 의 라벨로 오인된다
 }
 
+/** 이름이 맞은 칸의 옆 칸이 괄호 설명이 있는 다른 이름인가("생년월일(사업자 또는 법인등록번호)"). 길어서 isForeignLabel 에 들지 않아 "성명(법인명)" 값이 옆 칸의
+ *  이름을 덮었다. 첫 괄호 앞이 이름 낱말로 끝나거나 설명을 뗀 이름이 다른 입력 키일 때다("상장번호 알림(제안부문)" 같은 값은 이름 낱말로 끝나지 않는다) */
+export function isExplainedLabel(text: string, values: ValueCursor): boolean {
+  const t = text.trim(), base = labelBase(t)
+  return base !== undefined && !isDatePlaceholder(t) && (endsWithLabelKeyword(t.split(/[(（]/)[0]) || (values.has(base) && isLabelCell(t)))
+}
+
 /** 라벨 정규화 — 콜론/공백/특수문자 제거, 비교용 */
 export function normalizeLabel(label: string): string {
   // 첨자 태그(<sup>·<sub>, 파서가 칸 글에 넣음)는 걷는다 — 이름표 "면적(m<sup>2</sup>)" 가 입력 키 "면적(m2)" 와 맞게
-  return label.trim().replace(/<\/?su[bp]>/g, "").replace(/[:：\s()（）·]/g, "")
+  // 원문 글자 태그 꼴(IR 표기 "m\<sup>2\</sup>")도 같게 걷는다. 첨자 문자와 단위 글자(²·㎡·㎏)도 풀어 적은 것과 같게 본다:
+  // 엑셀 열 이름 "면적(㎡)" 이 서식의 "면적(m²)" 칸을 채우지 못했다
+  return label.trim().replace(/\\?<\/?su[bp]>/g, "").replace(/[²³¹⁰⁴-⁹₀-₉㍱-㏟]/g, c => c.normalize("NFKC")).replace(/[:：\s()（）·]/g, "")
 }
 
 /** 칸 이름 끝의 괄호 설명을 뗀 정규화 이름 (「성명(법인명 또는 사업자명)」 → 「성명」). 괄호 설명이 없거나 떼면 비면 undefined */
 export function labelBase(raw: string): string | undefined {
   const stripped = raw.replace(/<\/?su[bp]>/g, "").trim().replace(/[:：]\s*$/, "")
-  const m = /^(.+?)\s*[(（][^()（）]*[)）]$/.exec(stripped)
+  const m = /^(.+?)\s*[(（][^()（）]*[)）]$/s.exec(stripped)
   if (!m) return undefined
   const base = normalizeLabel(m[1])
   return base && base !== normalizeLabel(stripped) ? base : undefined
+}
+
+/** 칸마다 칸 안 빈칸(전략 0 "팩스번호(    )")에 값을 쓴 키. 그 칸의 이름으로 옆 칸까지 채우지 않는다: 종전엔 "팩스번호(    ) | /" 의 "/" 도 덮었다 */
+export type PatternFilled<C> = Map<C, Set<string>>
+export function notePattern<C>(filled: PatternFilled<C>, cell: C, keys: string[]): void {
+  const own = filled.get(cell) ?? new Set()
+  for (const k of keys) own.add(k)
+  filled.set(cell, own)
 }
 
 /**
@@ -404,11 +480,13 @@ const BRACKET_PAIR: Record<string, string> = { "[": "]", "【": "】", "〔": "�
 /** 주소 칸 이름 · 쉼표 뒤 주소 이어짐(동·호·층·번지, 건물 이름 뒤 동·호) */
 const ADDRESS_LABEL_RE = /주\s*소|소재지|거주지/
 const ADDRESS_CONT_RE = /^\s*(?:[가-힣A-Za-z]{0,12}\s*)?\d+\s*(?:동|호|층|번지|호실)(?![가-힣])/
+/** 천 단위로 끊어 쓴 수("1,000,000"). 앞뒤에 숫자가 더 이어지는 나열("1,2,3"·"101,102,1103")은 아니다 */
+const THOUSANDS_RE = /(?<![\d,])\d{1,3}(?:,\d{3})+(?!\d|,\d)/g
 /** 이름표 바로 뒤 첨자 주석("신청인<sup>1)</sup>:")은 이름표 밖이다. 종전엔 쌍점 앞이 글자가 아니라 이름표로 못 읽었다 */
 const INLINE_LABEL_RE = /((?:[가-힣A-Za-z]{1,10} )?)([가-힣A-Za-z]{2,10})(?:<(su[bp])>[^<]{1,10}<\/\3>)?\s*[:：]/g
-/** 값 끝의 날인 표시("(인)"·"(서명 또는 인)") — 값이 아니라 도장 자리(place_seal 앵커)라 값 범위에서 뺀다. 종전엔 "대표자 : (인)" 을
+/** 값 끝의 날인 표시("(인)"·"(직인)"·"(서명 또는 인)"·"(인/서명)"): 값이 아니라 도장 자리(place_seal 앵커)라 값 범위에서 뺀다. 종전엔 "대표자 : (인)" 을
  *  채우면 "(인)" 이 값으로 덮여 사라졌다 (#146) */
-const SEAL_TAIL_RE = /[(（]\s*(?:인|서\s*명|날\s*인|서명\s*또는\s*인|인\s*또는\s*서명|서명\s*또는\s*날인)\s*[)）]\s*$/
+const SEAL_TAIL_RE = /[(（]\s*(?:인|직\s*인|서\s*명|날\s*인)(?:\s*(?:또는|및|[/,ㆍ·・])\s*(?:인|직\s*인|서\s*명|날\s*인))?\s*[)）]\s*$/
 /** 값 칸 끝의 성별 고르기 표지("( 남 ㆍ 여 )"): 날인 표지처럼 두고 그 앞에 값을 적는다. 종전엔 "생년월일(성별)" 값이 표지를 지웠다 (52차) */
 const GENDER_TAIL_RE = /[(（]\s*남\s*[ㆍ·・･,/]\s*여\s*[)）]\s*$/
 /** 균등 배분 라벨("업 체 명 :"·"대 표 자 :"·"상   호:") — 한 글자씩 같은 너비(1~3칸)로 띄운 2~8자. 앞이 글자면 낱말 중간이라 보지 않는다 (#146).
@@ -447,6 +525,8 @@ export function scanInlineSegments(text: string): InlineSegment[] {
   }
   labels.sort((a, b) => a.start - b.start)
 
+  // 천 단위 쉼표는 값의 끝이 아니다. 종전엔 "계약금액: 1,000,000원" 을 채우면 "2,500,000원,000,000원" 이 됐다. 자리는 그대로 두고 쉼표만 가린다
+  const masked = text.replace(THOUSANDS_RE, n => n.replaceAll(",", "0"))
   const segments: InlineSegment[] = []
   for (let i = 0; i < labels.length; i++) {
     const cur = labels[i]
@@ -459,7 +539,7 @@ export function scanInlineSegments(text: string): InlineSegment[] {
     const addr = ADDRESS_LABEL_RE.test(cur.label)
     let sep = -1
     for (let k = vs; k < ve; k++) {
-      const c = text[k]
+      const c = masked[k]
       if (c === "\n" || c === ";" || (c === "," && !(addr && ADDRESS_CONT_RE.test(text.slice(k + 1, ve))))) { sep = k - vs; break }
     }
     if (sep !== -1) ve = vs + sep
@@ -601,6 +681,19 @@ export function cellValueSlot(text: string): ValueSlot | null {
   return body ? { start: lead, end: lead + body.length, fill: bare } : { start: 0, end: head.length, fill: v => bare(v) + " " }
 }
 
+/** 칸 안 이름표 줄(isInCellLabelRow) 칸의 값 자리: 쌍점 뒤. 인쇄된 날인·성별 표지(cellValueSlot)와 단위("금액: 천원")·딸린 이름표 괄호
+ *  ("담당자: (전화번호: )")는 두고 그 앞에 적는다. 안내 괄호("(예: 1990. 1. 1.)")는 값으로 바꾼다 */
+export function inCellSlot(text: string): ValueSlot {
+  const at = text.search(/[:：]/) + 1, rest = text.slice(at), slot = cellValueSlot(text)
+  if (slot && !text.slice(at, slot.start).trim()) return slot // 쌍점이 둘이면("담당자: 홍길동 (전화: 02-0) (인)") 뒤 쌍점을 고른다
+  const m = /[(（]([^()（）:：]{2,20})[:：][^()（）]*[)）]\s*$/.exec(rest)
+  const note = m && isLabelCell(m[1]) && !/^(?:예시|보기|참고)$/.test(m[1].trim()) ? m.index : -1
+  const unit = note < 0 ? cellValueSlot(rest) : null
+  const body = rest.slice(0, note >= 0 ? note : unit?.end), lead = body.length - body.trimStart().length
+  if (!body.trim()) return { start: at, end: at + body.length, fill: v => " " + (unit ? unit.fill(v) : note >= 0 ? v + " " : v) }
+  return { start: at + lead, end: at + body.trimEnd().length, fill: unit ? unit.fill : v => v }
+}
+
 /** 칸이 모두 이름표인 행("구 분 | 위원장 | 위 원 | 간 사"): 옆 칸은 다음 머리라 값 자리가 아니다. 종전엔 "위 원" 값이 "간 사" 머리 칸을
  *  덮었다. 칸 셋 이상만 본다(두 칸 행 "성명 | 미기재" 는 라벨-값 서식). 날짜 자리표시·날인·단위·칸 안 이름표 칸은 값 자리라 이름표로 세지 않는다.
  *  짧은 한글 값도 이름표 꼴이라 "이름표 | 값" 짝으로 읽히는 행(isLabelValuePairs)은 뺀다. rowHead: 첫 칸이 여러 행에 걸친 행 머리 */
@@ -623,6 +716,41 @@ function hasLabelKeyword(text: string): boolean {
 function isLabelValuePairs(texts: string[], rowHead: boolean): boolean {
   const cells = texts.slice(rowHead ? 1 : 0)
   return cells.length >= 2 && cells.every((t, i) => (i % 2 === 0) === hasLabelKeyword(t))
+}
+
+/**
+ * 이름표·값·이름표·값 꼴 표("부서명 | 총무과 | 담당자 | 김가온", "참석 여부 | 참석 | 참석 인원 | 3")의 값 열 번호. rows 는 행마다의 칸 글이고
+ * 병합 없는 고른 격자(모든 행의 칸 수가 같은 짝수, 넷 이상)만 본다. 모든 행에서 이름 열 칸이 이름표이고 값 열 칸에 키워드 라벨·번호 항목명·
+ * 이름 하위 이름표("업체명"·"상호")가 없으며, 값 열에 이름표 꼴이 아닌 칸(숫자·빈칸·긴 글)이 하나라도 있거나 어느 행의 이름 열이 모두
+ * 키워드 라벨일 때. 값 열 칸은 짧은 한글 값이 이름표 꼴이어도 이름표로 읽지 않는다: 종전엔 인식이 "총무과 → 담당자" 같은 값·다음 이름표
+ * 짝을 냈고, 채우기는 값 칸을 이름표로 보고 다음 이름표 칸에 썼다. 인식과 두 채우기 경로가 같이 쓴다.
+ * 줄 하나만 보고 정하면 병합이 섞인 법령 서식의 칸 안 이름표 줄("접수번호 | 접수일 | 처리기간 | 30일")에서 "접수일" 이 빠진다(코퍼스 실측)
+ */
+export function pairValueCells(rows: string[][]): Set<number> {
+  const n = rows[0]?.length ?? 0
+  if (n < 4 || n % 2 !== 0 || rows.some(r => r.length !== n)) return new Set()
+  let evidence = false
+  for (const row of rows) {
+    for (let i = 0; i < n; i++) {
+      const t = row[i].trim()
+      if (i % 2 === 0) {
+        if (!t || !isLabelCell(t) || isDatePlaceholder(t)) return new Set()
+      } else {
+        if (hasLabelKeyword(t) || isItemHead(t) || isNameSubLabel(2, t)) return new Set()
+        if (!isLabelCell(t)) evidence = true
+      }
+    }
+    if (row.every((t, i) => i % 2 === 1 || hasLabelKeyword(t))) evidence = true
+  }
+  return evidence ? new Set(Array.from({ length: n / 2 }, (_, k) => 2 * k + 1)) : new Set()
+}
+
+/** 채운 짝 표인가: 값 칸(pairs)이 절반 넘게 찼다. 그런 표의 둘째 줄부터는 칸이 모두 이름표 꼴인 줄("발언자 | 김가온 | 의견 | 찬성")도 값이 짧은 한글일
+ *  뿐이라 isAllLabelRow 로 빼지 않는다(줄째 빠졌다). 빈 서식 가운데의 그런 줄("구 분 | 위원장 | 위 원 | 간 사")은 머리 줄이고, 첫 줄은 열
+ *  머리("교육 종류 | 교육 대상 | 교육 시간 | 이수 시기")와 구분할 수 없어 둘 다 종전대로 뺀다 */
+export function isFilledPairs(rows: string[][], pairs: Set<number>): boolean {
+  const values = rows.flatMap(row => row.filter((_, i) => pairs.has(i)))
+  return values.filter(v => v.trim()).length * 2 > values.length
 }
 
 /** 입력 값 하나를 채울 글로. 숫자·참거짓은 글로 바꾼다: 종전엔 30 을 주면 칸이 있어도 "매칭 실패" 로 보고했다.
@@ -679,20 +807,20 @@ export async function fillWithUniqueGuard<R extends { filled: Array<{ key?: stri
       counts.set(f.key, (counts.get(f.key) ?? 0) + 1)
     }
   }
-  const isArrayValue = (normKey: string): boolean => {
-    for (const [label, raw] of Object.entries(values)) {
-      if (normalizeLabel(label) !== normKey) continue
-      return Array.isArray(typeof raw === "object" && !Array.isArray(raw) ? raw.value : raw)
-    }
-    return false
+  // 정규화 키 → 배열 값인가(처음 나온 입력 기준). 겹친 키마다 입력 전체를 다시 정규화하면 키 수의 제곱이다: 4,000개에 3.4초
+  const arrayValue = new Map<string, boolean>()
+  for (const [label, raw] of Object.entries(values)) {
+    const k = normalizeLabel(label)
+    if (!arrayValue.has(k)) arrayValue.set(k, Array.isArray(typeof raw === "object" && !Array.isArray(raw) ? raw.value : raw))
   }
-  const dup = new Set([...counts].filter(([k, n]) => n >= 2 && !isArrayValue(k)).map(([k]) => k))
+  const dup = new Set([...counts].filter(([k, n]) => n >= 2 && !arrayValue.get(k)).map(([k]) => k))
   if (dup.size === 0) return { ...first, rejected: [] }
+  const fillsOf = new Map<string, R["filled"]>([...dup].map(k => [k, []]))
+  for (const f of first.filled) if (f.key && (f as { source?: string }).source !== "clickhere") fillsOf.get(f.key)?.push(f)
   const blockedLabels = new Set<string>()
   // 값 이름과 꼭 맞는 칸이 한 곳뿐이면 모호가 아니다 — 그 칸만 채우고 앞부분만 같은 칸("주소" 값이 들어간
   // "주소지")은 막는다. 막지 않으면 "주소" 를 통째로 거부해 꼭 맞는 칸까지 비었다
-  for (const k of [...dup]) {
-    const fills = first.filled.filter(f => f.key === k && (f as { source?: string }).source !== "clickhere")
+  for (const [k, fills] of fillsOf) {
     if (fills.filter(f => normalizeLabel(f.label) === k).length !== 1) continue
     dup.delete(k)
     for (const f of fills) if (normalizeLabel(f.label) !== k) blockedLabels.add(normalizeLabel(f.label))

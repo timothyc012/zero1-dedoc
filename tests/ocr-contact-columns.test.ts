@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { splitOcrContactColumns } from "../src/ocr/ocr-contact-columns.js"
+import { splitOcrContactColumns } from "../src/ocr/ocr-table-repair.js"
 import type { IRBlock, IRCell } from "../src/types.js"
 
 const c = (text: string, rowSpan = 1, colSpan = 1): IRCell => ({ text, rowSpan, colSpan })
@@ -21,6 +21,12 @@ describe("OCR 연락처 열 가르기 (splitOcrContactColumns)", () => {
     assert.deepEqual(t.cells[2].slice(3).map(x => x.text), ["과  장", "양윤영", "(044-215-2820)"])
     assert.deepEqual(t.cells[3].slice(3).map(x => x.text), ["사무관", "박창규", "ckpark0916@korea.kr"])
     assert.ok(t.cells.every(row => row.length === 6))
+  })
+
+  it("이름 안에 빈칸이 든 칸도 나누고 이름은 붙인다", () => {
+    const b = table([[c("책임자"), c("팀장 홍길동 (044-000-1234)")], [c("담당자"), c("주무관 성춘 향 (044-000-1235)")]])
+    splitOcrContactColumns([b])
+    assert.deepEqual(b.table!.cells.map(row => row.map(x => x.text)), [["책임자", "팀장", "홍길동", "(044-000-1234)"], ["담당자", "주무관", "성춘향", "(044-000-1235)"]])
   })
 
   it("꼴이 아닌 칸이 많으면 그대로", () => {

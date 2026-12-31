@@ -29,6 +29,7 @@ interface ClientConfig {
   readonly configPath: string
   readonly format: "mcpServers" | "servers" | "context_servers"
   readonly setupMethod?: "codex"
+  readonly transport?: "stdio"
 }
 
 const execFileAsync = promisify(execFile)
@@ -71,6 +72,7 @@ function detectClients(): readonly ClientConfig[] {
 
   clients.push({ name: "Antigravity", configPath: resolve(home, ".gemini/antigravity/mcp_config.json"), format: "mcpServers" })
   clients.push({ name: "Codex", configPath: resolve(home, ".codex/config.toml"), format: "mcpServers", setupMethod: "codex" })
+  clients.push({ name: "Rovo CLI", configPath: resolve(home, ".rovo/mcp.json"), format: "mcpServers", transport: "stdio" })
 
   return clients
 }
@@ -244,7 +246,8 @@ export async function runSetup(): Promise<void> {
         }
         const config = await readJsonFile(client.configPath)
         const key = client.format
-        const serverEntry = key === "context_servers" ? buildZedEntry() : entry
+        const serverEntry = key === "context_servers" ? buildZedEntry()
+          : client.transport ? { ...entry, transport: client.transport } : entry
         const servers = (config[key] ?? {}) as Record<string, unknown>
         servers["zero1-dedoc"] = serverEntry
         config[key] = servers

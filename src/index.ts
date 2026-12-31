@@ -6,7 +6,7 @@
 
 import { readInputFile } from "./shared/input-file.js"
 import { detectFormat, detectOle2Format, detectZipFormat } from "./detect.js"
-import { fillFormFields } from "./form/filler.js"
+import { fillBlocks } from "./form/fill-blocks.js"
 import { fillHwpx } from "./form/filler-hwpx.js"
 import type { FillInput } from "./form/match.js"
 import { markdownToHwpx } from "./hwpx/generator.js"
@@ -42,6 +42,8 @@ export interface FillFormOutput {
  * - "hwpx-preserve": HWPX 입력 → 원본 ZIP XML 직접 수정 (테두리/폰트/병합 등 100% 보존)
  * - "hwpx": 아무 포맷 → IRBlock → Markdown → HWPX 생성 (스타일 초기화됨)
  * - "markdown": 아무 포맷 → IRBlock → Markdown
+ *
+ * 누름틀이 든 HWPX·HWP 5.x 는 어느 출력이든 누름틀 이름으로 먼저 채운다.
  *
  * @example
  * ```ts
@@ -107,7 +109,7 @@ export async function fillForm(
     throw new Error(`서식 파싱 실패: ${parsed.error}`)
   }
 
-  const fill = fillFormFields(parsed.blocks, values)
+  const { rejected: _rejected, clickHere: _clickHere, ...fill } = await fillBlocks(buffer, parsed.blocks, values)
   const markdown = blocksToMarkdown(fill.blocks)
 
   if (outputFormat === "hwpx") {
@@ -184,7 +186,8 @@ export type {
 } from "./hwpx/gongmun.js"
 export { patchHwpx } from "./roundtrip/patcher.js"
 export { patchHwp } from "./roundtrip/hwp5-patch.js"
-export type { PatchResult, PatchSkip, PatchOptions } from "./types.js"
+export type { PatchResult, PatchSkip, PatchSkipCode, PatchOptions } from "./types.js"
+export { PATCH_SKIP_CODES } from "./types.js"
 export { validateHwpx } from "./validate.js"
 export type { ValidateResult, ValidateIssue } from "./validate.js"
 export { redactText, redactMarkdown, DEFAULT_REDACT_RULES } from "./redact.js"
@@ -208,7 +211,7 @@ export type {
 } from "./roundtrip/source-map.js"
 export { renderHtml, markdownToPdf, blocksToPdf } from "./print/renderer.js"
 export type { PrintPreset, PrintOptions, PageMargin } from "./print/renderer.js"
-export { renderHwpxToSvg, renderDocument, renderDocumentToScene, layoutDocument, extractRenderedRegions, renderSceneToHtml, renderHwp5Pages } from "./render/index.js"
+export { renderHwpxToSvg, renderDocument, renderDocumentToScene, layoutDocument, extractRenderedRegions, renderSceneToHtml, renderHwp5Pages, rasterizePageSvg } from "./render/index.js"
 // 표 분류·시각 추출 (#76)
 export { classifyTable, collectTableBlocks } from "./table/classifier.js"
 export type { ClassifyContext } from "./table/classifier.js"
@@ -220,7 +223,7 @@ export type { ExtractTableVisualOptions, ExtractedTable, ExtractedTableCrop, Tab
 export type {
   RenderSvgOptions, RenderSvgResult, RenderScene, ScenePage, RenderRegion, PageBBox, RenderObjectType, RenderSourceFormat,
   RenderFormat, RenderDocumentOptions, RenderDocumentResult, RenderAsset, SceneRenderOptions, SceneRenderResult, LaidOutDocument,
-  ExtractRegionOptions, RegionAsset,
+  ExtractRegionOptions, RegionAsset, PageRasterOptions, PageRasterResult,
 } from "./render/index.js"
 
 // ─── Re-exports ──────────────────────────────────────
@@ -231,7 +234,7 @@ export type {
   PageMarkdown, PageQuality, DocumentQualitySummary, PdfOcrLine, SourceCellProvenance,
   IRBlock, IRBlockType, IRTable, IRCell, CellContext, RowPageRange,
   BoundingBox, InlineStyle, ImageData, ExtractedImage,
-  DocumentMetadata, ParseOptions, ErrorCode, MemoNote,
+  DocumentMetadata, ParseOptions, ErrorCode, MemoNote, InvisibleText,
   ParseWarning, WarningCode, OutlineItem,
   DiffResult, BlockDiff, CellDiff, DiffChangeType,
   FormField, FormResult,

@@ -19,6 +19,7 @@
 
 import type { BoundingBox, IRBlock } from "../types.js"
 import { stripControlChars } from "./quality.js"
+import { markContinuedList } from "../table/markdown.js"
 import { WRAP_DICT_PACKED } from "./wrap-dict-data.js"
 
 /** 줄 글에서 판정에 방해되는 마크업 — 밑줄·취소선 표시 (page-blocks 가 아이템 글에 감싼 것) */
@@ -66,6 +67,10 @@ export class WrapLexicon {
   private readonly heads = new Set<string>()
   /** 줄 안 이웃 어절의 앞 어절 한글 꼬리 + 뒤 어절 첫 음절("지식재산 보") — 어절 머리 증거의 거부권 */
   private readonly spacedHeads = new Set<string>()
+  /** 공백 글리프로 띄어 친 한 글자 짝("시 긴") — 균등배분 공백 정리가 원문이 친 공백을 지우지 않게 한다(isTypedPair) */
+  private readonly typedPairs = new Set<string>()
+  /** 자간을 줄인 줄에서 잰 글자 겹침(글자 크기별) — 겹침 표본이 모자란 짧은 칸 줄이 빌려 쓴다(tracking) */
+  private readonly trackings: { fontSize: number; shift: number }[] = []
   /** 줄 안 조문 인용 이음 — 앞 단위(조·항·호)별 붙여 쓴 "제3조제1항"·띄운 "제3조 제1항" 수. 문서마다, 단위마다 표기가 갈린다
    *  ("제17조제2항 제8호" — 조·항은 붙이고 항·호는 띄움, 퇴직공직자 취업심사 보도자료) */
   private readonly cites = new Map<string, { joined: number; spaced: number }>()
@@ -99,6 +104,27 @@ export class WrapLexicon {
     const val = ps.length >= 4 ? (ps.sort((a, b) => a - b), ps[ps.length >> 1]) : undefined
     ;(this.pitchCache ??= new Map()).set(fontSize, val)
     return val
+  }
+
+  /** 줄에서 잰 자간 겹침을 더한다 (text-line lineTracking) */
+  addTracking(fontSize: number, shift: number): void {
+    if (this.tracking(fontSize, shift) === null) this.trackings.push({ fontSize, shift })
+  }
+
+  /** 같은 글자 크기(0.5pt 안)에서 shift 와 글자 크기 5% 안으로 맞는 문서의 자간 겹침 — 없으면 null (text-line borrowedTracking) */
+  tracking(fontSize: number, shift: number): number | null {
+    for (const t of this.trackings) if (Math.abs(t.fontSize - fontSize) <= 0.5 && Math.abs(t.shift - shift) <= 0.05 * fontSize) return t.shift
+    return null
+  }
+
+  /** 공백 글리프로 띄어 친 한 글자 짝을 더한다 (text-line typedSpacePairs) */
+  addTypedPair(pair: string): void {
+    this.typedPairs.add(pair)
+  }
+
+  /** 한 글자 짝("시 긴")이 이 문서에서 공백 글리프로 띄어 친 것으로 확인됐는가 */
+  isTypedPair(pair: string): boolean {
+    return this.typedPairs.has(pair)
   }
 
   /** 줄 글 한 줄을 증거로 더한다 — 탭(큰 갭)으로 나뉜 조각은 다른 칸·단이라 조각 사이는 어절 경계 증거로 쓰지 않는다 */
@@ -330,8 +356,9 @@ function particleContinues(left: string, rightWord: string): boolean {
   // 하다·되다 어간("통과되")은 홀로 어절이 못 된다. -아/-어 뒤 지다는 붙여 쓴다(높아지다)
   if (/[가-힣][하되]$/.test(h) && STEM_ENDING.test(right)) return true
   if (/[가-힣][아어여]$/.test(h) && AUX_JIDA.test(right)) return true
-  // 줄을 넘어온 문장 끝 — "…만족해야 한⏎다;<개정 2008. 9. 8>" (문장 부호 뒤에 붙은 개정 표기까지 한 어절)
-  if (/^다[.;:!?]/.test(right)) return true
+  // 줄을 넘어온 문장 끝 — "…만족해야 한⏎다;<개정 2008. 9. 8>" (문장 부호 뒤에 붙은 개정 표기까지 한 어절),
+  // 괄호 속 문장 끝 "(이하 “부도 등”이라 한⏎다)의 상태"
+  if (/^다[.;:!?)]/.test(right)) return true
   // 두 음절 조사가 줄에서 갈린 것 — "국외에⏎서 처리", "서면이⏎나 전자수단"
   if (SPLIT_PARTICLE.some(([a, b]) => last === a && b.test(right))) return true
   if (PARTICLE_AFTER_CONS.test(right)) return hasBatchim(last)
@@ -346,12 +373,54 @@ const CLAUSE_END = /[가-힣](?:하고|하며|하여|되고|되며|으로|에서
 /** 줄 머리가 새 항목(글머리표·번호·조항)인가 — 번호 뒤 숫자(9.8%)·"-" 뒤 글자(생산-가공)는 이어진 글.
  *  앞 줄이 한글로 끝나면 "다." 는 줄을 넘어온 문장 끝이다(…하였⏎다. 본문 꺾임 136곳 전부).
  *  한 음절 한글 번호는 항목 차례 글자(가~하 다음 거~허·고~호·구~후, 법령 별표 "커."·"터.")만 번호다. "(년)"·"(과)"·"(명)" 같은
- *  단위 괄호는 앞 낱말에 붙는 글이다(규제영향분석서 칸 "분석대상기간⏎(년)", 담당부서 칸 "담당부서⏎(과)") */
+ *  단위 괄호는 앞 낱말에 붙는 글이다(규제영향분석서 칸 "분석대상기간⏎(년)", 담당부서 칸 "담당부서⏎(과)"). 두 글자 괄호는 뒤를 띄운
+ *  이름표("(개선) 통합사업으로")만 번호고, 바로 이어 쓴 것("보조⏎(보좌)기관의")은 앞 낱말의 덧말이다.
+ *  겹쳐 쓴 "○○구"·"□□출판" 은 글머리표가 아니라 가려 쓴 이름이고, 넷 이상 이어진 별표도 가린 글이다.
+ *  hwpx↔pdf 765쌍에서 자모 "ㅇ"로 여는 줄은 485곳 모두, 별표로 여는 줄은 1,245곳 가운데 1,236곳이 새 문단이었다 */
 const KO_ITEM = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허고노도로모보소오조초코토포호구누두루무부수우주추쿠투푸후"
-const ITEM_HEAD = new RegExp(`^(?:[□■◆◇○●◎◦▪▫•※▶▷►❍❏❑✓✔➢➤☞]|[①-⑳]|[-–·∙ㆍ*#](?=\\s)|\\(?\\d{1,2}[.)](?!\\d)|\\(?[${KO_ITEM}][.)]|\\((?:[${KO_ITEM}\\d]|[가-하\\d]{2})\\)|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]|제\\d+[조항호장절])`)
+const ITEM_HEAD = new RegExp(`^(?!([○□◇])\\1)(?:[□■◆◇○●◎◦▪▫•‣￭◈※▶▷►▸❍❏❑❖✓✔➢➤☞⇒⇨㈎-㈛㉮-㉻]|\\uD83D[\\uDE50-\\uDE7F]|\\*{1,3}(?![*_.]|\\s*$|\\d\\S*\\s*=)|ㅇ(?!ㅇ)|〇(?=\\s)|o\\s+(?![a-z])|[①-⑳]|[-–·∙ㆍ#](?=\\s)|\\(?\\d{1,2}[.)](?!\\d)|\\(?[${KO_ITEM}][.)]|\\([${KO_ITEM}\\d]\\)|\\([가-하\\d]{2}\\)(?=\\s|$)|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]|제\\d+[조항호장절])`)
+/**
+ * 앞 줄에서 연 괄호를 줄 머리가 닫는가 — "(이하 “부도 등”이라 한⏎다)의 상태", "(2.2.2.2 참⏎조)", "<개정 2008.⏎9. 8>" 의 줄 머리는 항목 번호
+ * 꼴("다)"·"조)"·"9.")이지만 괄호 속 글의 끝이다. 줄 머리 가까이(12자 안)에서 닫고, 그 앞에 같은 괄호를 새로 열지 않으며("(가) …" 는 항목),
+ * 닫은 바로 뒤가 글자이거나 줄 끝이어야 한다 — 반괄호 번호는 뒤를 띄운다("…포함한⏎가) 첫째 항목"). "<" 는 한글이 바로 따를 때만 여는
+ * 괄호다("pH < 5.8" 은 부등호)
+ */
+function closesOpenBracket(prev: string, t: string): boolean {
+  const paren = prev.lastIndexOf("("), angle = prev.search(/<(?=[가-힣])[^<>]*$/)
+  const open = Math.max(paren, angle)
+  if (open < 0) return false
+  const close = prev[open] === "(" ? ")" : ">"
+  if (prev.indexOf(close, open) >= 0) return false
+  const at = t.indexOf(close)
+  return at >= 0 && at <= 12 && !t.slice(0, at).includes(prev[open]) && !/^\s+\S/.test(t.slice(at + 1))
+}
+
+/** 조문 인용 단위 하나 — "제8조"·"제5조의2"·"제1항"·"제3호"·"제2장" ("제5조의2" 의 "제5조" 만 떼어 읽지 않는다) */
+const CITE_UNIT = "제\\d+(?:조의\\d+|조(?!의\\d)|[항호장절])"
+/** 인용으로 여는 줄 머리 — 단위가 이어진 뒤 조사·쉼표가 바로 붙거나("제8조제1항에 따른", "제3호, 제4호") 단서·각 호가 온다("제2항 단서").
+ *  조 제목은 괄호 뒤에 조사가 붙을 때만 인용이다("제4조(적용범위)에 따라"). "제3조(목적)"·"제5조의2(과징금)" 과 안건·삭제 줄("제2호 의안 …",
+ *  "제5조 삭제")은 인용이 아니다 */
+const CITE_HEAD = new RegExp(`^${CITE_UNIT}(?:\\s?${CITE_UNIT})*(?:[에의을를은는과와,*)]|으로|\\s?(?:전단|후단|단서|본문|각\\s?[호목])|\\([^)]{1,24}\\)[에의을를은는과와,]|\\s(?:및|또는|내지)\\s)`)
+/** 뒤 글을 바로 이어 쓴 한 글자 괄호("(사)한국…")와 두 글자 이름표 괄호 */
+const INLINE_PAREN = new RegExp(`^(?:\\([${KO_ITEM}]\\)(?=[가-힣㈜])|\\([가-하]{2}\\)\\s)`)
+/** 두 글자 이름표로 여는 줄("(현행) …", 앞에 글머리 하나까지). 묶음에 이미 이런 줄이 있으면 목록의 다음 항목이다(765쌍: 새 문단 18, 이어진 줄 1) */
+const PAREN_LABEL = /^(?:[-–·∙ㆍ*○◦ㅇ□▪•]\s?)?\([가-힣]{2}\)\s/
+
+/**
+ * 문장 가운데서 꺾여 항목 번호 꼴로 여는 줄인가 — 오른끝까지 찬 줄 뒤에서만 쓴다. 앞 줄이 문장 끝이 아니고 다음 줄이
+ * 조문 인용("…받은 기업은 법⏎제8조제1항에 따른"), 쉼표·화살표 뒤의 동그라미 번호나 조문("① 접수,⏎② 검토", "제4조,⏎제5조"),
+ * 괄호 덧말("협회,⏎(사)한국…")이면 이어진 문장이다 (hwpx↔pdf 765쌍: 맞게 이음 53, 잘못 이음 1)
+ */
+function midSentenceHead(prev: string, next: string): boolean {
+  prev = prev.trimEnd(); next = next.trimStart()
+  if (SENTENCE_END.test(prev)) return false
+  return INLINE_PAREN.test(next) || (/[,，→]$/.test(prev) && /^(?:[①-⑳]|제\d+조)/.test(next)) || CITE_HEAD.test(next)
+}
+
 export function startsNewItem(prevText: string, nextText: string): boolean {
   const t = nextText.replace(MARKUP, "").trimStart()
   const prev = prevText.replace(MARKUP, "").trimEnd()
+  if (closesOpenBracket(prev, t)) return false
   // 괄호 안 수에서 꺾인 줄("공모전’(4.1⏎6.~5.16.)")의 "6." 은 항목 번호가 아니라 수의 뒷자리다.
   // 조문 인용으로 끝난 줄 뒤 하위 단위("제42조⏎제1항”으로")는 인용이 이어진 것이다
   return ITEM_HEAD.test(t) && !(/^다\./.test(t) && /[가-힣]$/.test(prev)) && !(/\(\d+\.\d*$/.test(prev) && /^\d/.test(t))
@@ -490,7 +559,8 @@ function stemOf(token: string): string {
 }
 /** wrap-dict-data 의 끝 조사 목록과 같다 (scripts/build-wrap-dict.mjs) */
 const DICT_PARTICLE = /(?:에서는|에서도|에서의|으로서|으로써|으로는|으로도|에게는|에게|에서|에는|에도|으로|까지|부터|이다|이며|이고|이나|과의|와의|의|을|를|이|가|은|는|에|로|과|와|도|만)$/
-let DICT: Set<string> | undefined
+/** 첫 글자마다 그 글자로 여는 낱말들 — 21만 낱말을 다 풀지 않고 물은 묶음만 푼다 */
+const DICT = new Map<string, Set<string>>()
 function dictJoins(left: string, right: string): boolean {
   const tail = left.match(/[가-힣]+$/)?.[0], run = right.match(/^[가-힣]+/)?.[0]
   if (!tail || !run) return false
@@ -499,16 +569,22 @@ function dictJoins(left: string, right: string): boolean {
   if (head && !/[·ㆍ‧･)」』’”A-Za-z0-9]$/.test(head)) return false
   // 뒤 조각은 한글 덩이 + 끝 문장부호, 또는 한글 덩이 바로 뒤 괄호 덧말("에너지기구(IEA)는")·가운뎃점·빗금("정책·제도")
   if (run.length !== right.replace(/[.,)」』’”;:]+$/, "").length && !/^[(·ㆍ‧･/]$/.test(right[run.length])) return false
-  DICT ??= unpackDict(WRAP_DICT_PACKED)
   const stem = run.replace(DICT_PARTICLE, "")
-  return DICT.has(tail + run) || (stem.length > 0 && stem !== run && DICT.has(tail + stem))
+  return inDict(tail + run) || (stem.length > 0 && stem !== run && inDict(tail + stem))
 }
-/** 앞머리 압축 풀기: 낱말마다 앞 낱말과 같은 앞머리 길이(숫자 한 자리) + 나머지 (scripts/build-wrap-dict.mjs) */
-function unpackDict(packed: string): Set<string> {
-  const words = new Set<string>()
-  let prev = ""
-  for (const m of packed.matchAll(/(\d)(\D*)/g)) words.add(prev = prev.slice(0, +m[1]) + m[2])
-  return words
+/**
+ * 앞머리 압축: 낱말마다 앞 낱말과 같은 앞머리 길이(숫자 한 자리) + 나머지 (scripts/build-wrap-dict.mjs). 가나다순이라 첫 글자가 같은
+ * 낱말은 "0" 다음에서 시작해 다음 "0" 앞에서 끝난다
+ */
+export function inDict(word: string): boolean {
+  let words = DICT.get(word[0])
+  if (!words) {
+    DICT.set(word[0], words = new Set())
+    const from = WRAP_DICT_PACKED.indexOf("0" + word[0]), end = WRAP_DICT_PACKED.indexOf("0", from + 1)
+    let prev = ""
+    if (from >= 0) for (const [, same, rest] of WRAP_DICT_PACKED.slice(from, end < 0 ? undefined : end).matchAll(/(\d)(\D*)/g)) words.add(prev = prev.slice(0, +same) + rest)
+  }
+  return words.has(word)
 }
 /** 단위·약어만 든 괄호 ("(%)", "(천원)", "(GMP)") */
 const BARE_UNIT_PAREN = /^\((?:%|‰|[가-힣]{1,3}|[A-Za-z]{1,5}|[A-Za-z]+\/[A-Za-z]+)\)[.,]?$/
@@ -561,7 +637,7 @@ const pageBoundaryText = (text: string): string => text.replace(MARKUP, "").repl
  * 쪽 본문 오른끝은 그 쪽 문단 블록 오른끝의 최댓값. 이은 문단은 앞 쪽 소속으로 남는다 (제자리 수정) —
  * 쪽별 마크다운은 splitPageBreakWraps 로 다시 갈라 뒤 쪽 몫을 뒤 쪽에 둔다
  */
-export function joinPageBreakWraps(blocks: IRBlock[], lex?: WrapLexicon): void {
+export function joinPageBreakWraps(blocks: IRBlock[], lex?: WrapLexicon, running?: ReadonlyMap<IRBlock, unknown>): void {
   const pageRight = new Map<number, number>()
   const pageLeft = new Map<number, number>()
   const pageParagraphs = new Map<number, number>()
@@ -585,6 +661,8 @@ export function joinPageBreakWraps(blocks: IRBlock[], lex?: WrapLexicon): void {
     const note = i >= 2 && footnoteBetween(blocks[i - 2], blocks[i - 1], b, next, lex) ? blocks[i - 1] : null
     const a = note ? blocks[i - 2] : blocks[i - 1]
     if (!a.pageNumber || b.pageNumber !== a.pageNumber + 1 || !a.text || !b.text) continue
+    // 남긴 머리글·바닥글은 본문과도, 이웃 쪽의 바닥글·머리글과도 한 문단이 아니다 (#500)
+    if (running?.has(a) || running?.has(b)) continue
     if ((a.type !== "paragraph" && a.type !== "list") || b.type !== "paragraph") continue
     const last = a.bbox && PARA_LAST_LINE.get(a.bbox), fs = last ? last.fontSize : 0
     // 중·일문은 줄 끝 문장부호를 판 밖으로 한 자 매달아(，。、) 쪽 오른끝이 그만큼 늘어 있다 — 한글 없는 중·일문 끝줄은 1em 더 봐 준다
@@ -654,41 +732,48 @@ function footnoteBetween(a: IRBlock, f: IRBlock, b: IRBlock, next: string, lex?:
 /**
  * 쪽별 사영용 블록 — 쪽 넘김 잇기로 이은 문단을 이음 자리에서 다시 쪽마다 가른다 (#136). 쪽 본문이 통째로 한 문단 블록이면 잇기가 뒤 쪽
  * 글 전체를 앞 쪽으로 가져가 그 쪽 항목이 비거나 빠졌다. 문서 블록·마크다운은 이은 그대로 두고 새 배열만 낸다. 이음 뒤 단계(각주 넣기 등)가
- * 앞 글을 바꿔 경계를 못 찾으면 거기서부터는 가르지 않는다
+ * 앞 글을 바꿔 경계를 못 찾으면 거기서부터는 가르지 않는다.
+ * 부모와 다른 쪽의 하위 블록은 그 자리부터 부모(가른 뒤 쪽 조각) 뒤로 꺼내 쪽마다 "이어진 목록" 하나로 묶는다. 쪽 끝 목록 항목 아래로 다음 쪽
+ * 항목이 중첩되면(목록 감지는 쪽을 가리지 않는다) 다음 쪽 글이 부모가 있는 앞 쪽에 실렸다. 이어진 목록은 하위 항목을 문서 마크다운과 같은 꼴로 낸다
  */
 export function splitPageBreakWraps(blocks: IRBlock[]): IRBlock[] {
-  const splitText = (b: IRBlock): IRBlock[] => {
-    const text = b.text
-    if (!b.bbox || !text) return [b]
-    const out: IRBlock[] = []
-    let from = 0, cur = b, joiner = ""
-    for (let j = PAGE_BREAK_JOINS.get(b.bbox); j; j = j.next) {
-      if (!text.startsWith(joiner + j.own, from)) break
-      from += joiner.length
-      out.push({ ...cur, text: text.slice(from, from += j.own.length) })
-      joiner = j.joiner
-      cur = j.tail
-    }
-    if (!out.length) return [b]
-    out.push({ ...cur, text: text.slice(from + joiner.length) })
-    return out
-  }
   return blocks.flatMap(b => {
-    const own = splitText(b)
-    if (!b.children?.length) return own
-    // Keep same-page nesting. A child on another page becomes a root there;
-    // repeating the parent label would invent text absent from that page.
-    const projected: IRBlock[] = own.map(part => ({ ...part, children: undefined }))
-    const owners = new Map(projected.map(part => [part.pageNumber, part]))
-    for (const child of splitPageBreakWraps(b.children)) {
-      const page = child.pageNumber ?? b.pageNumber
-      const owner = owners.get(page)
-      // A restored continuation can be a paragraph: its renderer ignores children.
-      if (owner?.type === "list") (owner.children ??= []).push(child)
-      else projected.push({ ...child, pageNumber: page })
+    // (Zero1) 하위 블록도 제 이음 자리에서 가른다 — 다음 쪽으로 이어진 하위 문단의 뒤 쪽 몫이 앞 쪽에 실리지 않게. 가를 것이 없으면 그 배열 그대로
+    const own = b.children ?? [], split = own.length ? splitPageBreakWraps(own) : own
+    const kids = split.length === own.length && split.every((c, i) => c === own[i]) ? own : split
+    const cut = b.pageNumber === undefined ? -1 : kids.findIndex(c => c.pageNumber !== undefined && c.pageNumber !== b.pageNumber)
+    if (cut < 0) return splitPageBreakWrap(kids === own ? b : { ...b, children: kids })
+    const out = splitPageBreakWrap({ ...b, children: kids.slice(0, cut) })
+    let run: IRBlock | undefined
+    for (const c of kids.slice(cut)) {
+      // (Zero1) 이어진 문단 조각은 목록 항목이 아니다 — 그 쪽의 맨 위 블록으로 둔다
+      if (c.type !== "list") { out.push(c); run = undefined; continue }
+      if (!run || (c.pageNumber !== undefined && c.pageNumber !== run.pageNumber)) {
+        run = { type: "list", listType: b.listType, text: b.text, pageNumber: c.pageNumber, children: [] }
+        markContinuedList(run)
+        out.push(run)
+      }
+      run.children!.push(c)
     }
-    return projected
+    return out
   })
+}
+
+function splitPageBreakWrap(b: IRBlock): IRBlock[] {
+  const text = b.text
+  if (!b.bbox || !text) return [b]
+  const out: IRBlock[] = []
+  let from = 0, cur = b, joiner = ""
+  for (let j = PAGE_BREAK_JOINS.get(b.bbox); j; j = j.next) {
+    if (!text.startsWith(joiner + j.own, from)) break
+    from += joiner.length
+    out.push({ ...cur, text: text.slice(from, from += j.own.length) })
+    joiner = j.joiner
+    cur = j.tail
+  }
+  if (!out.length) return [b]
+  out.push({ ...cur, text: text.slice(from + joiner.length) })
+  return out
 }
 
 /** 본문 줄 기하 — 꺾임 판정 입력 (y 는 기준선, PDF 좌표라 아래 줄이 작다) */
@@ -696,12 +781,43 @@ export interface WrapLine {
   text: string; left: number; right: number; y: number; fontSize: number
   /** 따로 찍힌 목록 번호·글머리("1." | "Place …") 뒤 글이 시작하는 x — 내어 쓴 다음 줄이 서는 자리 */
   hang?: number
+  /** 줄 첫 글의 크기와 줄에 든 글의 크기들 — 크기가 섞인 줄은 fontSize(글자가 가장 많은 크기)와 다르다 */
+  startSize?: number; sizes?: number[]
 }
 
 /** 여백 밖에 매달리는 줄 끝 전각 구두점 */
 const HANGING = /[，。、：；！？）」』】〕》〉．]\s*$/
 /** 다단계 번호 머리 — "5.1 채취용기", "7.1.1.2 장기 가동중단" (공백까지 있어야 "1.5L"·"3.5kg" 과 갈린다) */
 const MULTI_LEVEL_NUMBER = /^\d{1,2}(?:\.\d{1,3})+\.?\s/
+/** 본문 줄에서만 보는 번호 머리 — "1-2. 기술 자문", ".1 적용 범위" (765쌍의 927곳 모두 새 문단). 나열("표 2.1⏎.2 및 …")의 뒷수는 아니다 */
+const DASH_NUMBER = /^(?:\d{1,2}-\d{1,2}\.\s|\.\d{1,3}\s(?!(?:및|또는|내지|부터|까지)\s))/
+/** 괄호 한 쌍으로 여는 제목("< 발주자별 건설계약액 >", "<예시> 붙임 1. …"). 765쌍에서 괄호가 줄 전체인 182곳과 문장이 끝난 줄 뒤 36곳은 모두
+ *  새 문단이고, 그 밖의 175곳에는 이어진 줄이 15곳 있다. 연혁 "<개정 2008. 9. 8>"·"<변경 2012. 12. 7.>"·배점 "[3점]" 은 앞 글에 딸린다
+ *  ("<변경 전>"·"<변경 1안>"·"<변경 2024. 3. 5.> 지원 한도" 는 제목이라 변경은 닫는 괄호까지 날짜만 든 줄일 때만이다) */
+const BOXED_TITLE = /^(?!<(?:(?:개정|신설|삭제)[\s\d]|변경\s?\d{4}\.\s?\d{1,2}\.[\d.,\s]*>$)|\[\d+점\])(?:<[^<>]+>|\[[^\[\]]+\]|【[^【】]+】|〈[^〈〉]+〉|《[^《》]+》)/
+/** 삭제된 조 뒤로 넘어간 날짜뿐인 연혁("제63조(…) 삭제" ⏎ "<2000. 3. 2.>"). 표 위 기준일 "<2024. 12. 31.>" 과 글 모양이 같아 앞 줄이 "제N조(제목) 삭제" 일 때만 앞 글에 딸린다
+ *  (제목 괄호는 한 쌍만 — "제3조(…)에 따라 … 서류(사본 포함) 삭제" 는 본문이다) */
+const DELETED_ARTICLE = /^\s*제\d+조(?:의\d+)?\s*(?:\((?:[^()]|\([^()]*\))*\))?\s*삭제$/
+const DELETED_DATE = /^<\d{4}\.\s?\d{1,2}\.\s?\d{1,2}\.?>$/
+/** 괄호 제목 뒤에 조사가 와 문장이 되는 줄 — "<표 3>은 …", "[사례2]를 살펴보면" */
+const TITLE_PARTICLE = /^\s?(?:은|는|이|가|을|를|에|의|와|과|로|으로)\s/
+/** "이름표 : 값" 줄("참여 기관 : …", "주: …"). "이루어진다 : …" 와 명령 이름 "명령 중 :set" 은 문장 가운데다 */
+const LABEL_LINE = /^[-–·∙ㆍ*]?\s?[가-힣](?:[가-힣 ·]{0,10}[가-힣])?(?<!다)(?:[:：]|\s+[:：]\s)\s*[^\s<]/
+/** 다음 줄로 이어질 수밖에 없는 끝 — "…확산을 위한⏎신기술 보급 확대 : 327억원", "글자 크기 10pt/⏎줄 간격 : 160%" */
+const LEADS_ON = /(?:을|를|위한|대한|통한|따른|관한|인한|[/／])$/
+/** 마지막 따옴표·낫표가 여는 것인가 */
+const OPEN_QUOTE = /[‘“'"「『｢][^‘“’”'"「『｢」』｣]*$/
+/** 받는 사람 줄("가온시장 귀하") */
+const ADDRESSEE_LINE = /^[^.,:：]{2,30}\s?(?:귀하|귀중)$/
+/** 차례 줄의 끝 — 탭 뒤 쪽 번호나 짧은 괄호("⇥(쪽 표기)") */
+const CONTENTS_TAIL = /\t *(?:\d{1,3}|\([^()]{1,8}\))$/
+/** 한 가지 선 문자만 서른 자 넘게 이어진 줄("━━━", "====")은 글을 나누는 선이다. 신구조문대비표의 짧은 "-----" 는 앞 줄에서 이어지는 글이고,
+ *  이은 글이 선 하나면 다음 줄로 꺾인 선(잘라 내는 선)이다 */
+const RULE_LINE = /^([-=#━─═])\1{29,}$/
+/** 점이나 밑줄뿐인 줄: 서명·기입 자리라 그 밑의 괄호 글("(발행당국의 인장 또는 도장)")은 자리 설명이다 */
+const BLANK_LINE = /^[.·_]{20,}$/
+/** 한글 번호 목록의 둘째 항목 — "나. …" */
+const SECOND_ITEM = /^\W{0,3}나\s?[.)]/
 /** 찬 줄: 묶음 오른끝에 글자 크기 0.25배 안 — 양쪽 정렬 본문은 꺾인 줄이 오른끝까지 찬다 */
 const BODY_FULL_TOL = 0.25
 /** 꺾인 줄 최소 폭(글자 크기 배) — 좁은 줄(가운데 정렬 제목·서명란)은 묶음에서 가장 넓어 오른끝에 닿아도 꺾임이 아니다
@@ -737,6 +853,71 @@ function sharedRight(lines: WrapLine[], right: number): number {
   for (const l of rest) if (l.right > edge) edge = l.right
   const at = rest.filter(l => edge - l.right < BODY_FULL_TOL * l.fontSize)
   return at.length >= 2 && right - edge <= LONE_RIGHT_EM * at[0].fontSize ? edge : right
+}
+
+/**
+ * 이웃 줄과 양 끝이 같은 줄인가 — 넓은 묶음에 든 좁은 문단은 묶음 오른끝에 못 미쳐도 꺾인 줄끼리 오른끝이 같다. 첫 줄 들여쓰기만큼은
+ * 왼끝이 달라도 된다. 글자 수와 어절 수까지 같은 두 줄(시구·명단)은 폭이 우연히 같을 수 있어 근거로 보지 않는다
+ */
+function sameEdges(a: WrapLine, o?: WrapLine): boolean {
+  const shape = (t: string) => `${t.replace(/\s/g, "").length}:${t.trim().split(/\s+/).length}`
+  return !!o && Math.abs(o.right - a.right) <= 0.1 * a.fontSize && Math.abs(o.left - a.left) <= 2.5 * a.fontSize && shape(o.text) !== shape(a.text)
+}
+
+/** 가까운 줄(앞뒤 30줄) 가운데 이 줄과 오른끝이 같은 줄이 자기를 넣어 넷 이상인가 */
+function sharesRight(lines: WrapLine[], i: number): boolean {
+  const near = lines.slice(Math.max(0, i - 30), i + 31)
+  return near.filter(l => Math.abs(l.right - lines[i].right) <= 0.1 * lines[i].fontSize).length >= 4
+}
+
+/** 한 문단의 두 줄이 서는 왼끝인가 — 같은 자리, 글머리로 연 줄의 글 자리(안쪽), 들여 쓴 첫 줄의 문단 왼끝(바깥쪽) */
+function sameIndent(a: WrapLine, b: WrapLine): boolean {
+  const off = b.left - a.left
+  return Math.abs(off) <= 0.3 * a.fontSize || (Math.abs(off) <= 2.5 * a.fontSize && (off > 0) === ITEM_HEAD.test(a.text.trimStart()))
+}
+
+/** 닫지 않은 괄호가 있는 글인가 */
+function opensBracket(text: string): boolean {
+  let depth = 0
+  for (const c of text) {
+    if ("(（[〔".includes(c)) depth++
+    else if (depth && ")）]〕".includes(c)) depth--
+  }
+  return depth > 0
+}
+
+/**
+ * 크기가 섞인 줄(줄 크기 = 글자가 가장 많은 크기)이 줄 크기가 다른 다음 줄로 이어지는가 — 괄호 글만 작은 "…, 아시아(00.0억 달러)" ⏎
+ * "순이며 …" 는 앞 줄 크기가 괄호 글 크기로 잡힌다. 다음 줄 첫 글이 앞 줄의 큰 글(본문)과 같은 크기이거나 괄호 글 가운데일 때만:
+ * 사업 이름 끝의 작은 꼬리표와 크기가 같은 다음 소제목은 다른 문단이다 (글자 크기를 기록한 236쌍: 맞게 이음 126, 잘못 이음 4)
+ */
+function sizesFlow(a: WrapLine, b: WrapLine): boolean {
+  if (!a.sizes?.some(size => Math.abs(b.startSize! - size) <= 0.15 * size)) return false
+  const end = a.text.trimEnd(), head = b.text.trimStart()
+  return (Math.max(...a.sizes) - b.startSize! <= 1 || opensBracket(end) || /^[(（]/.test(head))
+    && !/[:：]$/.test(end) && !(/\t/.test(a.text) && /\t/.test(b.text)) && !/^[▴→]\s/.test(head)
+}
+
+/** 용언 줄기로 끝난 글인가 — 받침 ㄴ·ㄶ·ㅄ·ㅆ·ㅌ·ㅍ·ㅎ("…하였⏎다.")이나 "이·니·하·되·크·르" */
+function endsInStem(t: string): boolean {
+  const c = t.charCodeAt(t.length - 1) - 0xac00
+  return c >= 0 && c < 11172 && ([4, 6, 18, 20, 25, 26, 27].includes(c % 28) || /[이니하되크르]$/.test(t))
+}
+
+/** 다음 줄이 글 꼴만으로 새 문단인가 — labels·second 는 앞 줄들에 두 글자 이름표 줄·"나." 항목이 있었는지 */
+function opensParagraph(end: string, head: string, labels: boolean, second: boolean): boolean {
+  const ended = SENTENCE_END.test(end), title = DELETED_ARTICLE.test(end) && DELETED_DATE.test(head) ? null : BOXED_TITLE.exec(head)
+  return DASH_NUMBER.test(head) || ADDRESSEE_LINE.test(head) || CONTENTS_TAIL.test(end)
+    || ((RULE_LINE.test(end) || RULE_LINE.test(head)) && !RULE_LINE.test(end + head))
+    || (BLANK_LINE.test(end) && /^[(（]/.test(head))
+    // 문장이 끝난 줄 뒤에서는 뒤에 글이 더 있어도 이름표다("<예시> 붙임 1. …")
+    || (!!title && (title[0].length === head.length || (ended && !TITLE_PARTICLE.test(head.slice(title[0].length)))))
+    // 문장이 끝난 찬 줄 뒤 다단계 번호 줄도 새 조항 — "…참조할 수 있다." ⏎ "7.3.4 명명법" (KS 표준안)
+    || (ended && MULTI_LEVEL_NUMBER.test(head))
+    || (LABEL_LINE.test(head) && !LEADS_ON.test(end) && !opensBracket(end) && !OPEN_QUOTE.test(end))
+    || (labels && PAREN_LABEL.test(head))
+    // "…다⏎다." 로 갈린 문장 끝과 꼴이 같다 — 앞에 "나." 항목이 있고 앞 글이 용언 줄기가 아닐 때만 항목이다
+    || (second && /^다\./.test(head) && !endsInStem(end))
 }
 
 /**
@@ -789,29 +970,43 @@ export function bodyLineJoins(lines: WrapLine[], lex?: WrapLexicon): string[] {
   const out: string[] = []
   // 내어 쓴 목록 항목의 글 자리 — 번호를 따로 찍은 줄에서 열고, 그 자리에서 시작하지 않는 줄에서 닫는다
   let hangX: number | undefined
+  // 지금 줄까지 두 글자 이름표 줄·"나." 항목이 나왔는가
+  let labels = false, second = false
   for (let i = 0; i + 1 < lines.length; i++) {
     const a = lines[i], b = lines[i + 1]
     const fs = a.fontSize
+    labels ||= PAREN_LABEL.test(a.text.trimStart())
+    second ||= SECOND_ITEM.test(a.text)
     if (a.hang !== undefined) hangX = a.hang
     else if (hangX !== undefined && Math.abs(a.left - hangX) > HANG_TOL) hangX = undefined
+    const mixed = !sameSize(i) && sizesFlow(a, b)
+    const ps = mixed ? Math.max(fs, b.fontSize) : fs
     // 다른 쌍이 없으면 쪽 줄 흐름의 본문 줄 간격(lex.bodyPitch), 그것도 없으면 Infinity — 상대 기준 없이 2em
     // (줄 간격 255% 중문 계약서 "…延长⏎合同期限" 두 줄 묶음이 문단 경계로 끊겼다)
     const own = i === i1 ? p2 : p1
-    const others = Number.isFinite(own) ? own : lex?.bodyPitch(fs) ?? Infinity
-    const maxPitch = Number.isFinite(others) ? Math.min(BODY_MAX_PITCH_ABS_EM * fs, Math.max(BODY_MAX_PITCH_EM * fs, others * BODY_PITCH_REL)) : BODY_MAX_PITCH_EM * fs
+    const others = Number.isFinite(own) ? own : lex?.bodyPitch(ps) ?? Infinity
+    const maxPitch = Number.isFinite(others) ? Math.min(BODY_MAX_PITCH_ABS_EM * ps, Math.max(BODY_MAX_PITCH_EM * ps, others * BODY_PITCH_REL)) : BODY_MAX_PITCH_EM * ps
+    const end = a.text.trimEnd(), head = b.text.trim()
+    const hangul = /[가-힣]$/.test(end) && /^[가-힣]/.test(head)
     // 다단계 번호("5.1 ", "7.1.2 ")로 여는 줄은 새 조항이다 — ITEM_HEAD 는 한 단계 번호만 본다
     // 왼쪽 정렬 목록 항목이 양쪽 정렬 본문과 한 묶음이면 ragged 가 거짓이라 덜 찬 꺾인 줄을 못 잡는다 — 다음 줄이 항목 글 자리(번호 뒤)에
     // 서고 첫 어절이 이 줄 끝에 못 들어갔으면 꺾임이다(ODL 165 "1. Place … from 1.0 gram of" ⏎ "soil.")
-    const listWrap = !full(a) && hangX !== undefined && Math.abs(b.left - hangX) <= HANG_TOL && nextWordNoRoom(a, b) && !MULTI_LEVEL_NUMBER.test(b.text.trimStart())
-    const wordWrap = (ragged && !full(a) && nextWordNoRoom(a, b) && !MULTI_LEVEL_NUMBER.test(b.text.trimStart())) || listWrap
+    const listWrap = !full(a) && hangX !== undefined && Math.abs(b.left - hangX) <= HANG_TOL && nextWordNoRoom(a, b) && !MULTI_LEVEL_NUMBER.test(head)
+    const wordWrap = (ragged && !full(a) && nextWordNoRoom(a, b) && !MULTI_LEVEL_NUMBER.test(head)) || listWrap
+    // 오른끝에 반 글자 안으로 못 미친 줄은 한 어절이 갈렸을 때만("…단순 계⏎산하면", 맞게 이음 10·잘못 이음 1), 더 짧은 줄은 이웃 줄과
+    // 양 끝이 같고 오른끝에 가깝거나(6em) 같은 끝의 줄이 넷이거나 한 어절이 갈렸을 때만 꺾임이다(맞게 이음 54·잘못 이음 5)
+    const split = () => wrapJoiner(a.text, b.text, lex) === ""
+    const short = !full(a) && !wordWrap && hangul && ((right - a.right < 0.5 * fs && split()) || ((sameEdges(a, b) || sameEdges(a, lines[i - 1]))
+      && (right - a.right < 6 * fs || sharesRight(lines, i) || split())))
+    // 분수·첨자가 든 줄은 아래 간격이 조금 넓다 — 문장 가운데서 끝난 찬 줄이고 왼끝이 맞으면 2.4em 까지(맞게 이음 41·잘못 이음 2)
+    const loose = full(a) && a.y - b.y < 2.4 * fs && sameIndent(a, b) && /[가-힣,，]$/.test(end) && /^[가-힣A-Za-z0-9$(]/.test(head)
     const wraps = fs > 0
-      && (full(a) || wordWrap)
+      && (full(a) || wordWrap || short)
       && a.right - a.left >= BODY_MIN_WIDTH_EM * fs
-      && a.y - b.y > 0 && (a.y - b.y < maxPitch || indentedCjkFirstLine(a, b, fs))
-      && Math.abs(b.fontSize - fs) <= 0.15 * fs
-      && !startsNewItem(a.text, b.text)
-      // 문장이 끝난 찬 줄 뒤 다단계 번호 줄도 새 조항 — "…참조할 수 있다." ⏎ "7.3.4 명명법" (KS 표준안)
-      && !(SENTENCE_END.test(a.text.trimEnd()) && MULTI_LEVEL_NUMBER.test(b.text.trimStart()))
+      && a.y - b.y > 0 && (a.y - b.y < maxPitch || loose || indentedCjkFirstLine(a, b, fs))
+      && (sameSize(i) || mixed)
+      && (!startsNewItem(a.text, b.text) || (full(a) && midSentenceHead(a.text, b.text)))
+      && !opensParagraph(end, head, labels, second)
     // 어절 단위 줄넘김은 띄우되 중·일문의 글자 단위 꺾임에는 공백을 넣지 않는다
     out.push(!wraps ? "\n" : wordWrap ? (unspacedCjkBoundary(a.text, b.text) ? "" : " ") : wrapJoiner(a.text, b.text, lex))
   }

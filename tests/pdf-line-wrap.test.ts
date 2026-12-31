@@ -2,6 +2,8 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { WrapLexicon, wrapJoiner, startsNewItem, softWrapPair, bodyLineJoins, joinPageBreakWraps, splitPageBreakWraps, PARA_LAST_LINE, PARA_FIRST_LEFT, type WrapLine } from "../src/pdf/line-wrap.js"
 import type { IRBlock } from "../src/types.js"
+import { blocksToPages } from "../src/page-markdown.js"
+import { blocksToMarkdown } from "../src/table/builder.js"
 import { cellTextToString, type TextItem } from "../src/pdf/line-detector.js"
 import { extractPageBlocksFallback } from "../src/pdf/page-blocks.js"
 import { detectClusterTables, type ClusterItem } from "../src/pdf/cluster-detector.js"
@@ -269,6 +271,47 @@ describe("startsNewItem — 줄 머리 새 항목", () => {
 const line = (text: string, left: number, right: number, y: number, fontSize = 10): WrapLine => ({ text, left, right, y, fontSize })
 
 describe("bodyLineJoins — 본문 꺾임 기하", () => {
+  it("앞 줄에서 연 괄호를 닫는 줄 머리는 항목 번호가 아니다 (한⏎다)의, 참⏎조), <개정 2008.⏎9. 8>)", () => {
+    // 고속선 코드·용역 제안요청서 실측: 찬 줄 뒤 두세 글자 꼬리 줄이 "다)"·"조)"·"9." 꼴이라 새 항목으로 보고 문단을 갈랐다
+    assert.equal(startsNewItem("정리절차 개시 신청, 파산신청, 부도, 금융기관 거래정지등(이하 “부도 등”이라 한", "다)의 상태에 있는 경우"), false)
+    assert.equal(startsNewItem("구조적 방화 관련 요건을 만족하여야 한다. (2.2.2.2 참", "조)"), false)
+    assert.equal(startsNewItem("항해 중 모든 조건에서 허용되어야 한다.<개정 2008.", "9. 8>"), false)
+    assert.deepEqual(bodyLineJoins([
+      line("수면 위에 있도록 배치되어야 하며 다음을 만족해야 한다.<개정 2008.", 72, 530, 700),
+      line("9. 8>", 72, 100, 684),
+    ]), [" "])
+    assert.deepEqual(bodyLineJoins([
+      line("파산신청, 부도, 금융기관 거래정지등(이하 “부도 등”이라 한", 72, 530, 700),
+      line("다)의 상태에 있는 경우", 72, 250, 684),
+    ]), [""])
+    // 앞 줄 괄호가 닫혔거나 줄 머리가 괄호를 새로 여는 항목이면 종전대로 새 항목이다
+    assert.equal(startsNewItem("다. 목표시스템 구성도(예시)", "1) 전체 구성도"), true)
+    assert.equal(startsNewItem("다음 각 목의 어느 하나에 해당하는 경우(단서 조항을 포함한", "(가) 첫째 항목"), true)
+    assert.equal(startsNewItem("값이 기준 < 3 인 경우", "1) 전체 구성도"), true)
+    // 반괄호 번호는 뒤를 띄운다. 부등호 "<" 는 여는 괄호가 아니다. 줄 머리에서 멀리(12자 밖) 닫는 괄호는 보지 않는다
+    assert.equal(startsNewItem("다음 각 목의 어느 하나에 해당하는 경우(단서 조항을 포함한", "가) 첫째 항목"), true)
+    assert.equal(startsNewItem("가) pH < 5.8", "나) pH > 8.6"), true)
+    assert.equal(startsNewItem("다음 각 목의 어느 하나에 해당하는 경우(단서 조항을 포함한", "1. 첫째 항목은 다음과 같이 정한다)"), true)
+  })
+
+  it("찬 줄 뒤 조문 인용으로 여는 줄은 조항 머리가 아니라 이어진 문장이다 (법⏎제8조제1항에 따른)", () => {
+    assert.deepEqual(bodyLineJoins([
+      line("혁신형 제약기업으로 인증을 받은 기업은 법", 72, 530, 700),
+      line("제8조제1항에 따른 인증의 유효기간이 끝나기 전에", 72, 480, 684),
+    ]), [" "])
+    assert.deepEqual(bodyLineJoins([
+      line("국가계약법 시행령 제47조 제1항 제2호,", 72, 530, 700),
+      line("제3호에 따른 과업내용 변경 시", 72, 300, 684),
+    ]), [" "])
+    // 조 제목("제5조의2(과징금)")·안건 줄("제2호 의안")은 인용이 아니다
+    assert.deepEqual(bodyLineJoins([line("필요한 사항은 대통령령으로 정한다 <개정 2020. 2. 4>", 72, 530, 700), line("제5조의2(과징금) ① 위원회는 다음 각 호의", 72, 400, 684)]), ["\n"])
+    assert.deepEqual(bodyLineJoins([line("제1호 의안 제12기 재무제표 및 영업보고서 승인의 건", 72, 530, 700), line("제2호 의안 정관 변경의 건", 72, 300, 684)]), ["\n"])
+    // 문장이 끝난 줄 뒤·조 제목 괄호·덜 찬 줄 뒤는 종전대로 새 조항이다
+    assert.deepEqual(bodyLineJoins([line("일부를 다음과 같이 개정한다.", 72, 530, 700), line("제4조 중 “별표와”를 “별표 1과”로 한다.", 72, 400, 684)]), ["\n"])
+    assert.deepEqual(bodyLineJoins([line("이 규칙에서 정하는 바에 따르며 그 밖의 사항은", 72, 530, 700), line("제3조(정의) 이 규칙에서 사용하는 용어", 72, 400, 684)]), ["\n"])
+    assert.deepEqual(bodyLineJoins([line("혁신형 제약기업으로 인증을 받은 기업은 법", 72, 400, 700), line("제8조제1항에 따른 인증의 유효기간이 끝나기 전에 신청한다", 72, 530, 684)]), ["\n"])
+  })
+
   it("오른끝까지 찬 넓은 줄 다음 줄은 잇는다 (어절 중간이면 붙임)", () => {
     const joins = bodyLineJoins([
       line("사망자 또는 행방불명자의 배우자 또", 72, 530, 700),
@@ -680,6 +723,34 @@ describe("joinPageBreakWraps — 쪽 끝 문단이 다음 쪽 첫 문단으로 �
     assert.deepEqual(splitPageBreakWraps(blocks).map(x => [x.pageNumber, x.text]), [
       [1, "첫 쪽 끝 문장이 이어"], [2, "지고 둘째 쪽을 다 채운 뒤 또"], [3, "셋째 쪽으로 넘어간다."],
     ])
+  })
+  it("쪽별 사영은 부모와 다른 쪽의 하위 항목을 그 쪽에 싣는다 — 쪽 끝 목록 항목 아래로 중첩된 다음 쪽 항목이 앞 쪽에 실리지 않게", () => {
+    const item = (text: string, pageNumber: number, children?: IRBlock[]): IRBlock => ({ type: "list", listType: "unordered", text, pageNumber, ...(children ? { children } : {}) })
+    const same = item("같은 쪽 항목", 1, [item("같은 쪽 하위 항목", 1)])
+    // "나. 이 중 한 명" 은 맨 위 목록 항목으로 내면 균등배분 접기에 걸려 띄어쓰기를 잃는다 — 꺼낸 뒤에도 하위 항목 꼴 그대로여야 한다
+    const last = item("12. 앞 쪽 끝 항목", 1, [item("② 앞 쪽 하위 항목", 1), item("나. 이 중 한 명", 2), item("③ 다음 쪽 항목", 2), item("④ 셋째 쪽 항목", 3)])
+    const blocks = [same, last, { type: "paragraph", text: "셋째 쪽 문단", pageNumber: 3 } as IRBlock]
+    const split = splitPageBreakWraps(blocks)
+    assert.deepEqual(split.map(b => [b.pageNumber, (b.children ?? []).map(c => c.text)]), [
+      [1, ["같은 쪽 하위 항목"]], [1, ["② 앞 쪽 하위 항목"]], [2, ["나. 이 중 한 명", "③ 다음 쪽 항목"]], [3, ["④ 셋째 쪽 항목"]], [3, []],
+    ])
+    const pages = blocksToPages(split)!.map(p => p.markdown)
+    assert.deepEqual(pages, ["- 같은 쪽 항목\n  - 같은 쪽 하위 항목\n- 12\\. 앞 쪽 끝 항목\n  - ② 앞 쪽 하위 항목", "- 나. 이 중 한 명\n- ③ 다음 쪽 항목", "- ④ 셋째 쪽 항목\n\n셋째 쪽 문단"])
+    // 꺼낸 줄은 문서 마크다운의 그 줄에서 들여쓰기만 뺀 것이다
+    const doc = blocksToMarkdown(blocks).split("\n").map(l => l.trimStart())
+    for (const l of pages.slice(1).join("\n").split("\n")) assert.ok(doc.includes(l), l)
+    // 꺼낼 것이 없는 블록은 그 객체 그대로, 문서 블록은 손대지 않는다
+    assert.equal(split[0], same)
+    assert.equal(last.children?.length, 4)
+  })
+  it("쪽 넘김으로 가른 목록 항목의 뒤 쪽 조각은 그 쪽 하위 항목보다 앞에 온다", () => {
+    const mk = (page: number, text: string, y: number): IRBlock => ({ type: "paragraph", text, pageNumber: page, bbox: { page, x: 72, y, width: 458, height: 10 }, style: { fontSize: 10 } })
+    const a = mk(1, "2. 첫 쪽 끝 항목의 글이 이어", 80), blocks = [a, mk(2, "지고 둘째 쪽에서 끝난다.", 700)]
+    PARA_LAST_LINE.set(a.bbox!, { right: 530, width: 458, fontSize: 10 })
+    joinPageBreakWraps(blocks)
+    assert.equal(blocks.length, 1)
+    const item: IRBlock = { ...blocks[0], type: "list", listType: "ordered", children: [{ type: "list", listType: "unordered", text: "③ 둘째 쪽 항목", pageNumber: 2 }] }
+    assert.deepEqual(blocksToPages(splitPageBreakWraps([item]))!.map(p => p.markdown), ["2. 첫 쪽 끝 항목의 글이 이어", "지고 둘째 쪽에서 끝난다.\n\n- ③ 둘째 쪽 항목"])
   })
   it("뒤 쪽 글이 짧아도 그다음 쪽까지 이은 글이 길면 제목으로 보지 않는다", () => {
     const mk = (page: number, text: string, fontSize: number): IRBlock => {

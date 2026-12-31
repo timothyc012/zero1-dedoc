@@ -14,6 +14,7 @@ import {
   INLINE_TABLE_MARK, addressedGridSize, blocksPlainText, buildAddressedTable, cellTextFromBlocks, emitParagraphBlocks,
 } from "./ir-assemble.js"
 import type { IRBlock, IRTable, ParseOptions, ParseWarning } from "../types.js"
+import type { Ground } from "../invisible-text.js"
 import { applyZoneEdges } from "../table/cell-zones.js"
 import { escapeLinkLabel, sanitizeHref } from "../utils.js"
 import { takeTocLeaders } from "../toc-entry.js"
@@ -34,6 +35,7 @@ import { cleanImageAlt } from "../shared/image-alt.js"
 import { markRepeatHeader, markRowPages } from "../hwp-table-page.js"
 import { CELL_PARA_PAGES } from "../table/layout-frames.js"
 import { scriptLookup, deletedLookup, emphasisLookup, emphasisSpans, resolveCharStyle } from "./body-style.js"
+import { noteParagraphInvisible, pageGround, shapeGround, tableGround } from "./invisible.js"
 
 // 나눈 모듈의 이름을 이 파일에서도 그대로 내보낸다(바깥 import 줄 유지)
 export { createHwp5DocState, type Hwp5DocState } from "./body-state.js"
@@ -63,9 +65,10 @@ export function parseSection(
     docInfo, warnings, sectionNum, doc: doc ?? createHwp5DocState(), depth: 0,
     page: pageMap ? pageMap.base + 1 : sectionNum, pageMap, topOrdinal: 0, tableIds,
   }
+  ctx.ground = ctx.pageGround = pageGround(records, docInfo?.fills)
   const memoStart = ctx.doc.memos.length
   const blocks = parseParagraphList(records, 0, records.length, ctx)
-  if (ctx.doc.memos.length > memoStart) fillMemoTexts(records, ctx.doc.memos.slice(memoStart), ctx)
+  if (ctx.doc.memos.length > memoStart) ctx.doc.unlistedMemos = ctx.doc.unlistedMemos.concat(fillMemoTexts(records, ctx.doc.memos.slice(memoStart)))
   return blocks
 }
 
@@ -140,6 +143,9 @@ function parseParagraph(records: HwpRecord[], start: number, end: number, ctx: H
     i++
   }
 
+  const deletedAt = deleted.length > 0 ? deletedLookup(deleted) : undefined
+  noteParagraphInvisible(textRecords, charShapeRuns, deletedAt, paraShapeId, `${ctx.sectionNum}:${start}`, ctx)
+
   // 컨트롤별 효과 계산 (인라인 치환/파생 블록/각주/링크)
   for (const ctrl of ctrls) {
     applyCtrlEffect(ctrl, records, ctx)
@@ -155,7 +161,7 @@ function parseParagraph(records: HwpRecord[], start: number, end: number, ctx: H
   state.tocLeaders = true
   state.scriptAt = scriptLookup(charShapeRuns, ctx.docInfo)
   state.emphAt = emphasisLookup(charShapeRuns, ctx.docInfo)
-  if (deleted.length > 0) state.deletedAt = deletedLookup(deleted)
+  if (deletedAt) state.deletedAt = deletedAt
   let inlined = false
   // 차례가 어긋난 컨트롤은 같은 ID 의 아직 안 쓴 첫 컨트롤로: ID 별 목록에 커서를 앞으로만(쓴 컨트롤은 다시 풀리지 않는다).
   // 종전 find 는 필드 끝(0x04)마다 처음부터 훑어 링크 4만 개 문단이 제곱 시간이었다
@@ -191,7 +197,7 @@ function parseParagraph(records: HwpRecord[], start: number, end: number, ctx: H
         for (const pic of pics) { const sid = parseInt(pic.text ?? "", 10); if (!isNaN(sid)) ids.add(sid) }
       }
       if (ctrl.afterBlocks || ctrl.inlineText || ctrl.footnote || ctrl.running) state.deletedText = true
-      ctrl.afterBlocks = ctrl.inlineText = ctrl.footnote = ctrl.noteBlocks = ctrl.noteHasTable = ctrl.running = ctrl.memo = undefined
+      ctrl.afterBlocks = ctrl.inlineText = ctrl.footnote = ctrl.noteBlocks = ctrl.noteHasTable = ctrl.running = ctrl.memo = ctrl.hiddenComment = undefined
       return null
     }
     if (ctrl.inlineText) inlined = true
@@ -201,6 +207,7 @@ function parseParagraph(records: HwpRecord[], start: number, end: number, ctx: H
     appendParaText(state, data, resolver)
   }
   for (const ctrl of ctrls) if (ctrl.running) addRunningText(ctrl, ctx)
+  for (const ctrl of ctrls) if (ctrl.hiddenComment) ctx.doc.hiddenComments?.set(ctrl.data, ctrl.hiddenComment)
   // 문단 안에서 끝나지 않은 메모는 문단 끝까지 붙은 글로 (HWPX 와 같다, #180). 종전엔 짝을 못 찾아 메모가 경고 없이 빠졌다
   for (const open of state.fieldStack) if (ctrls[open.ctrlIdx]?.memo) state.fieldRanges.push({ start: open.start, end: state.text.length, ctrlIdx: open.ctrlIdx })
   if (state.deletedText && !ctx.doc.deletedWarned) {
@@ -284,6 +291,7 @@ function parseParagraph(records: HwpRecord[], start: number, end: number, ctx: H
   // 문단번호/글머리표/개요 처리 (DocInfo PARA_SHAPE headType)
   let headingLevel = 0
   let headMarker: string | null = null
+  let checkBox = false
   const ps = ctx.docInfo && paraShapeId >= 0 && paraShapeId < ctx.docInfo.paraShapes.length
     ? ctx.docInfo.paraShapes[paraShapeId]
     : null
@@ -307,7 +315,11 @@ function parseParagraph(records: HwpRecord[], start: number, end: number, ctx: H
     } else if (ps.headType === 3) {
       // 글머리표 — U+FFFF는 이미지 글머리표 (문자 렌더링 불가)
       const bullet = ps.numberingId >= 1 ? ctx.docInfo?.bullets[ps.numberingId - 1] : undefined
-      if (bullet && bullet.char !== "￿") headMarker = bullet.char
+      if (bullet && bullet.char !== "￿") {
+        // 체크형은 켜진 문단에 켜진 글자를 찍는다. 켜진 글자가 없으면 아무것도 찍지 않는다 (HWPX resolveParaHeading 과 같다)
+        headMarker = (ps.checked ? bullet.checkedChar : undefined) ?? bullet.char
+        checkBox = bullet.checkedChar !== undefined && deleted.length === 0
+      }
     }
   }
 
@@ -318,6 +330,7 @@ function parseParagraph(records: HwpRecord[], start: number, end: number, ctx: H
   return emitParagraphBlocks({
     text,
     headMarker,
+    checkBox,
     headingLevel,
     tocEntry: toc.tocEntry,
     style: ctx.docInfo && charShapeIds.length > 0 ? resolveCharStyle(charShapeIds, ctx.docInfo) : undefined,
@@ -473,8 +486,11 @@ function applyCtrlEffect(ctrl: ParsedCtrl, records: HwpRecord[], ctx: Hwp5Ctx): 
       ctrl.inlineText = label.replaceAll("$", LITERAL_DOLLAR_MARK).replaceAll("<", LITERAL_LT_MARK)
       return
     }
-    // 숨은 설명/단 정의/쪽번호 위치/감추기/찾아보기/책갈피: 본문 텍스트 없음 또는 의도적 스킵
+    // 숨은 설명: 본문에 내지 않는다. 글은 받을 곳이 있을 때만 모은다
     case CTRL_TCMT:
+      if (ctx.doc.hiddenComments) ctrl.hiddenComment = nestedText(records, ctrl.childStart, ctrl.childEnd).replaceAll(LITERAL_DOLLAR_MARK, "$").replaceAll(LITERAL_LT_MARK, "<")
+      return
+    // 단 정의/쪽번호 위치/감추기/찾아보기/책갈피: 본문 텍스트 없음 또는 의도적 스킵
     case CTRL_COLD:
     case CTRL_PGNP:
     case CTRL_PGHD:
@@ -529,7 +545,8 @@ function applyNoteEffect(ctrl: ParsedCtrl, records: HwpRecord[], ctx: Hwp5Ctx, a
     : formatHwpNumber(num, shapeFormatToNumFmt(ctx.doc.noteFormats.get(autoType) ?? 0))
   const marker = before || after || userChar ? `${before}${formatted}${after}` : `${formatted})`
 
-  const blocks = parseListHeaderParagraphs(ctrl, records, ctx)
+  // 주석·머리말은 쪽의 제자리에 찍힌다: 그것을 단 칸의 바탕이 아니라 쪽 배경 위다
+  const blocks = parseListHeaderParagraphs(ctrl, records, { ...ctx, ground: ctx.pageGround })
   const content = blocksPlainText(blocks, " ")
   if ((ctx.doc.autoCounters.get(autoType) ?? 1) <= num) {
     ctx.doc.autoCounters.set(autoType, num + 1)
@@ -551,7 +568,7 @@ const isPageNumberCtrl = (r: HwpRecord): boolean =>
 
 /** 머리말('head')/꼬리말('foot') 글 읽기. 담기는 문단 글에서 지운 구간을 가린 뒤(addRunningText) */
 function readRunningText(ctrl: ParsedCtrl, records: HwpRecord[], ctx: Hwp5Ctx): void {
-  const text = blocksPlainText(parseListHeaderParagraphs(ctrl, records, ctx), "\n")
+  const text = blocksPlainText(parseListHeaderParagraphs(ctrl, records, { ...ctx, ground: ctx.pageGround, running: true }), "\n")
   if (!text) return
   // 쪽 번호와 장식뿐인 머리말·꼬리말("- 1 -" 에서 번호가 빠진 "- -")은 본문 정보가 아니다 (HWPX section-walker 와 같은 판정)
   if (!/\p{L}/u.test(text) && records.slice(ctrl.childStart, ctrl.childEnd).some(isPageNumberCtrl)) return
@@ -615,7 +632,7 @@ function parseTableControl(ctrl: ParsedCtrl, records: HwpRecord[], ctx: Hwp5Ctx)
   }
 
   // 셀: TABLE 레코드 이후의 LIST_HEADER
-  const cells: Hwp5Cell[] = [], listAt: number[] = []
+  const cells: Hwp5Cell[] = [], listAt: number[] = [], under = tableGround(records[tableIdx].data, ctx.docInfo?.fills)
   let i = tableIdx + 1
   while (i < childEnd) {
     const rec = records[i]
@@ -628,7 +645,7 @@ function parseTableControl(ctrl: ParsedCtrl, records: HwpRecord[], ctx: Hwp5Ctx)
         if (r.level === cellLevel && (r.tagId === TAG_LIST_HEADER || r.tagId === TAG_TABLE)) break
         j++
       }
-      cells.push(parseCell(records, i, j, ctx))
+      cells.push(parseCell(records, i, j, ctx, under(rec.data)))
       listAt.push(i)
       i = j
       continue
@@ -712,8 +729,9 @@ function markTableRowPages(table: IRTable, ctrlIdx: number, ctx: Hwp5Ctx, tableA
  *   offset: 0          2              6              8              10             12             14
  * widthRef bit 2 = 제목 셀(is_header).
  * 셀 내부 문단 리스트는 재귀 파싱 — 중첩표는 IRCell.blocks에 IRBlock(type:'table')로 보존.
+ * under 는 칸에 채움이 없을 때 뒤에 보이는 표 영역·표 바탕 (hwp5/invisible.ts tableGround)
  */
-function parseCell(records: HwpRecord[], lhIdx: number, end: number, ctx: Hwp5Ctx): Hwp5Cell {
+function parseCell(records: HwpRecord[], lhIdx: number, end: number, ctx: Hwp5Ctx, under?: Ground): Hwp5Cell {
   const rec = records[lhIdx]
   let colSpan = 1
   let rowSpan = 1
@@ -731,7 +749,7 @@ function parseCell(records: HwpRecord[], lhIdx: number, end: number, ctx: Hwp5Ct
   }
 
   const blocks = ctx.depth < MAX_NEST_DEPTH
-    ? parseParagraphList(records, lhIdx + 1, end, { ...ctx, depth: ctx.depth + 1, plainText: false })
+    ? parseParagraphList(records, lhIdx + 1, end, { ...ctx, depth: ctx.depth + 1, plainText: false, ground: (rec.data.length >= 34 ? ctx.docInfo?.fills?.[rec.data.readUInt16LE(32) - 1] : undefined) ?? under ?? ctx.ground })
     : []
 
   // 하위 호환 텍스트: 문단 평탄화 + 이미지 sentinel + 중첩표 평문 (각주는 문단 글에 접힌다)
@@ -839,7 +857,7 @@ function parseGsoControl(ctrl: ParsedCtrl, records: HwpRecord[], ctx: Hwp5Ctx): 
   }
 
   if (textListIdx >= 0) {
-    for (const b of parseParagraphList(records, textListIdx + 1, childEnd, { ...ctx, depth: ctx.depth + 1, plainText: true })) blocks.push(b)
+    for (const b of parseParagraphList(records, textListIdx + 1, childEnd, { ...ctx, depth: ctx.depth + 1, plainText: true, ground: (ctx.docInfo?.fills && shapeGround(records, scanStart - 1, childEnd)) ?? ctx.ground })) blocks.push(b)
   }
   for (const b of captionBlocks) blocks.push(b)
 

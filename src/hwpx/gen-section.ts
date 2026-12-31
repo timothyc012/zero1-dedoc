@@ -23,7 +23,7 @@ import {
   escapeXml, escapeTextXml, headingParaPrId, headingCharPrId,
   type ResolvedTheme,
 } from "./gen-ids.js"
-import { type MdBlock, generateParagraph, generateRuns, inlinePlain } from "./md-runs.js"
+import { type MdBlock, generateParagraph, generateRuns, inlinePlain, decodeCharRefs, CHAR_REF_RE, LITERAL_MARK } from "./md-runs.js"
 import { measureTextWidth } from "./text-metrics.js"
 import { type GongmunFitPlan, type GongmunListPlan, variantMapper, precomputeGongmunList } from "./gen-gongmun-fit.js"
 import { generateTable, generateHtmlTableXml, placeTotalRow, resolveTotalRow, DATA_TABLE_INSET, resetTableIds, type GongmunTableStyle } from "./gen-table.js"
@@ -37,6 +37,10 @@ import { parseChartFence, buildChartSpaceXml, buildChartElementXml } from "./cha
 import { A4_W_HU, A4_H_HU, CHART_TABLE_ID_BASE } from "./geometry.js"
 import { ImageRegistry, splitImageRefs } from "./gen-image.js"
 import { type ResolvedPage, columnColPrXml, headerFooterCtrl } from "./gen-page.js"
+
+/** 장 제목 글에서 원고의 번호·말머리를 뗀다. 문자 참조로 쓴 것("1&#46; 계획")은 번호가 아니라 글자라 앞에 표시를 두어 남긴다 */
+const chapterTitle = (text: string): string =>
+  stripChapterNumber(inlinePlain(text.replace(CHAR_REF_RE, (ref, i: number) => (text[i - 1] === "\\" ? "" : LITERAL_MARK) + ref))).replaceAll(LITERAL_MARK, "")
 
 /** 생성 중 수집된 차트 파트 — 호출부(generator)가 ZIP·manifest에 등재 */
 export interface ChartPart {
@@ -121,10 +125,8 @@ class SectionOpener {
   /** 일반 문단 XML의 첫 run에 secPr 주입 (소비) */
   inject(xml: string): string {
     this.pending = false
-    return xml.replace(
-      /<hp:run charPrIDRef="(\d+)">/,
-      `<hp:run charPrIDRef="$1">${generateSecPr(this.gongmun, this.page)}`,
-    )
+    // 함수로 넘긴다: 글로 넘기면 머리말·꼬리말의 "$1"·"$&" 가 치환 기호로 읽혀 글이 바뀌고 XML 이 깨졌다
+    return xml.replace(/<hp:run charPrIDRef="\d+">/, run => run + generateSecPr(this.gongmun, this.page))
   }
 
   /**
@@ -256,7 +258,7 @@ function buildPreamble(blocks: MdBlock[], ctx: SectionCtx): void {
       .map((b, i) => (b.type === "heading" && (b.level ?? 1) <= 2 && i !== ctx.coverH1Idx ? i : -1))
       .filter((i) => i >= 0)
     if (gongmun.toc && ctx.gjChapterIdxs.length > 0) {
-      const chapters = ctx.gjChapterIdxs.map((i) => stripChapterNumber(inlinePlain(blocks[i].text || "")))
+      const chapters = ctx.gjChapterIdxs.map((i) => chapterTitle(blocks[i].text || ""))
       const tocPart = buildGaejosikToc(chapters, gongmun, gjBodyW)
       tocPart[0] = hide(tocPart[0], false)
       preamble.push(...tocPart)
@@ -341,7 +343,7 @@ function renderHeading(block: MdBlock, blockIdx: number, ctx: SectionCtx): strin
       // 번호는 장 목록 SSOT(gjChapterIdxs — 목차와 공유)에서 조회 (P1-3)
       const no = ctx.gjChapterIdxs.indexOf(blockIdx)
       ctx.chapterNo = no >= 0 ? no + 1 : ctx.chapterNo + 1
-      return buildGaejosikChapter(ctx.chapterNo, stripChapterNumber(inlinePlain(block.text || "")), gongmun!, gjBodyW, lvl)
+      return buildGaejosikChapter(ctx.chapterNo, chapterTitle(block.text || ""), gongmun!, gjBodyW, lvl)
     } else if (lvl === 3) {
       // h3 "1. 제목" → 절 띠(번호칸·제목 밑줄), 번호 없는 h3 → □ 대항목 (HY헤드라인M 16pt)
       const sec = gjSection((block.text || "").trim())
@@ -394,7 +396,7 @@ function renderParagraph(block: MdBlock, blockIdx: number, ctx: SectionCtx, prev
   // 개조식 표 캡션 「< 제목 >」 가운데(실측 149/202) 표 글꼴 +1pt 보통(보고서 계열 84건 중 71) · 단위 줄 「(단위: …)」 오른쪽(180/183) 표 글꼴 -2pt
   if (ctx.gjChars) {
     const t = pTrim.trim()
-    if (GJ_CAPTION_RE.test(t)) return generateParagraph(t, GONGMUN_CENTER, ctx.gjChars.caption)
+    if (GJ_CAPTION_RE.test(decodeCharRefs(t))) return generateParagraph(t, GONGMUN_CENTER, ctx.gjChars.caption)
     if (GJ_UNIT_RE.test(t)) return generateParagraph(t, GONGMUN_RIGHT, ctx.gjChars.unit)
   }
   // 공문서 모드: <center>…</center> → 가운데 정렬 (행정기관명·발신명의)
@@ -550,7 +552,7 @@ function renderTable(block: MdBlock, ctx: SectionCtx): string {
   // parse 가 방출하지 않는 표(1×1 제목박스 등)가 있어도 서식이 밀리지 않는다.
   // 공문 프리셋(개조식·보도자료 — v5 엔진 밖)도 합계 행 위치를 같은 규칙으로, 범용 생성은 원고 그대로
   const rows = ctx.gongmun ? placeTotalRow(block.rows, resolveTotalRow(ctx.gongmun.totalRow, !!ctx.remap)) : block.rows
-  return generateTable(rows, ctx.theme, ctx.tableStyle, ctx.remap, ctx.tableSeq++, ctx.images)
+  return generateTable(rows, ctx.theme, ctx.tableStyle, ctx.remap, ctx.tableSeq++, ctx.images, block.aligns)
 }
 
 function renderHtmlTable(block: MdBlock, ctx: SectionCtx): string {
@@ -624,7 +626,7 @@ export function blocksToSectionXml(
     // bfReg가 있으면 실측 테두리 위계(외곽 0.4/내부 0.12/헤더 이중선)·셀 문단·우측 배치 적용
     tableStyle: gongmun
       ? {
-          totalWidth: mmToHwpunit(210 - gongmun.margins.left - gongmun.margins.right),
+          totalWidth: gaejosikBodyWidth(gongmun.margins),
           // 표 셀 크기 — 실측: 실측 프리셋 맑은 고딕 12pt(22·23), 비실측도 12pt(11·12,
           // 실결재 지배값 — 본문 크기 셀은 열폭 부족으로 서술 열 세로 신장, v4.0.2 QA)
           charPr: richAssets ? GJ_CHAR_TABLE : GONGMUN_TBL_CHAR,
